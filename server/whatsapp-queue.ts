@@ -23,6 +23,10 @@ type WhatsAppQueueRow = {
 type InboundPayload = Pick<IncomingWhatsAppMessage, 'id' | 'sender' | 'text' | 'timestamp'>;
 type OutboundPayload = Pick<WhatsAppOutboundMessage, 'recipient' | 'text'>;
 
+export function staleWhatsAppProcessingStatus(direction: 'inbound' | 'outbound'): 'pending' | 'uncertain' {
+  return direction === 'inbound' ? 'pending' : 'uncertain';
+}
+
 export type QueuedWhatsAppOutbound = {
   id: string;
   companyId: string | null;
@@ -73,12 +77,12 @@ export async function enqueueWhatsAppOutbound(message: WhatsAppOutboundMessage):
 
 async function claimNext(direction: 'inbound' | 'outbound'): Promise<WhatsAppQueueRow | null> {
   return db.transaction(async (tx) => {
-    // Recover rows left in `processing` after a worker/process crash.
+    // Inbound processing is safe to replay; outbound dispatch may already have reached the provider.
     await tx.prepare(`
       UPDATE whatsapp_messages
-      SET status = 'pending', available_at = DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ'), updated_at = DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ'), error_text = 'Recovered after worker interruption'
+      SET status = ?, available_at = DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ'), updated_at = DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ'), error_text = ?
       WHERE direction = ? AND status = 'processing' AND updated_at < DATE_FORMAT(DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE), '%Y-%m-%dT%H:%i:%s.%fZ')
-    `).run(direction);
+    `).run(staleWhatsAppProcessingStatus(direction), direction === 'outbound' ? 'Delivery outcome unknown after worker interruption' : 'Recovered after worker interruption', direction);
     const row = await tx.prepare(`
       SELECT id, company_id, job_id, provider_message_id, direction, payload_json, attempts
       FROM whatsapp_messages

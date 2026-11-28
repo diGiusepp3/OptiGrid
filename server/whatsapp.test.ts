@@ -2,6 +2,7 @@
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppPhone, resolveWhatsAppPhoneJid, WhatsAppManager, whatsappManager, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
+import { staleWhatsAppProcessingStatus } from './whatsapp-queue.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
 import { interpretWhatsAppMessage } from './whatsapp-intelligence.ts';
 
@@ -135,6 +136,11 @@ test('restart restoration requires a persisted opt-in', async () => {
   const restored = await notOptedIn.restoreAfterRestart();
   assert.equal(restored.restored, true);
   assert.equal(openCount, 1);
+});
+
+test('stale queue recovery retries inbound work but never resends uncertain outbound work', () => {
+  assert.equal(staleWhatsAppProcessingStatus('inbound'), 'pending');
+  assert.equal(staleWhatsAppProcessingStatus('outbound'), 'uncertain');
 });
 
 test('a preferred date is not appointment approval; an explicit yes is', () => {
