@@ -8,7 +8,9 @@ import { doclingAdapter, sqliteVecAdapter } from './adapters.ts';
 import { db, nowIso, uid } from './db.ts';
 import {
   interpretWhatsAppMessage,
+  type WhatsAppIntelligenceContext,
   type WhatsAppIntentKind,
+  type WhatsAppProposedAction,
 } from './whatsapp-intelligence.ts';
 
 function sha256(input: string): string {
@@ -942,12 +944,16 @@ VOORBEELDRIJEN: ${JSON.stringify(params.sampleRows.slice(0, 3))}`;
 
 export type WhatsAppIntent = {
   intent: WhatsAppIntentKind;
+  intents: WhatsAppIntentKind[];
+  selected_option_ids: string[];
   selected_date: string;
   customer_preference: string;
+  customer_preferences: string[];
   knowledge_ids: string[];
   response_text: string;
   confidence: number;
   requires_handoff: boolean;
+  actions: WhatsAppProposedAction[];
 };
 
 export async function interpretWhatsAppMessageWithCodex(params: {
@@ -957,15 +963,17 @@ export async function interpretWhatsAppMessageWithCodex(params: {
   jobSummary: string;
   options: { id: string; start_iso: string; end_iso: string }[];
   knowledge: { id: string; title: string; answer_text: string }[];
+  context?: WhatsAppIntelligenceContext;
 }): Promise<WhatsAppIntent> {
   const startMs = Date.now();
   const usage: { current: { inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean } | null } = { current: null };
   const interpreted = await interpretWhatsAppMessage({
     message: params.message,
     context: {
-      job_summary: params.jobSummary,
-      options: params.options,
-      knowledge: params.knowledge,
+      ...params.context,
+      job_summary: params.context?.job_summary ?? params.jobSummary,
+      options: params.context?.options ?? params.options,
+      knowledge: params.context?.knowledge ?? params.knowledge,
     },
     provider: async (prompt, schema) => {
       const result = await runCodexSingleShot({ prompt, schema, timeoutMs: 45_000 });
@@ -1003,11 +1011,15 @@ export async function interpretWhatsAppMessageWithCodex(params: {
 
   return {
     intent,
+    intents: interpreted.intents,
+    selected_option_ids: interpreted.selected_option_ids,
     selected_date: selectedDate,
     customer_preference: interpreted.customer_preferences.join('; '),
+    customer_preferences: interpreted.customer_preferences,
     knowledge_ids: interpreted.knowledge_ids,
     response_text: interpreted.reply_guidance,
     confidence: interpreted.confidence,
     requires_handoff: interpreted.requires_handoff,
+    actions: interpreted.actions,
   };
 }
