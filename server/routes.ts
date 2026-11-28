@@ -1955,27 +1955,18 @@ async function persistJobCodexAnalysis(jobId: string, forceRefresh = false) {
   });
 
   const ts = nowIso();
-  const existingSkills = safeJsonParse<string[]>(jobRow.required_skills_json, []);
-  const mergedSkills = Array.from(new Set([...existingSkills, ...(analysis.proposed_skills || [])]));
-  const existingReqs = safeJsonParse<string[]>(jobRow.technical_requirements_json, []);
-  const mergedReqs = Array.from(new Set([...existingReqs, ...(analysis.additional_work || [])]));
-
   await db.prepare(`
     UPDATE jobs SET
       ai_analysis_json = ?,
       ai_analysis_validated = 0,
       estimated_duration_minutes = COALESCE(estimated_duration_minutes, ?),
       suggested_team_size = COALESCE(suggested_team_size, ?),
-      required_skills_json = ?,
-      technical_requirements_json = ?,
       updated_at = ?
     WHERE id = ?
   `).run(
     JSON.stringify(analysis),
     analysis.proposed_duration_minutes,
     analysis.proposed_team_size,
-    JSON.stringify(mergedSkills),
-    JSON.stringify(mergedReqs),
     ts,
     jobId
   );
@@ -2028,8 +2019,8 @@ async function persistJobCodexAnalysis(jobId: string, forceRefresh = false) {
 
   await logActivity(
     jobRow.company_id,
-    'OptiGrid Codex CLI',
-    cached ? 'Bestaande Codex-analyse hergebruikt' : "Foto's en specs geanalyseerd via Codex CLI",
+    'OptiGrid AI',
+    cached ? 'Bestaande AI-analyse hergebruikt' : "Foto's en specificaties geanalyseerd",
     'job',
     jobId,
     `${jobRow.reference_code}: ${analysis.visible_complexity} complexiteit, ${createdQuestions.length} nieuwe AI-vraag/-vragen.`,

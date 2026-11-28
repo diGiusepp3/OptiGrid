@@ -81,3 +81,13 @@
 - De scheduler zocht uitsluitend 14 kalenderdagen vooruit en rapporteerde dit onjuist als 14 werkdagen. De beschikbaarheidszoektocht gebruikt nu standaard 180 kalenderdagen vooruit; de bestaande bedrijfsregel `planning_horizon_days` kan de waarde instellen (begrensd op 1–366 dagen).
 - Kandidaatdatums blijven gecontroleerd tegen werktijden, verlof, bestaande afspraken, teamcompetenties en de regel tegen dubbele boekingen. De run toont de gebruikte horizon en het aantal onderzochte datums.
 - Scheduler-test toegevoegd voor een ploeg die de eerste 24 dagen niet beschikbaar is; het voorstel wordt daarna gevonden. `npm run lint`, 22 tests en `npm run build` slagen. Alleen de bestaande servercode wordt uitgerold; geen database-, plannings- of WhatsApp-testrecords gewijzigd.
+
+### Proefbon WB2629185 — 28 november 2026
+
+- Er is een geïsoleerde FavorCool-testkopie `SIM-WB2629185` aangemaakt. De klantnaam is vervangen door `Klant 9185`; telefoonnummer, e-mail en echt straatadres ontbreken. De bronbon is niet gewijzigd.
+- Zes unieke, van de oorspronkelijke achternaam ontdane foto’s zijn toegevoegd. Een zevende download was byte-identiek aan een andere en is niet dubbel opgeslagen. De huidige testfase bevat de woonkamer en twee slaapkamers; de bureau-unit is uitgesteld tot de renovatie in 2028.
+- De bestaande OpenAI API heeft de foto’s daadwerkelijk geanalyseerd (`source_type=openai_api`, niet uit cache). De interne voorlopige duur is 180 minuten op basis van 3 binnenunits × 60 minuten; dit is geen gemeten historische montageduur.
+- De analyse leverde drie nog open technische vragen op: leidinglengten/hoogteverschillen, bevestiging van elektra en zekering, en keuze/positie van goot en condensafvoer. Deze gegevens zijn niet uit de foto’s af te leiden en worden niet verzonnen.
+- De testregel voor maximaal aantal binnenunits is aangepast van 2 naar 4, passend bij het te testen 4MXM80A-systeem. De kennisbank bevat een bronverwijzing naar Daikin; exacte combinatiegeschiktheid blijft te controleren.
+- Een bug verhinderde kandidaatselectie doordat niet-gevalideerde AI-competentiesuggesties meteen als harde eisen golden. De lokale fix bewaart AI-voorstellen apart en gebruikt ze pas als harde uitsluiting na expertvalidatie. Scheduler-tests zijn toegevoegd; de wijzigingen zijn lokaal gevalideerd, maar deze versie is nog niet uitgerold.
+- Er zijn nog geen planningsvoorstellen opgeslagen voor deze testkopie. De drie onopgeloste technische vragen moeten eerst worden afgehandeld; er is geen klantbericht verzonden en geen kalenderafspraak bevestigd.

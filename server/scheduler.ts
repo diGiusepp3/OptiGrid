@@ -326,7 +326,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
         ...(job.required_skills || []),
         ...deviceSkills,
         ...complexitySkills,
-        ...(job.ai_analysis?.proposed_skills || []),
+        ...(job.ai_analysis_validated ? job.ai_analysis?.proposed_skills || [] : []),
       ])
     );
     const technicalReqs = Array.from(
@@ -391,7 +391,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     setStep(
       'technische_vereisten_bepalen',
       'voltooid',
-      `Duur: ${effectiveDuration ? `${effectiveDuration} min` : 'onbekend'} · Ploeg: ${effectiveTeamSize} pers. · Competenties: ${requiredSkills.length > 0 ? requiredSkills.join(', ') : 'geen specifieke vereist'}${complexitySkills.length > 0 ? ' · Complexiteit: hoog' : ''}${requiresHeightWork ? ' · Hoogtewerk vereist' : ''}.`,
+      `Duur: ${effectiveDuration ? `${effectiveDuration} min` : 'onbekend'} · Ploeg: ${effectiveTeamSize} pers. · Competenties: ${requiredSkills.length > 0 ? requiredSkills.join(', ') : 'geen specifieke vereist'}${complexitySkills.length > 0 ? ' · Complexiteit: hoog' : ''}${requiresHeightWork ? ' · Hoogtewerk vereist' : ''}${job.ai_analysis?.proposed_skills?.length && !job.ai_analysis_validated ? ' · AI-competentiesuggesties nog niet gevalideerd; niet als harde uitsluiting toegepast' : ''}.`,
       'deterministische_regels'
     );
 

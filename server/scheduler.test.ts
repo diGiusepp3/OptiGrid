@@ -220,6 +220,53 @@ test('high installation complexity adds a real skill constraint', () => {
   assert.equal(capable.run.status, 'voltooid');
 });
 
+test('does not enforce provisional AI skill suggestions before expert validation', () => {
+  const base = makeInput();
+  const analysis = {
+    visible_location: 'Testlocatie',
+    indoor_mounting_location: 'Binnen',
+    outdoor_mounting_location: 'Buiten',
+    obstacles: [],
+    accessibility: 'Toegankelijk',
+    possible_pipe_routes: 'Nog te bepalen',
+    possible_wall_penetrations: 'Nog te bepalen',
+    potential_height_work: false,
+    potential_lifting_equipment: false,
+    visible_complexity: 'gemiddeld' as const,
+    additional_work: [],
+    potential_materials: [],
+    missing_information: [],
+    proposed_duration_minutes: 180,
+    proposed_team_size: 2,
+    proposed_skills: ['Elektrotechnische aansluiting'],
+    proposed_equipment: [],
+    safety_disclaimer: 'Voorlopig',
+    questions_for_user: [],
+    source_type: 'openai_api' as const,
+    analyzed_at: '2030-01-01T00:00:00.000Z',
+  };
+
+  const provisional = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, ai_analysis: analysis, ai_analysis_validated: false },
+  });
+  assert.equal(provisional.run.status, 'voltooid');
+  assert.match(
+    provisional.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '',
+    /nog niet gevalideerd; niet als harde uitsluiting toegepast/,
+  );
+
+  const validated = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, ai_analysis: analysis, ai_analysis_validated: true },
+  });
+  assert.equal(validated.run.status, 'uitzondering');
+  assert.match(
+    validated.run.candidates.find((candidate) => candidate.technician_id === 'lead_test')?.rejection_reasons.join(' ') || '',
+    /Elektrotechnische aansluiting/,
+  );
+});
+
 test('honors technician unavailability and business team-size rules', () => {
   const base = makeInput();
   const unavailable = new DeterministicConstraintScheduler().solveJobPlanning({
