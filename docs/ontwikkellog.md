@@ -99,3 +99,11 @@
 - Aan 15 bestaande, expliciet fictieve FavorCool-testtechniekers zijn capaciteiten van 2, 3 of 4 binnenunits toegevoegd; drie senior testprofielen kregen ook de twee afwerkingsskills. Alle profielen blijven `te_controleren` en hun notities blijven aangeven dat het om niet-bevestigde testdata gaat.
 - Een scheduler-test controleert dat een 2-unit capaciteit niet voldoet aan een 3-unit opdracht en dat een 3-unit capaciteit wel voldoet.
 - De update is gepubliceerd in commit `0cce444` op `master` en uitgerold naar de bestaande `optigrid.service`; de productiepagina toont de zes multisplit-checkboxes. De WhatsApp-testverbinding is na de serverherstart opnieuw verbonden met het toegestane plannernummer.
+
+### Planningshorizon versus kalenderdekking — 28 november 2026
+
+- De melding over `14 werkdagen` kwam uit een opgeslagen run van vóór de 180-dagen-update. Een nieuwe echte OptiGrid-run (`run_576435b0fa0c`) controleerde 180 kalenderdagen, van 30 november 2026 t/m 27 mei 2027.
+- Die run vond op basis van de huidige FavorCool-kalender een eerste testslot op 14 december. De database bevatte op dat moment afspraken slechts t/m 12 december, terwijl de gebruiker aangeeft dat er al tot maart wordt gepland. Het slot was dus niet betrouwbaar ten opzichte van de volledige bedrijfsagenda.
+- Het door die run aangemaakte `TESTVOORSTEL` is uit de kalender verwijderd; de testopdracht staat weer ongepland. Er is geen klantcommunicatie geweest en geen echte afspraak geboekt.
+- De twee `AGENDA-BESCHIKBAARHEDEN SERVICE TECHNIEKERS`-werkboeken bevatten roostergegevens tot december 2026. `Installatieplanning 2027.xlsx` bevat teamplanning door maart/april 2027. De 50 bestaande OptiGrid-techniekers zijn expliciet fictieve profielen; hun namen/teamindeling komen niet overeen met de echte namen en ploegindeling in de planningsbestanden.
+- Blokker: de toekomstige roosterbron kan niet betrouwbaar aan de huidige technieker-ID's worden gekoppeld zonder de keuze om echte rooster-/teamgegevens in FavorCool te importeren of de fictieve testroster te blijven gebruiken met een expliciete startdatum vanaf maart. Er zijn geen willekeurige bezettingen toegevoegd.
