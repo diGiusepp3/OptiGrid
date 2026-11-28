@@ -2,6 +2,7 @@ import { AlertTriangle, Play, Sparkles } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { formatDateTimeBE, JOB_STATUS_LABELS } from '../lib/format';
 import type { Job, PlanningRun } from '../types';
+import { PlanningEstimateCard } from './PlanningEstimateCard';
 
 interface AIPlannerViewProps {
   jobs: Job[];
@@ -170,6 +171,8 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
           </div>
         )}
       </div>
+
+      <PlanningEstimateCard />
 
       <section className="rounded-xl border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/20 p-5 space-y-4" aria-label="Automatische testoffertes">
         <div className="flex flex-wrap items-start justify-between gap-3">
