@@ -5,10 +5,19 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './server/db.ts';
-import { apiRouter } from './server/routes.ts';
+import { apiRouter, cleanupExpiredWhatsAppProposals, startWhatsAppBackgroundWorkers, startWhatsAppProposalCleanup } from './server/routes.ts';
+import { whatsappManager } from './server/whatsapp.ts';
 
 async function startServer() {
   await initDatabase();
+  await cleanupExpiredWhatsAppProposals();
+  startWhatsAppProposalCleanup();
+  try {
+    const restore = await whatsappManager.restoreAfterRestart();
+    if (restore.restored) startWhatsAppBackgroundWorkers();
+  } catch (error) {
+    console.error('WhatsApp-sessie kon niet worden hersteld:', error);
+  }
 
   const app = express();
   app.disable('x-powered-by');

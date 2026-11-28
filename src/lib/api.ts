@@ -47,10 +47,9 @@ export type WhatsAppConnection = {
     selected_job_id: string | null;
     automatic: boolean;
     manual_handoff: boolean;
-    phone_number_verified: boolean;
-    phase: 'idle' | 'awaiting_phone_confirmation' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
-    resume_phase: 'awaiting_phone_confirmation' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | null;
-    options: { appointment_id: string; start_iso: string; end_iso: string }[];
+    phase: 'idle' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
+    resume_phase: 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | null;
+    options: { appointment_id: string; start_iso: string; end_iso: string; expires_at?: string }[];
     selected_option_id: string | null;
     current_question_id: string | null;
     processed_message_ids: string[];
@@ -72,6 +71,17 @@ export type WhatsAppMessage = {
   message: string;
   direction: 'inkomend' | 'uitgaand';
   created_at: string;
+};
+export type WhatsAppInboxState = {
+  id: string;
+  direction: 'inbound' | 'outbound';
+  status: 'pending' | 'processing' | 'processed' | 'sent' | 'failed' | 'uncertain' | string;
+  attempts: number;
+  available_at: string;
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+  message: string;
 };
 
 async function req<T>(url: string, options?: RequestInit): Promise<T> {
@@ -330,6 +340,7 @@ export const api = {
   disconnectWhatsApp: (company_id: string) => req<WhatsAppConnection>('/api/whatsapp/disconnect', { method: 'POST', body: JSON.stringify({ company_id }) }),
   selectWhatsAppTestJob: (company_id: string, job_id: string) => req<{ ok: boolean }>('/api/whatsapp/select-job', { method: 'POST', body: JSON.stringify({ company_id, job_id }) }),
   getWhatsAppMessages: (companyId: string, jobId: string) => req<WhatsAppMessage[]>(`/api/whatsapp/messages?companyId=${encodeURIComponent(companyId)}&jobId=${encodeURIComponent(jobId)}`),
+  getWhatsAppInboxState: (companyId: string, jobId: string) => req<WhatsAppInboxState[]>(`/api/whatsapp/inbox?companyId=${encodeURIComponent(companyId)}&jobId=${encodeURIComponent(jobId)}`),
   sendWhatsAppMessage: (company_id: string, job_id: string, message: string) => req<WhatsAppMessage>('/api/whatsapp/send', { method: 'POST', body: JSON.stringify({ company_id, job_id, message }) }),
   startWhatsAppAutomation: (company_id: string, job_id: string) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/automation/start', { method: 'POST', body: JSON.stringify({ company_id, job_id }) }),
   stopWhatsAppAutomation: (company_id: string) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/automation/stop', { method: 'POST', body: JSON.stringify({ company_id }) }),

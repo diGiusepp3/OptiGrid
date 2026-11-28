@@ -408,6 +408,39 @@
       CONSTRAINT fk_integrations_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+    CREATE TABLE IF NOT EXISTS whatsapp_conversations (
+      id VARCHAR(191) PRIMARY KEY,
+      company_id VARCHAR(191) NOT NULL,
+      job_id VARCHAR(191) NOT NULL,
+      state_json LONGTEXT NOT NULL DEFAULT ('{}'),
+      dossier_json LONGTEXT NOT NULL DEFAULT ('{}'),
+      slots_expires_at LONGTEXT,
+      updated_at LONGTEXT NOT NULL,
+      UNIQUE KEY idx_whatsapp_conversations_tenant_job (company_id, job_id),
+      CONSTRAINT fk_whatsapp_conversations_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
+      CONSTRAINT fk_whatsapp_conversations_job FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+    CREATE TABLE IF NOT EXISTS whatsapp_messages (
+      id VARCHAR(191) PRIMARY KEY,
+      company_id VARCHAR(191),
+      job_id VARCHAR(191),
+      provider_message_id VARCHAR(191),
+      direction VARCHAR(16) NOT NULL,
+      payload_json LONGTEXT NOT NULL DEFAULT ('{}'),
+      status VARCHAR(16) NOT NULL DEFAULT ('pending'),
+      attempts INT NOT NULL DEFAULT 0,
+      available_at LONGTEXT NOT NULL,
+      created_at LONGTEXT NOT NULL,
+      updated_at LONGTEXT NOT NULL,
+      error_text LONGTEXT,
+      UNIQUE KEY idx_whatsapp_messages_provider (company_id, provider_message_id),
+      KEY idx_whatsapp_messages_queue (direction, status, available_at, created_at),
+      KEY idx_whatsapp_messages_conversation (company_id, job_id, created_at),
+      CONSTRAINT fk_whatsapp_messages_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
+      CONSTRAINT fk_whatsapp_messages_job FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
     CREATE TABLE IF NOT EXISTS activity_logs (
       id VARCHAR(191) PRIMARY KEY,
       company_id VARCHAR(191) NOT NULL,

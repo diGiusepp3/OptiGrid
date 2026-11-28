@@ -27,26 +27,58 @@ import {
 import { defaultScheduler } from './scheduler.ts';
 import { authRoutes, requirePasswordChangeComplete, requireSameOrigin, requireSession } from './auth.ts';
 import { hashPassword } from './auth-crypto.ts';
-import { whatsappManager, WHATSAPP_CLIENT_NUMBER, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
+import { isAllowedWhatsAppCustomerNumber, whatsappManager, WHATSAPP_CLIENT_NUMBER, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
 import { validatedPhotoQuestionHash } from './photo-question-cache.ts';
+import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWorkers } from './whatsapp-queue.ts';
+import { isWhatsAppSlotExpired, whatsappSlotExpiresAt, WHATSAPP_PRECONSENT_APPOINTMENT_STATUS, WHATSAPP_PRECONSENT_JOB_STATUS } from './whatsapp-reservation.ts';
+import { isWhatsAppCustomerAnswerComplete } from './whatsapp-answer.ts';
 
 export const apiRouter = express.Router();
 
-let selectedWhatsAppTestJob: { companyId: string; jobId: string } | null = null;
-whatsappManager.onMessage(async (message) => {
-  const target = selectedWhatsAppTestJob;
+async function handleIncomingWhatsAppMessage(message: { id: string; sender: string; text: string; timestamp: string }): Promise<{ companyId: string; jobId: string } | void> {
+  if (!isAllowedWhatsAppCustomerNumber(message.sender)) return;
+  const target = await resolveActiveWhatsAppTarget();
   if (!target) return;
   const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(target.jobId, target.companyId);
   if (!job) return;
   const communicationId = await recordWhatsAppMessage(target.companyId, target.jobId, 'inkomend', message.sender, message.text, message.timestamp, message.id);
-  if (!communicationId) return;
+  if (!communicationId) return target;
   try {
     await processWhatsAppCustomerMessage(target.companyId, target.jobId, message.text, message.sender);
   } catch (error: any) {
     await logActivity(target.companyId, 'OptiGrid WhatsApp', 'WhatsApp-automatisering overgedragen', 'job', target.jobId, error?.message || 'Automatische verwerking is mislukt; handmatige overname vereist.', 'handmatige_invoer');
   }
-});
+  return target;
+}
+
+whatsappManager.onMessage(async (message) => { await enqueueWhatsAppInbound(message); });
+let stopWhatsAppWorkers: (() => void) | null = null;
+let proposalCleanupTimer: ReturnType<typeof setInterval> | null = null;
+export async function cleanupExpiredWhatsAppProposals() {
+  await cleanupExpiredWhatsAppProposalsForCompany();
+}
+export function startWhatsAppProposalCleanup() {
+  if (proposalCleanupTimer) return;
+  proposalCleanupTimer = setInterval(() => { void cleanupExpiredWhatsAppProposals().catch((error) => console.error('WhatsApp-voorstelcleanup mislukt:', error)); }, 60_000);
+  proposalCleanupTimer.unref?.();
+}
+export function startWhatsAppBackgroundWorkers() {
+  startWhatsAppProposalCleanup();
+  if (stopWhatsAppWorkers) return;
+  stopWhatsAppWorkers = startWhatsAppQueueWorkers({
+    handleInbound: handleIncomingWhatsAppMessage,
+    sendOutbound: async (item) => {
+      const sent = await whatsappManager.sendToApprovedClient(item.text);
+      if (item.companyId && item.jobId) {
+        await recordWhatsAppMessage(item.companyId, item.jobId, 'uitgaand', WHATSAPP_PLANNER_NUMBER, item.text);
+      }
+      return sent;
+    },
+  });
+}
+
+const ensureWhatsAppWorkers = startWhatsAppBackgroundWorkers;
 
 // Express 4 does not forward rejected async route handlers automatically.
 // Wrap each registered handler so MySQL failures reach the existing API error middleware.
@@ -289,26 +321,29 @@ function mapRule(r: any): BusinessRule {
   };
 }
 
-type WhatsAppTestOption = { appointment_id: string; start_iso: string; end_iso: string };
+type WhatsAppTestOption = { appointment_id: string; start_iso: string; end_iso: string; expires_at?: string };
+type WhatsAppDossier = {
+  facts: Record<string, string>;
+  history: { role: 'customer' | 'assistant'; text: string; timestamp?: string }[];
+};
 type WhatsAppConversationState = {
   selected_job_id: string | null;
   automatic: boolean;
   manual_handoff: boolean;
-  phone_number_verified: boolean;
-  phase: 'idle' | 'awaiting_phone_confirmation' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
-  resume_phase: 'awaiting_phone_confirmation' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | null;
+  phase: 'idle' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
+  resume_phase: 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | null;
   options: WhatsAppTestOption[];
   selected_option_id: string | null;
   current_question_id: string | null;
   processed_message_ids: string[];
   customer_preference: string;
+  dossier: WhatsAppDossier;
 };
 
 const emptyWhatsAppConversation: WhatsAppConversationState = {
   selected_job_id: null,
   automatic: false,
   manual_handoff: true,
-  phone_number_verified: false,
   phase: 'idle',
   resume_phase: null,
   options: [],
@@ -316,12 +351,38 @@ const emptyWhatsAppConversation: WhatsAppConversationState = {
   current_question_id: null,
   processed_message_ids: [],
   customer_preference: '',
+  dossier: { facts: {}, history: [] },
 };
+
+async function resolveActiveWhatsAppTarget(): Promise<{ companyId: string; jobId: string } | null> {
+  const rows = await db.prepare(`
+    SELECT wc.company_id, wc.job_id, wc.state_json
+    FROM whatsapp_conversations wc
+    JOIN companies c ON c.id = wc.company_id AND c.name = 'FavorCool'
+    JOIN jobs j ON j.id = wc.job_id AND j.company_id = wc.company_id AND j.archived = 0
+    WHERE (j.reference_code LIKE 'SIM-%' OR j.id LIKE 'fc_scenario_quote_%')
+    ORDER BY wc.updated_at DESC LIMIT 100
+  `).all() as any[];
+  for (const row of rows) {
+    const state = { ...emptyWhatsAppConversation, ...safeJsonParse<Partial<WhatsAppConversationState>>(row.state_json, {}) };
+    if (state.selected_job_id === row.job_id) {
+      return { companyId: row.company_id, jobId: row.job_id };
+    }
+  }
+  return null;
+}
 
 async function loadWhatsAppConversation(companyId: string): Promise<WhatsAppConversationState> {
   const integrationId = `int_whatsapp_test_${companyId}`;
   const row = await db.prepare(`SELECT config_json FROM integrations WHERE id = ? AND company_id = ?`).get<{ config_json: string }>(integrationId, companyId);
-  return row ? { ...emptyWhatsAppConversation, ...safeJsonParse<Partial<WhatsAppConversationState>>(row.config_json, {}) } : { ...emptyWhatsAppConversation };
+  const legacy = row ? { ...emptyWhatsAppConversation, ...safeJsonParse<Partial<WhatsAppConversationState>>(row.config_json, {}) } : { ...emptyWhatsAppConversation };
+  const conversation = legacy.selected_job_id
+    ? await db.prepare(`SELECT state_json, dossier_json FROM whatsapp_conversations WHERE company_id = ? AND job_id = ?`).get<{ state_json: string; dossier_json: string }>(companyId, legacy.selected_job_id)
+    : await db.prepare(`SELECT state_json, dossier_json FROM whatsapp_conversations WHERE company_id = ? ORDER BY updated_at DESC LIMIT 1`).get<{ state_json: string; dossier_json: string }>(companyId);
+  if (!conversation) return legacy;
+  const saved = safeJsonParse<Partial<WhatsAppConversationState>>(conversation.state_json, {});
+  const dossier = safeJsonParse<WhatsAppDossier>(conversation.dossier_json, { facts: {}, history: [] });
+  return { ...emptyWhatsAppConversation, ...saved, dossier };
 }
 
 async function saveWhatsAppConversation(companyId: string, state: WhatsAppConversationState) {
@@ -332,6 +393,15 @@ async function saveWhatsAppConversation(companyId: string, state: WhatsAppConver
     VALUES (?, ?, 'WhatsApp', 'simulatie', ?, ?, '[]')
     ON DUPLICATE KEY UPDATE config_json = VALUES(config_json), last_sync_at = VALUES(last_sync_at)
   `).run(integrationId, companyId, JSON.stringify(state), ts);
+  if (state.selected_job_id) {
+    const conversationId = `wa_conv_${crypto.createHash('sha256').update(`${companyId}:${state.selected_job_id}`).digest('hex')}`;
+    const expiry = state.options.map((option) => option.expires_at).filter(Boolean).sort().at(-1) || null;
+    await db.prepare(`
+      INSERT INTO whatsapp_conversations (id, company_id, job_id, state_json, dossier_json, slots_expires_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE state_json = VALUES(state_json), dossier_json = VALUES(dossier_json), slots_expires_at = VALUES(slots_expires_at), updated_at = VALUES(updated_at)
+    `).run(conversationId, companyId, state.selected_job_id, JSON.stringify(state), JSON.stringify(state.dossier || { facts: {}, history: [] }), expiry, ts);
+  }
 }
 
 async function loadWhatsAppSchedulerInput(companyId: string, jobId: string, excludedAppointmentIds: string[] = []) {
@@ -347,7 +417,7 @@ async function loadWhatsAppSchedulerInput(companyId: string, jobId: string, excl
     db.prepare(`SELECT * FROM business_rules WHERE company_id = ?`).all(companyId),
     db.prepare(`SELECT * FROM appointments WHERE company_id = ?`).all(companyId),
     db.prepare(`SELECT * FROM job_photos WHERE job_id = ?`).all(jobId),
-    db.prepare(`SELECT COUNT(*) AS c FROM ai_questions WHERE job_id = ? AND status = 'open'`).get(jobId) as Promise<any>,
+    db.prepare(`SELECT id, question FROM ai_questions WHERE company_id = ? AND job_id = ? AND status = 'open'`).all(companyId, jobId),
   ]);
   const excluded = new Set(excludedAppointmentIds);
   return {
@@ -361,8 +431,20 @@ async function loadWhatsAppSchedulerInput(companyId: string, jobId: string, excl
     rules: (ruleRows as any[]).map(mapRule),
     photos: (photoRows as any[]).map(mapPhoto),
     existingAppointments: (appointmentRows as any[]).map(mapAppointment).filter((appointment) => !excluded.has(appointment.id)),
-    openQuestionsCount: Number(questionRow?.c || 0),
+    openQuestionsCount: (questionRow as any[]).filter((row) => !isWhatsAppInternalPlanningQuestion(String(row.question || ''))).length,
   };
+}
+
+function isWhatsAppInternalPlanningQuestion(question: string) {
+  return /duur|minuten|uren|ploeg|team|materiaal|voorraad/i.test(question);
+}
+
+function couldBeAnswerToWhatsAppQuestion(message: string): boolean {
+  const text = message.trim();
+  const asksQuestion = text.includes('?') || /^(?:hoe|wat|waar|wanneer|welke|kan|kunnen|is er|zijn er|mag|moet)\b/i.test(text);
+  if (!asksQuestion) return true;
+  return /\b\d+\b|\b(een|twee|drie|vier|vijf)\s+(?:binnenunits?|kamers?|verdiepingen?|meters?)\b/i.test(text)
+    && !/^(?:hoe|wat|waar|wanneer|welke)\b/i.test(text);
 }
 
 function nextDateYmd(date: string, days = 1): string {
@@ -378,10 +460,10 @@ async function persistWhatsAppPlanningRun(result: ReturnType<typeof defaultSched
     timestamp: nowIso(),
     step_id: 'planning_opslaan',
     status: 'voltooid',
-    message: `Tijdelijk testslot gereserveerd voor WhatsApp-conversatie: ${proposal.start_iso.slice(0, 16)}.`,
+    message: `Onbevestigd WhatsApp-testvoorstel berekend: ${proposal.start_iso.slice(0, 16)}.`,
     source_type: 'handmatige_invoer',
   } as any];
-  const storedRun = { ...run, events, proposals: [proposal], summary_text: `WhatsApp-testslot gereserveerd voor ${run.job_id}: ${proposal.start_iso.slice(0, 16)}–${proposal.end_iso.slice(11, 16)}.` };
+  const storedRun = { ...run, events, proposals: [proposal], summary_text: `WhatsApp-testvoorstel berekend voor ${run.job_id}: ${proposal.start_iso.slice(0, 16)}–${proposal.end_iso.slice(11, 16)}.` };
   await db.prepare(`
     INSERT INTO planning_runs (id, company_id, job_id, trigger_source, status, workflow_steps_json, candidates_json, team_combinations_json, events_json, proposals_json, summary_text, started_at, completed_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -390,10 +472,12 @@ async function persistWhatsAppPlanningRun(result: ReturnType<typeof defaultSched
     JSON.stringify(storedRun.workflow_steps), JSON.stringify(storedRun.candidates), JSON.stringify(storedRun.team_combinations),
     JSON.stringify(storedRun.events), JSON.stringify(storedRun.proposals), storedRun.summary_text, storedRun.started_at, storedRun.completed_at
   );
-  await logActivity(proposal.company_id, 'OptiGrid WhatsApp', 'Beschikbaarheid werkelijk berekend en tijdelijk gereserveerd', 'planning_run', storedRun.id, storedRun.summary_text, 'deterministische_regels');
+  await logActivity(proposal.company_id, 'OptiGrid WhatsApp', 'Onbevestigd testvoorstel berekend', 'planning_run', storedRun.id, storedRun.summary_text, 'deterministische_regels');
 }
 
 async function createWhatsAppDateOptions(companyId: string, jobId: string, excludedAppointmentIds: string[] = []) {
+  const confirmed = await db.prepare(`SELECT id FROM appointments WHERE company_id = ? AND job_id = ? AND status = 'bevestigd' LIMIT 1`).get(companyId, jobId);
+  if (confirmed) throw new Error('Deze testopdracht heeft al een bevestigde afspraak; maak geen tweede voorstel.');
   const input = await loadWhatsAppSchedulerInput(companyId, jobId, excludedAppointmentIds);
   if (input.openQuestionsCount > 0) throw new Error('Deze testopdracht heeft nog open technische vragen. Beantwoord die eerst in OptiGrid voordat de datumtest start.');
   const options: Appointment[] = [];
@@ -419,9 +503,9 @@ async function createWhatsAppDateOptions(companyId: string, jobId: string, exclu
     }
     const proposal: Appointment = {
       ...candidate,
-      status: 'gereserveerd',
+      status: WHATSAPP_PRECONSENT_APPOINTMENT_STATUS,
       is_simulation: true,
-      notes: 'TESTRESERVERING WhatsApp · tijdelijk slot, geen echte klantafspraak.',
+      notes: 'TESTVOORSTEL WhatsApp · niet bevestigd en blokkeert geen capaciteit.',
       created_by: 'OptiGrid WhatsApp',
       updated_at: nowIso(),
     };
@@ -430,20 +514,34 @@ async function createWhatsAppDateOptions(companyId: string, jobId: string, exclu
     await persistWhatsAppPlanningRun(result, proposal);
     startDate = nextDateYmd(date);
   }
-  if (options.length !== 3) throw new Error(`De bestaande planner vond slechts ${options.length} afzonderlijke beschikbare datums voor deze opdracht; er zijn geen slots verstuurd.`);
+  if (options.length === 0) throw new Error('De bestaande planner vond geen beschikbare testdatums voor deze opdracht.');
   await db.transaction(async (tx) => {
+    await tx.prepare(`DELETE FROM appointments WHERE company_id = ? AND job_id = ? AND status = 'voorstel' AND ((created_by = 'OptiGrid WhatsApp' AND is_simulation = 1) OR (created_by = 'OptiGrid Planner' AND is_simulation = 1))`).run(companyId, jobId);
     for (const option of options) {
       await tx.prepare(`
         INSERT INTO appointments (id, company_id, job_id, title, start_iso, end_iso, technician_ids_json, team_id, warehouse_id, status, is_simulation, assumptions_json, notes, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'gereserveerd', 1, ?, ?, 'OptiGrid WhatsApp', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'OptiGrid WhatsApp', ?, ?)
       `).run(
         option.id, option.company_id, option.job_id, option.title, option.start_iso, option.end_iso,
-        JSON.stringify(option.technician_ids), option.team_id, option.warehouse_id, JSON.stringify(option.assumptions), option.notes, option.created_at, option.updated_at
+        JSON.stringify(option.technician_ids), option.team_id, option.warehouse_id, WHATSAPP_PRECONSENT_APPOINTMENT_STATUS, JSON.stringify(option.assumptions), option.notes, option.created_at, option.updated_at
       );
     }
-    await tx.prepare(`UPDATE jobs SET planning_status = 'gereserveerd', updated_at = ? WHERE id = ? AND company_id = ?`).run(nowIso(), jobId, companyId);
+    await tx.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ? AND company_id = ? AND NOT EXISTS (SELECT 1 FROM appointments WHERE company_id = ? AND job_id = ? AND status IN ('gereserveerd', 'bevestigd'))`).run(WHATSAPP_PRECONSENT_JOB_STATUS, nowIso(), jobId, companyId, companyId, jobId);
   });
   return options;
+}
+
+async function expireWhatsAppOptions(companyId: string, jobId: string, state: WhatsAppConversationState): Promise<boolean> {
+  if (!state.options.length) return false;
+  const expired = state.options.some((option) => isWhatsAppSlotExpired(option.expires_at));
+  if (!expired) return false;
+  const ids = state.options.map((option) => option.appointment_id);
+  await deleteWhatsAppProposals(companyId, jobId, ids);
+  state.options = [];
+  state.selected_option_id = null;
+  if (state.phase === 'awaiting_confirmation') state.phase = 'awaiting_date';
+  await saveWhatsAppConversation(companyId, state);
+  return true;
 }
 
 async function recordWhatsAppMessage(companyId: string, jobId: string, direction: 'inkomend' | 'uitgaand', sender: string, message: string, timestamp = nowIso(), providerMessageId?: string) {
@@ -458,18 +556,41 @@ async function recordWhatsAppMessage(companyId: string, jobId: string, direction
 }
 
 async function sendWhatsAppConversationMessage(companyId: string, jobId: string, message: string) {
-  await whatsappManager.sendToApprovedClient(message);
-  await recordWhatsAppMessage(companyId, jobId, 'uitgaand', WHATSAPP_PLANNER_NUMBER, message);
+  await enqueueWhatsAppOutbound({ companyId, jobId, recipient: WHATSAPP_CLIENT_NUMBER, text: message });
 }
 
-async function releaseWhatsAppHolds(companyId: string, jobId: string, appointmentIds: string[]) {
+async function deleteWhatsAppProposals(companyId: string, jobId: string, appointmentIds: string[]) {
   if (!appointmentIds.length) return;
   const placeholders = appointmentIds.map(() => '?').join(',');
-  await db.prepare(`DELETE FROM appointments WHERE company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND id IN (${placeholders})`)
+  await db.prepare(`DELETE FROM appointments WHERE company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'voorstel' AND id IN (${placeholders})`)
     .run(companyId, jobId, ...appointmentIds);
   const remaining = await db.prepare(`SELECT COUNT(*) AS c FROM appointments WHERE company_id = ? AND job_id = ? AND status IN ('voorstel', 'gereserveerd', 'bevestigd')`).get<any>(companyId, jobId);
   if (!Number(remaining?.c || 0)) await db.prepare(`UPDATE jobs SET planning_status = 'ongepland', updated_at = ? WHERE company_id = ? AND id = ?`).run(nowIso(), companyId, jobId);
-  await logActivity(companyId, 'OptiGrid WhatsApp', 'Niet-gekozen testreserveringen vrijgegeven', 'job', jobId, `${appointmentIds.length} tijdelijke testslot(s) vrijgegeven.`, 'handmatige_invoer');
+  await logActivity(companyId, 'OptiGrid WhatsApp', 'Ongekozen testvoorstellen verwijderd', 'job', jobId, `${appointmentIds.length} tijdelijke WhatsApp-testvoorstel(len) verwijderd.`, 'handmatige_invoer');
+}
+
+async function cleanupExpiredWhatsAppProposalsForCompany(companyId?: string) {
+  const now = nowIso();
+  const rows = await db.prepare(`SELECT company_id, job_id FROM whatsapp_conversations WHERE slots_expires_at IS NOT NULL AND slots_expires_at <= ?${companyId ? ' AND company_id = ?' : ''}`)
+    .all(...(companyId ? [now, companyId] : [now])) as { company_id: string; job_id: string }[];
+  for (const row of rows) {
+    await db.prepare(`DELETE FROM appointments WHERE company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'voorstel'`)
+      .run(row.company_id, row.job_id);
+    const conversation = await db.prepare(`SELECT state_json, dossier_json FROM whatsapp_conversations WHERE company_id = ? AND job_id = ?`).get<{ state_json: string; dossier_json: string }>(row.company_id, row.job_id);
+    if (!conversation) continue;
+    const state = { ...emptyWhatsAppConversation, ...safeJsonParse<Partial<WhatsAppConversationState>>(conversation.state_json, {}) };
+    if (state.phase === 'confirmed') {
+      await db.prepare(`UPDATE whatsapp_conversations SET slots_expires_at = NULL, updated_at = ? WHERE company_id = ? AND job_id = ?`).run(now, row.company_id, row.job_id);
+      continue;
+    }
+    state.options = [];
+    state.selected_option_id = null;
+    if (state.phase === 'awaiting_confirmation') state.phase = 'awaiting_date';
+    await db.prepare(`UPDATE whatsapp_conversations SET state_json = ?, slots_expires_at = NULL, updated_at = ? WHERE company_id = ? AND job_id = ?`)
+      .run(JSON.stringify(state), now, row.company_id, row.job_id);
+    const remaining = await db.prepare(`SELECT COUNT(*) AS c FROM appointments WHERE company_id = ? AND job_id = ? AND status IN ('voorstel', 'gereserveerd', 'bevestigd')`).get<any>(row.company_id, row.job_id);
+    if (!Number(remaining?.c || 0)) await db.prepare(`UPDATE jobs SET planning_status = 'ongepland', updated_at = ? WHERE company_id = ? AND id = ?`).run(now, row.company_id, row.job_id);
+  }
 }
 
 async function persistWhatsAppPreference(companyId: string, jobId: string, preference: string) {
@@ -477,9 +598,21 @@ async function persistWhatsAppPreference(companyId: string, jobId: string, prefe
   if (!value) return;
   const job = await db.prepare(`SELECT customer_preferences FROM jobs WHERE id = ? AND company_id = ?`).get<any>(jobId, companyId);
   const current = String(job?.customer_preferences || '').trim();
-  if (current.toLowerCase().includes(value.toLowerCase())) return;
+  if (current.toLowerCase().includes(value.toLowerCase())) {
+    const conversation = await loadWhatsAppConversation(companyId);
+    conversation.customer_preference = value;
+    conversation.dossier = conversation.dossier || { facts: {}, history: [] };
+    conversation.dossier.facts.customer_preference = value;
+    await saveWhatsAppConversation(companyId, conversation);
+    return;
+  }
   const combined = [current, `WhatsApp-test: ${value}`].filter(Boolean).join('\n');
   await db.prepare(`UPDATE jobs SET customer_preferences = ?, updated_at = ? WHERE id = ? AND company_id = ?`).run(combined, nowIso(), jobId, companyId);
+  const conversation = await loadWhatsAppConversation(companyId);
+  conversation.customer_preference = value;
+  conversation.dossier = conversation.dossier || { facts: {}, history: [] };
+  conversation.dossier.facts.customer_preference = value;
+  await saveWhatsAppConversation(companyId, conversation);
   const existing = await db.prepare(`SELECT id FROM knowledge_items WHERE company_id = ? AND scope = 'opdracht' AND source_ref = ? AND title = ?`).get(companyId, jobId, 'WhatsApp klantvoorkeur');
   if (existing) {
     await db.prepare(`UPDATE knowledge_items SET answer_text = ?, updated_at = ? WHERE id = ?`).run(value, nowIso(), String(existing.id));
@@ -495,9 +628,10 @@ async function persistWhatsAppPreference(companyId: string, jobId: string, prefe
 async function getNextWhatsAppQuestion(companyId: string, jobId: string, preferredId: string | null = null) {
   if (preferredId) {
     const preferred = await db.prepare(`SELECT * FROM ai_questions WHERE id = ? AND company_id = ? AND job_id = ? AND status = 'open'`).get(preferredId, companyId, jobId) as any;
-    if (preferred) return preferred;
+    if (preferred && !isWhatsAppInternalPlanningQuestion(String(preferred.question || ''))) return preferred;
   }
-  return await db.prepare(`SELECT * FROM ai_questions WHERE company_id = ? AND job_id = ? AND status = 'open' ORDER BY created_at ASC, id ASC LIMIT 1`).get(companyId, jobId) as any;
+  const rows = await db.prepare(`SELECT * FROM ai_questions WHERE company_id = ? AND job_id = ? AND status = 'open' ORDER BY created_at ASC, id ASC`).all(companyId, jobId) as any[];
+  return rows.find((question) => !isWhatsAppInternalPlanningQuestion(String(question.question || ''))) || null;
 }
 
 function parseCustomerDuration(question: string, answer: string): number | null {
@@ -543,7 +677,7 @@ async function storeWhatsAppCustomerAnswer(companyId: string, jobId: string, que
   const hasDatePreference = /wanneer|datum|dag|tijd/i.test(String(question.question || ''))
     && /\b(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|morgen|overmorgen|\d{1,2}[/-]\d{1,2})\b/i.test(value);
   const needsDuration = /duur|minuten|uren/i.test(String(question.question || ''));
-  const complete = !needsDuration || duration !== null;
+  const complete = needsDuration ? duration !== null : isWhatsAppCustomerAnswerComplete(String(question.question || ''), value);
   const savedAnswer = [String(question.answer || '').trim(), value].filter(Boolean).join('\n');
   await db.prepare(`UPDATE ai_questions SET answer = ?, status = ?, answered_at = ? WHERE id = ? AND company_id = ? AND job_id = ?`)
     .run(savedAnswer, complete ? 'beantwoord' : 'open', ts, question.id, companyId, jobId);
@@ -556,6 +690,11 @@ async function storeWhatsAppCustomerAnswer(companyId: string, jobId: string, que
       updated_at = ?
     WHERE id = ? AND company_id = ?
   `).run(duration, teamMatch ? Number(teamMatch[1]) : null, unitsMatch ? Number(unitsMatch[1]) : null, duration, ts, jobId, companyId);
+  const conversation = await loadWhatsAppConversation(companyId);
+  conversation.dossier = conversation.dossier || { facts: {}, history: [] };
+  conversation.dossier.facts[`question:${question.id}`] = value.slice(0, 1000);
+  conversation.dossier.history = [...conversation.dossier.history, { role: 'customer' as const, text: value, timestamp: ts }].slice(-30);
+  await saveWhatsAppConversation(companyId, conversation);
   await logActivity(companyId, 'WhatsApp-klant', complete ? 'Klantantwoord op AI-vraag opgeslagen' : 'Gedeeltelijk klantantwoord opgeslagen; duur blijft open', 'job', jobId, `${String(question.question)} — ${value}`, 'handmatige_invoer');
   if (hasDatePreference) await persistWhatsAppPreference(companyId, jobId, value);
   return { duration, complete };
@@ -563,7 +702,7 @@ async function storeWhatsAppCustomerAnswer(companyId: string, jobId: string, que
 
 async function placeWhatsAppInHandoff(companyId: string, jobId: string, reason: string, customerMessage: string) {
   const state = await loadWhatsAppConversation(companyId);
-  state.resume_phase = state.phase === 'awaiting_information' || state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation' ? state.phase : null;
+  state.resume_phase = state.phase === 'awaiting_information' || state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation' || state.phase === 'confirmed' ? state.phase : null;
   state.automatic = false;
   state.manual_handoff = true;
   state.phase = 'handoff';
@@ -599,10 +738,15 @@ function findChosenWhatsAppOption(text: string, options: WhatsAppTestOption[], a
   })?.option || null;
 }
 
+function hasSlotConstraintOrQuestion(message: string): boolean {
+  return /\?|\b(maar|na|vanaf|voor|uiterlijk|behalve|liever|alternatief|andere|later|vroeger|voormiddag|ochtend|namiddag|avond|tussen)\b|\b\d{1,2}(?:[:.]\d{2}\b|\s*(?:u|uur)\b)/i.test(message);
+}
+
 async function confirmWhatsAppOption(companyId: string, jobId: string, option: WhatsAppTestOption) {
   const state = await loadWhatsAppConversation(companyId);
-  const selected = await db.prepare(`SELECT * FROM appointments WHERE id = ? AND company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'gereserveerd'`).get<any>(option.appointment_id, companyId, jobId);
-  if (!selected) throw new Error('De gekozen tijdelijke reservering is niet meer beschikbaar.');
+  if (await expireWhatsAppOptions(companyId, jobId, state)) return false;
+  const selected = await db.prepare(`SELECT * FROM appointments WHERE id = ? AND company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'voorstel'`).get<any>(option.appointment_id, companyId, jobId);
+  if (!selected) throw new Error('Het gekozen testvoorstel is niet meer beschikbaar.');
   const allOwnIds = state.options.map((item) => item.appointment_id);
   const input = await loadWhatsAppSchedulerInput(companyId, jobId, allOwnIds);
   const validation = defaultScheduler.solveJobPlanning({
@@ -622,7 +766,10 @@ async function confirmWhatsAppOption(companyId: string, jobId: string, option: W
 
   await db.transaction(async (tx) => {
     await tx.prepare(`SELECT id FROM companies WHERE id = ? FOR UPDATE`).get(companyId);
-    const currentRows = await tx.prepare(`SELECT * FROM appointments WHERE company_id = ?`).all(companyId) as any[];
+    const lockedSelected = await tx.prepare(`SELECT id, start_iso, end_iso, technician_ids_json, status FROM appointments WHERE id = ? AND company_id = ? AND job_id = ? FOR UPDATE`).get<any>(option.appointment_id, companyId, jobId);
+    if (!lockedSelected || lockedSelected.status !== 'voorstel') throw new Error('Het gekozen testvoorstel is niet meer beschikbaar.');
+    if (isWhatsAppSlotExpired(option.expires_at)) throw new Error('Het tijdelijke testvoorstel is verlopen.');
+    const currentRows = await tx.prepare(`SELECT * FROM appointments WHERE company_id = ? FOR UPDATE`).all(companyId) as any[];
     const currentInput = { ...input, existingAppointments: currentRows.map(mapAppointment).filter((appointment) => !allOwnIds.includes(appointment.id)) };
     const finalCheck = defaultScheduler.solveJobPlanning({
       ...currentInput,
@@ -637,12 +784,27 @@ async function confirmWhatsAppOption(companyId: string, jobId: string, option: W
       && [...combination.technician_ids].sort().join('|') === [...selectedTechs].sort().join('|')
     );
     if (!valid) throw new Error('De beschikbaarheid is gewijzigd tijdens de bevestiging.');
+    const selectedStart = String(lockedSelected.start_iso);
+    const selectedEnd = String(lockedSelected.end_iso);
+    const selectedTechIds = safeJsonParse<string[]>(lockedSelected.technician_ids_json, []);
+    const conflicts = currentRows.map(mapAppointment).filter((appointment) =>
+      appointment.id !== option.appointment_id
+      && !allOwnIds.includes(appointment.id)
+      && !(appointment.created_by === 'OptiGrid WhatsApp' && appointment.status === 'voorstel')
+      && ['voorstel', 'gereserveerd', 'bevestigd'].includes(appointment.status)
+      && appointment.technician_ids.some((id) => selectedTechIds.includes(id))
+      && appointment.start_iso.slice(0, 10) === selectedStart.slice(0, 10)
+      && selectedStart < appointment.end_iso
+      && selectedEnd > appointment.start_iso
+    );
+    if (conflicts.length) throw new Error('Een andere afspraak heeft het gekozen tijdslot inmiddels ingenomen.');
     const ts = nowIso();
-    await tx.prepare(`UPDATE appointments SET status = 'bevestigd', updated_at = ? WHERE id = ? AND company_id = ? AND status = 'gereserveerd'`).run(ts, option.appointment_id, companyId);
+    const updated = await tx.prepare(`UPDATE appointments SET status = 'bevestigd', updated_at = ? WHERE id = ? AND company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'voorstel'`).run(ts, option.appointment_id, companyId, jobId);
+    if (updated.changes !== 1) throw new Error('Het testvoorstel is gewijzigd voordat het bevestigd kon worden.');
     const otherIds = allOwnIds.filter((id) => id !== option.appointment_id);
     if (otherIds.length) {
       const placeholders = otherIds.map(() => '?').join(',');
-      await tx.prepare(`DELETE FROM appointments WHERE company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND id IN (${placeholders})`).run(companyId, jobId, ...otherIds);
+      await tx.prepare(`DELETE FROM appointments WHERE company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'voorstel' AND id IN (${placeholders})`).run(companyId, jobId, ...otherIds);
     }
     await tx.prepare(`UPDATE jobs SET planning_status = 'bevestigd', updated_at = ? WHERE id = ? AND company_id = ?`).run(ts, jobId, companyId);
   });
@@ -659,8 +821,8 @@ async function confirmWhatsAppOption(companyId: string, jobId: string, option: W
 
 async function askForWhatsAppAppointmentConfirmation(companyId: string, jobId: string, option: WhatsAppTestOption) {
   const state = await loadWhatsAppConversation(companyId);
-  const appointment = await db.prepare(`SELECT * FROM appointments WHERE id = ? AND company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND status = 'gereserveerd'`).get<any>(option.appointment_id, companyId, jobId);
-  if (!appointment) throw new Error('Het gekozen tijdslot is niet meer gereserveerd.');
+  const appointment = await db.prepare(`SELECT * FROM appointments WHERE id = ? AND company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'voorstel'`).get<any>(option.appointment_id, companyId, jobId);
+  if (!appointment) throw new Error('Het gekozen testvoorstel is niet meer beschikbaar.');
   state.selected_option_id = option.appointment_id;
   state.phase = 'awaiting_confirmation';
   state.automatic = true;
@@ -679,8 +841,8 @@ async function replaceWhatsAppOptions(companyId: string, jobId: string, preferen
     await persistWhatsAppPreference(companyId, jobId, preference);
   }
   const newOptions = await createWhatsAppDateOptions(companyId, jobId, oldIds);
-  await releaseWhatsAppHolds(companyId, jobId, oldIds);
-  state.options = newOptions.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso }));
+  await deleteWhatsAppProposals(companyId, jobId, oldIds);
+  state.options = newOptions.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso, expires_at: whatsappSlotExpiresAt() }));
   state.selected_option_id = null;
   state.phase = 'awaiting_date';
   state.resume_phase = null;
@@ -688,42 +850,6 @@ async function replaceWhatsAppOptions(companyId: string, jobId: string, preferen
   state.manual_handoff = false;
   await saveWhatsAppConversation(companyId, state);
   await sendWhatsAppConversationMessage(companyId, jobId, formatWhatsAppOptions(newOptions, preference));
-}
-
-async function continueAfterWhatsAppPhoneConfirmation(companyId: string, jobId: string, state: WhatsAppConversationState) {
-  const resumePhase = state.resume_phase;
-  state.phone_number_verified = true;
-  state.resume_phase = null;
-  if (state.options.length > 0) {
-    state.phase = resumePhase === 'awaiting_confirmation' || state.selected_option_id ? 'awaiting_confirmation' : 'awaiting_date';
-    await saveWhatsAppConversation(companyId, state);
-    await logActivity(companyId, 'OptiGrid WhatsApp', 'Telefoonnummer door klant bevestigd', 'job', jobId, 'De klant bevestigde dit nummer voordat de automatische conversatie verderging.', 'handmatige_invoer');
-    await sendWhatsAppConversationMessage(companyId, jobId, state.phase === 'awaiting_confirmation'
-      ? 'Bedankt voor de bevestiging. Wil je de gekozen datum definitief bevestigen? Antwoord JA om te bevestigen.'
-      : 'Bedankt voor de bevestiging. De eerder gestuurde beschikbare momenten blijven gelden; geef aan welk moment het beste past.');
-    return;
-  }
-  const firstQuestion = await getNextWhatsAppQuestion(companyId, jobId);
-  if (firstQuestion) {
-    state.current_question_id = String(firstQuestion.id);
-    state.phase = 'awaiting_information';
-    await saveWhatsAppConversation(companyId, state);
-    await logActivity(companyId, 'OptiGrid WhatsApp', 'Telefoonnummer door klant bevestigd', 'job', jobId, 'De klant bevestigde dit nummer voordat opdrachtgegevens of datumvoorstellen werden gedeeld.', 'handmatige_invoer');
-    await sendWhatsAppConversationMessage(companyId, jobId, `Bedankt voor de bevestiging. Om de planning goed te maken heb ik nog deze informatie nodig: ${String(firstQuestion.question)}\n\nJe kunt gewoon in je eigen woorden antwoorden.`);
-    return;
-  }
-
-  try {
-    const options = await createWhatsAppDateOptions(companyId, jobId, state.options.map((option) => option.appointment_id));
-    state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso }));
-    state.current_question_id = null;
-    state.phase = 'awaiting_date';
-    await saveWhatsAppConversation(companyId, state);
-    await logActivity(companyId, 'OptiGrid WhatsApp', 'Telefoonnummer door klant bevestigd', 'job', jobId, 'De klant bevestigde dit nummer voordat datumvoorstellen werden gedeeld.', 'handmatige_invoer');
-    await sendWhatsAppConversationMessage(companyId, jobId, `Bedankt voor de bevestiging. ${formatWhatsAppOptions(options, state.customer_preference)}`);
-  } catch (error: any) {
-    await placeWhatsAppInHandoff(companyId, jobId, `Na bevestiging van het telefoonnummer kon de planner geen datumvoorstellen sturen: ${String(error?.message || error)}`, 'telefoonnummer bevestigd');
-  }
 }
 
 function keywordOverlap(left: string, right: string) {
@@ -734,47 +860,92 @@ function keywordOverlap(left: string, right: string) {
   return [...a].filter((word) => b.has(word)).length;
 }
 
+async function interpretCustomerMessage(companyId: string, jobId: string, message: string, state: WhatsAppConversationState, jobSummary: string, options: WhatsAppTestOption[], knowledge: { id: string; title: string; answer_text: string }[]) {
+  const rows = await db.prepare(`SELECT sender, message, direction, created_at FROM job_communications WHERE company_id = ? AND job_id = ? AND channel = 'whatsapp' ORDER BY created_at DESC LIMIT 24`).all(companyId, jobId) as any[];
+  const history: WhatsAppDossier['history'] = rows.reverse().map((row): WhatsAppDossier['history'][number] => ({
+    role: (row.direction === 'uitgaand' ? 'assistant' : 'customer') as 'assistant' | 'customer',
+    text: String(row.message || '').slice(0, 4000),
+    timestamp: String(row.created_at || ''),
+  }));
+  return interpretWhatsAppMessageWithCodex({
+    companyId,
+    jobId,
+    message,
+    jobSummary,
+    options: options.map((option) => ({ id: option.appointment_id, start_iso: option.start_iso, end_iso: option.end_iso })),
+    knowledge,
+    context: {
+      history: ([...(state.dossier?.history || []), ...history].slice(-30) as WhatsAppDossier['history']),
+      facts: state.dossier?.facts || {},
+      active_slots: { phase: state.phase, selected_option_id: state.selected_option_id || '' },
+    },
+  });
+}
+
 async function processWhatsAppCustomerMessage(companyId: string, jobId: string, message: string, sender: string) {
+  await cleanupExpiredWhatsAppProposalsForCompany(companyId);
   const state = await loadWhatsAppConversation(companyId);
-  if (!state.automatic || state.manual_handoff || state.selected_job_id !== jobId) return;
-  if (!state.phone_number_verified && state.phase !== 'awaiting_phone_confirmation') {
-    state.resume_phase = state.phase === 'awaiting_information' || state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation' ? state.phase : null;
-    state.phase = 'awaiting_phone_confirmation';
-    await saveWhatsAppConversation(companyId, state);
-  }
-  if (!state.phone_number_verified || state.phase === 'awaiting_phone_confirmation') {
-    const normalized = message.trim().toLowerCase();
-    const rejectsNumber = /\b(nee|neen|verkeerd(e)?|fout|wrong|not the right|niet (mijn|het juiste|correct)|dit is niet)\b/i.test(normalized);
-    const confirmsNumber = !rejectsNumber && /^\s*(ja|yes|yep|correct|klopt|juist)\b/i.test(normalized);
-    if (rejectsNumber) {
-      state.automatic = false;
-      state.manual_handoff = true;
-      state.phase = 'handoff';
-      state.resume_phase = null;
+  const postConfirmation = state.phase === 'confirmed';
+  if ((!state.automatic && !postConfirmation) || state.manual_handoff || state.selected_job_id !== jobId) return;
+  if (await expireWhatsAppOptions(companyId, jobId, state) && (state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation')) {
+    try {
+      const refreshed = await createWhatsAppDateOptions(companyId, jobId);
+      state.options = refreshed.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso, expires_at: whatsappSlotExpiresAt() }));
+      state.phase = 'awaiting_date';
+      state.automatic = true;
+      state.manual_handoff = false;
       await saveWhatsAppConversation(companyId, state);
-      await logActivity(companyId, 'OptiGrid WhatsApp', 'Telefoonnummer niet bevestigd', 'job', jobId, 'De klant gaf aan dat het nummer onjuist is; automatische communicatie is gestopt.', 'handmatige_invoer');
-      await sendWhatsAppConversationMessage(companyId, jobId, 'Bedankt voor uw reactie. We sturen geen verdere informatie of datumvoorstellen naar dit nummer.');
-      return;
+      await sendWhatsAppConversationMessage(companyId, jobId, `De eerdere tijdelijke opties zijn verlopen. ${formatWhatsAppOptions(refreshed, state.customer_preference)}`);
+    } catch (error: any) {
+      await placeWhatsAppInHandoff(companyId, jobId, `De tijdelijke opties zijn verlopen en konden niet opnieuw worden berekend: ${String(error?.message || error)}`, message);
     }
-    if (confirmsNumber) {
-      await continueAfterWhatsAppPhoneConfirmation(companyId, jobId, state);
-      return;
-    }
-    await sendWhatsAppConversationMessage(companyId, jobId, 'Is dit het juiste telefoonnummer om contact met u op te nemen? Antwoord alleen met JA of NEE. Zonder bevestiging sturen we geen opdrachtgegevens of datumvoorstellen.');
     return;
   }
   const input = await loadWhatsAppSchedulerInput(companyId, jobId, state.options.map((option) => option.appointment_id));
   const currentOptionAppointments = await db.prepare(`SELECT * FROM appointments WHERE company_id = ? AND job_id = ? AND id IN (${state.options.map(() => '?').join(',') || "'__none__'"})`).all(companyId, jobId, ...state.options.map((option) => option.appointment_id)) as any[];
   const mappedOptions = currentOptionAppointments.map(mapAppointment);
+  if (postConfirmation) {
+    if (/\b(annuleer|annuleren|verzetten|verplaats|wijzig|aanpassen|cancel|toch niet|niet doorgaan|ander moment|andere datum|ander tijdstip)\b/i.test(message)) {
+      await placeWhatsAppInHandoff(companyId, jobId, 'De testafspraak is al bevestigd. Een wijziging of annulering vereist handmatige plannercontrole.', message);
+      return;
+    }
+    if (/\b(wanneer|welke dag|welk moment|hoe laat|tijdstip|datum|afspraak)\b/i.test(message)) {
+      const confirmedOption = state.options[0];
+      const confirmedAppointment = confirmedOption
+        ? await db.prepare(`SELECT start_iso, end_iso FROM appointments WHERE id = ? AND company_id = ? AND job_id = ? AND created_by = 'OptiGrid WhatsApp' AND is_simulation = 1 AND status = 'bevestigd'`).get<any>(confirmedOption.appointment_id, companyId, jobId)
+        : null;
+      if (confirmedAppointment) {
+        const date = new Intl.DateTimeFormat('nl-BE', { timeZone: 'Europe/Brussels', dateStyle: 'full' }).format(new Date(confirmedAppointment.start_iso));
+        await sendWhatsAppConversationMessage(companyId, jobId, `Je testafspraak staat bevestigd op ${date}, van ${String(confirmedAppointment.start_iso).slice(11, 16)} tot ${String(confirmedAppointment.end_iso).slice(11, 16)}.`);
+        return;
+      }
+    }
+    const relevant = input.knowledgeItems
+      .map((item) => ({ item, score: keywordOverlap(`${item.title} ${item.answer_text}`, message) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 20)
+      .map(({ item }) => ({ id: item.id, title: item.title, answer_text: item.answer_text }));
+    const intent = await interpretCustomerMessage(companyId, jobId, message, state, `${input.job.reference_code}: ${input.job.description || 'HVAC installatie'}; producten: ${input.job.products.map((product) => product.name).filter(Boolean).join(', ') || 'niet opgegeven'}`, [], relevant);
+    const supported = relevant.filter((item) => intent.knowledge_ids.includes(item.id));
+    if (intent.intents.includes('technical_question') && !intent.requires_handoff && intent.confidence >= 0.7 && supported.length && intent.response_text.trim()) {
+      for (const item of supported) await db.prepare(`UPDATE knowledge_items SET usage_count = usage_count + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(nowIso(), item.id, companyId);
+      await sendWhatsAppConversationMessage(companyId, jobId, intent.response_text);
+      return;
+    }
+    await placeWhatsAppInHandoff(companyId, jobId, 'Klant stelde na bevestiging een vraag die niet veilig met gevalideerde FavorCool-kennis kon worden beantwoord.', message);
+    return;
+  }
   const explicitlyRejects = /\b(nee|neen|geen van|past niet|komt niet uit|andere datum|andere dag|later|vroeger|alternatief)\b/i.test(message);
   const explicitAgreement = !explicitlyRejects && isExplicitAppointmentAgreement(message);
-  const directChoice = explicitlyRejects ? null : findChosenWhatsAppOption(message, state.options, mappedOptions);
+  const constrainedRequest = hasSlotConstraintOrQuestion(message);
+  const directChoice = explicitlyRejects || constrainedRequest ? null : findChosenWhatsAppOption(message, state.options, mappedOptions);
 
   if (state.phase === 'awaiting_information') {
     const question = await getNextWhatsAppQuestion(companyId, jobId, state.current_question_id);
     if (!question) {
       const options = await createWhatsAppDateOptions(companyId, jobId, state.options.map((option) => option.appointment_id));
-      state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso }));
+      state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso, expires_at: whatsappSlotExpiresAt() }));
       state.current_question_id = null;
       state.phase = 'awaiting_date';
       state.manual_handoff = false;
@@ -783,35 +954,37 @@ async function processWhatsAppCustomerMessage(companyId: string, jobId: string, 
       return;
     }
 
-    // Let a clear technical question be answered from validated local knowledge while
-    // keeping the pending installation question open for the customer's answer.
-    if (/\?|^(hoe|wat|waar|wanneer|welke|kan|kunnen|is er|zijn er)\b/i.test(message.trim())) {
-      const relevant = input.knowledgeItems
-        .map((item) => ({ item, score: keywordOverlap(`${item.title} ${item.answer_text}`, message) }))
-        .filter((entry) => entry.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 20)
-        .map(({ item }) => ({ id: item.id, title: item.title, answer_text: item.answer_text }));
-      const intent = await interpretWhatsAppMessageWithCodex({
-        companyId, jobId, message,
-        jobSummary: `${input.job.reference_code}: ${input.job.description || 'HVAC installatie'}; producten: ${input.job.products.map((product) => product.name).filter(Boolean).join(', ') || 'niet opgegeven'}`,
-        options: [], knowledge: relevant,
-      });
-      await logActivity(companyId, 'OptiGrid Codex', 'WhatsApp-vraag over installatiegegevens geanalyseerd', 'job', jobId, `Intentie: ${intent.intent}; vertrouwen ${intent.confidence.toFixed(2)}.`, 'codex_cli');
-      const supported = relevant.filter((item) => intent.knowledge_ids.includes(item.id));
-      if (intent.intent === 'technical_question' && !intent.requires_handoff && intent.confidence >= 0.7 && supported.length) {
-        for (const item of supported) await db.prepare(`UPDATE knowledge_items SET usage_count = usage_count + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(nowIso(), item.id, companyId);
-        await logActivity(companyId, 'OptiGrid WhatsApp', 'Kennisbank geraadpleegd voor klantantwoord', 'job', jobId, `Gebruikte kennis: ${supported.map((item) => item.title).join(', ')}.`, 'lokale_kennis');
-        await sendWhatsAppConversationMessage(companyId, jobId, `${intent.response_text}\n\n${String(question.question)}\n\nJe kunt gewoon in je eigen woorden antwoorden.`);
-        return;
-      }
+    const relevant = input.knowledgeItems
+      .map((item) => ({ item, score: keywordOverlap(`${item.title} ${item.answer_text}`, message) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 20)
+      .map(({ item }) => ({ id: item.id, title: item.title, answer_text: item.answer_text }));
+    const intent = await interpretCustomerMessage(companyId, jobId, message, state, `${input.job.reference_code}: ${input.job.description || 'HVAC installatie'}; producten: ${input.job.products.map((product) => product.name).filter(Boolean).join(', ') || 'niet opgegeven'}`, state.options, relevant);
+    const intents = new Set(intent.intents || [intent.intent]);
+    const preferences = intent.customer_preferences?.length ? intent.customer_preferences : intent.customer_preference ? [intent.customer_preference] : [];
+    for (const preference of preferences) await persistWhatsAppPreference(companyId, jobId, preference);
+    const supported = relevant.filter((item) => intent.knowledge_ids.includes(item.id));
+    const hasSafeTechnicalAnswer = intents.has('technical_question') && !intent.requires_handoff && intent.confidence >= 0.7 && supported.length > 0 && intent.response_text.trim().length > 0;
+    if (intents.has('technical_question') && !hasSafeTechnicalAnswer) {
       await placeWhatsAppInHandoff(companyId, jobId, 'Klant stelde een technische vraag die niet veilig met gevalideerde FavorCool-kennis kon worden beantwoord.', message);
       return;
     }
-
-    const result = await storeWhatsAppCustomerAnswer(companyId, jobId, question, message);
+    if (hasSafeTechnicalAnswer) {
+      for (const item of supported) await db.prepare(`UPDATE knowledge_items SET usage_count = usage_count + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(nowIso(), item.id, companyId);
+      await logActivity(companyId, 'OptiGrid WhatsApp', 'Kennisbank geraadpleegd voor klantantwoord', 'job', jobId, `Gebruikte kennis: ${supported.map((item) => item.title).join(', ')}.`, 'lokale_kennis');
+      await sendWhatsAppConversationMessage(companyId, jobId, intent.response_text);
+    }
+    const isDateOrAlternativeRequest = intents.has('request_alternative') || intents.has('reject') || preferences.length > 0;
+    if (isDateOrAlternativeRequest) {
+      await askWhatsAppCustomerQuestion(companyId, jobId, question);
+      return;
+    }
+    const result = couldBeAnswerToWhatsAppQuestion(message) && isWhatsAppCustomerAnswerComplete(String(question.question || ''), message)
+      ? await storeWhatsAppCustomerAnswer(companyId, jobId, question, message)
+      : { complete: false, duration: null };
     if (!result.complete) {
-      await sendWhatsAppConversationMessage(companyId, jobId, `Dank je, ik heb je antwoord bewaard. Om de planning te berekenen heb ik nog de installatieduur nodig, bijvoorbeeld “6 uur” of “360 minuten”. Wat schat je hiervoor in?`);
+      if (!hasSafeTechnicalAnswer) await sendWhatsAppConversationMessage(companyId, jobId, `Dank je. Kun je dit nog iets concreter beantwoorden: ${String(question.question)}`);
       return;
     }
     const nextQuestion = await getNextWhatsAppQuestion(companyId, jobId);
@@ -821,14 +994,14 @@ async function processWhatsAppCustomerMessage(companyId: string, jobId: string, 
     }
     try {
       const options = await createWhatsAppDateOptions(companyId, jobId, state.options.map((option) => option.appointment_id));
-      state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso }));
+      state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso, expires_at: whatsappSlotExpiresAt() }));
       state.current_question_id = null;
       state.phase = 'awaiting_date';
       state.manual_handoff = false;
       await saveWhatsAppConversation(companyId, state);
       await sendWhatsAppConversationMessage(companyId, jobId, formatWhatsAppOptions(options, state.customer_preference));
     } catch (error: any) {
-      await placeWhatsAppInHandoff(companyId, jobId, `De echte planner kon na verwerking van de klantantwoorden geen drie beschikbare testdatums bepalen: ${String(error?.message || error)}`, message);
+      await placeWhatsAppInHandoff(companyId, jobId, `De planner kon na verwerking van de klantantwoorden geen beschikbare testdatum bepalen: ${String(error?.message || error)}`, message);
     }
     return;
   }
@@ -861,45 +1034,61 @@ async function processWhatsAppCustomerMessage(companyId: string, jobId: string, 
     .map(({ item }) => ({ id: item.id, title: item.title, answer_text: item.answer_text }));
 
   const jobSummary = `${input.job.reference_code}: ${input.job.description || 'HVAC installatie'}; producten: ${input.job.products.map((product) => product.name).filter(Boolean).join(', ') || 'niet opgegeven'}; klantvoorkeur: ${input.job.customer_preferences || 'geen opgegeven'}`;
-  const intent = await interpretWhatsAppMessageWithCodex({
-    companyId,
-    jobId,
-    message,
-    jobSummary,
-    options: state.options.map((option) => ({ id: option.appointment_id, start_iso: option.start_iso, end_iso: option.end_iso })),
-    knowledge: relevantKnowledge,
-  });
-  await logActivity(companyId, 'OptiGrid Codex', 'WhatsApp-intentie geanalyseerd', 'job', jobId, `Intentie: ${intent.intent}; vertrouwen ${intent.confidence.toFixed(2)}; handoff=${intent.requires_handoff}.`, 'codex_cli');
-  if (intent.customer_preference) await persistWhatsAppPreference(companyId, jobId, intent.customer_preference);
+  const intent = await interpretCustomerMessage(companyId, jobId, message, state, jobSummary, state.options, relevantKnowledge);
+  const intents = new Set(intent.intents || [intent.intent]);
+  const primaryIntent = intent.intents?.[0] || intent.intent;
+  await logActivity(companyId, 'OptiGrid AI', 'WhatsApp-intentie geanalyseerd', 'job', jobId, `Intenties: ${Array.from(intents).join(', ') || 'other'}; vertrouwen ${intent.confidence.toFixed(2)}; handoff=${intent.requires_handoff}.`, 'codex_cli');
+  const preferences = intent.customer_preferences?.length ? intent.customer_preferences : intent.customer_preference ? [intent.customer_preference] : [];
+  for (const preference of preferences) await persistWhatsAppPreference(companyId, jobId, preference);
+  const supportedKnowledge = relevantKnowledge.filter((item) => intent.knowledge_ids.includes(item.id));
 
-  const aiChoice = intent.selected_date
-    ? findChosenWhatsAppOption(intent.selected_date, state.options, mappedOptions)
-    : null;
-  if (intent.intent === 'agree' && explicitAgreement && intent.confidence >= 0.7) {
+  if (constrainedRequest) {
+    if (intents.has('technical_question') && !intent.requires_handoff && intent.confidence >= 0.7 && supportedKnowledge.length && intent.response_text.trim()) {
+      for (const item of supportedKnowledge) await db.prepare(`UPDATE knowledge_items SET usage_count = usage_count + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(nowIso(), item.id, companyId);
+      await sendWhatsAppConversationMessage(companyId, jobId, intent.response_text);
+    }
+    const preference = preferences.join('; ') || message;
+    if (state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation') {
+      await replaceWhatsAppOptions(companyId, jobId, preference);
+      return;
+    }
+    const question = await getNextWhatsAppQuestion(companyId, jobId, state.current_question_id);
+    if (question) await askWhatsAppCustomerQuestion(companyId, jobId, question);
+    return;
+  }
+
+  const actionOptionId = intent.actions?.find((action) => action.type === 'select_option')?.option_id;
+  const proposedOptionId = (intent.selected_option_ids || []).find((id) => state.options.some((option) => option.appointment_id === id)) || actionOptionId;
+  const aiChoice = proposedOptionId && state.options.some((option) => option.appointment_id === proposedOptionId)
+    ? state.options.find((option) => option.appointment_id === proposedOptionId) || null
+    : intent.selected_date
+      ? findChosenWhatsAppOption(intent.selected_date, state.options, mappedOptions)
+      : null;
+  if (intents.has('agree') && explicitAgreement && intent.confidence >= 0.7) {
     const pending = aiChoice || state.options.find((option) => option.appointment_id === state.selected_option_id);
     if (pending && await confirmWhatsAppOption(companyId, jobId, pending)) return;
     if (pending) {
-      await replaceWhatsAppOptions(companyId, jobId, intent.customer_preference || message);
+      await replaceWhatsAppOptions(companyId, jobId, preferences.join('; ') || message);
       return;
     }
   }
-  if (intent.intent === 'choose_option' && aiChoice && intent.confidence >= 0.7) {
+  if (intents.has('choose_option') && aiChoice && intent.confidence >= 0.7) {
     await askForWhatsAppAppointmentConfirmation(companyId, jobId, aiChoice);
+  }
+  if (intents.has('request_alternative') || intents.has('reject')) {
+    await replaceWhatsAppOptions(companyId, jobId, preferences.join('; ') || message);
     return;
   }
-  if (intent.intent === 'request_alternative' || intent.intent === 'reject') {
-    await replaceWhatsAppOptions(companyId, jobId, intent.customer_preference || message);
-    return;
-  }
-  if (intent.intent === 'technical_question' && intent.confidence >= 0.7 && !intent.requires_handoff && intent.knowledge_ids.length) {
-    const supported = relevantKnowledge.filter((item) => intent.knowledge_ids.includes(item.id));
+  if (intents.has('technical_question') && intent.confidence >= 0.7 && !intent.requires_handoff && intent.knowledge_ids.length && intent.response_text.trim()) {
+    const supported = supportedKnowledge;
     if (supported.length) {
       for (const item of supported) await db.prepare(`UPDATE knowledge_items SET usage_count = usage_count + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(nowIso(), item.id, companyId);
       await logActivity(companyId, 'OptiGrid WhatsApp', 'Kennisbank geraadpleegd voor klantantwoord', 'job', jobId, `Gebruikte kennis: ${supported.map((item) => item.title).join(', ')}.`, 'lokale_kennis');
       await sendWhatsAppConversationMessage(companyId, jobId, intent.response_text);
-      return;
     }
   }
+  if (intents.has('choose_option') && aiChoice && intent.confidence >= 0.7) return;
+  if (intents.has('technical_question') && intent.confidence >= 0.7 && !intent.requires_handoff && intent.knowledge_ids.length && intent.response_text.trim()) return;
   const reason = intent.requires_handoff
     ? 'Codex kon de vraag niet veilig beantwoorden met gevalideerde FavorCool-kennis.'
     : 'Klantbericht kon niet met voldoende zekerheid aan een datumkeuze of kennisbankantwoord worden gekoppeld.';
@@ -909,35 +1098,30 @@ async function processWhatsAppCustomerMessage(companyId: string, jobId: string, 
 async function startWhatsAppConversation(companyId: string, jobId: string) {
   if (whatsappManager.getStatus().state !== 'connected') throw new Error('Koppel eerst het toegestane plannernummer via de QR-code.');
   const state = await loadWhatsAppConversation(companyId);
-  if (state.automatic && ['awaiting_phone_confirmation', 'awaiting_information', 'awaiting_date', 'awaiting_confirmation'].includes(state.phase)) {
-    if (state.selected_job_id === jobId) {
-      if (!state.phone_number_verified && state.phase !== 'awaiting_phone_confirmation') {
-        state.resume_phase = state.phase === 'awaiting_information' || state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation' ? state.phase : null;
-        state.phase = 'awaiting_phone_confirmation';
-        await saveWhatsAppConversation(companyId, state);
-        await sendWhatsAppConversationMessage(companyId, jobId, 'Hallo, dit is FavorCool. Is dit het juiste telefoonnummer om contact met u op te nemen? Antwoord JA of NEE. Zonder uw bevestiging sturen we geen opdrachtgegevens of datumvoorstellen.');
-      }
-      return state;
-    }
+  if (state.automatic && ['awaiting_information', 'awaiting_date', 'awaiting_confirmation'].includes(state.phase)) {
+    if (state.selected_job_id === jobId) return state;
     throw new Error('Er loopt al een WhatsApp-planningstest voor FavorCool.');
   }
+  const firstQuestion = await getNextWhatsAppQuestion(companyId, jobId);
   state.selected_job_id = jobId;
   state.automatic = true;
   state.manual_handoff = false;
-  state.phone_number_verified = false;
-  state.phase = 'awaiting_phone_confirmation';
-  state.resume_phase = null;
-  state.current_question_id = null;
-  state.selected_option_id = null;
-  state.customer_preference = '';
+  state.phase = firstQuestion ? 'awaiting_information' : 'awaiting_date';
+  state.current_question_id = firstQuestion ? String(firstQuestion.id) : null;
   state.options = [];
   state.processed_message_ids = [];
-  selectedWhatsAppTestJob = { companyId, jobId };
   await saveWhatsAppConversation(companyId, state);
   try {
-    await sendWhatsAppConversationMessage(companyId, jobId, 'Hallo, dit is FavorCool. Is dit het juiste telefoonnummer om contact met u op te nemen? Antwoord JA of NEE. Zonder uw bevestiging sturen we geen opdrachtgegevens of datumvoorstellen.');
+    if (firstQuestion) {
+      await sendWhatsAppConversationMessage(companyId, jobId, `Ik verzamel eerst de ontbrekende installatiegegevens voordat ik beschikbare datums bereken. ${String(firstQuestion.question)}\n\nJe kunt gewoon in je eigen woorden antwoorden.`);
+    } else {
+      const options = await createWhatsAppDateOptions(companyId, jobId);
+      state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso, expires_at: whatsappSlotExpiresAt() }));
+      await saveWhatsAppConversation(companyId, state);
+      await sendWhatsAppConversationMessage(companyId, jobId, formatWhatsAppOptions(options));
+    }
   } catch (error) {
-    await releaseWhatsAppHolds(companyId, jobId, state.options.map((option) => option.appointment_id));
+    await deleteWhatsAppProposals(companyId, jobId, state.options.map((option) => option.appointment_id));
     state.automatic = false;
     state.manual_handoff = true;
     state.phase = 'handoff';
@@ -952,7 +1136,9 @@ async function startWhatsAppConversation(companyId: string, jobId: string) {
 
 function formatWhatsAppOptions(options: Appointment[], preference = '') {
   const lines = options.map((option, index) => `${index + 1}. ${new Intl.DateTimeFormat('nl-BE', { timeZone: 'Europe/Brussels', weekday: 'long', day: '2-digit', month: 'long' }).format(new Date(option.start_iso))}, ${option.start_iso.slice(11, 16)}–${option.end_iso.slice(11, 16)}`);
-  return `Hallo! Voor de testinstallatie kan ik deze werkelijk beschikbare momenten aanbieden:\n${lines.join('\n')}\n\nAntwoord met 1, 2 of 3, of vertel welke dag/tijd beter past.${preference ? ` Ik heb je voorkeur (${preference}) genoteerd.` : ''}`;
+  const intro = options.length === 1 ? 'Hallo! Voor de testinstallatie is dit werkelijk beschikbare moment gevonden:' : 'Hallo! Voor de testinstallatie zijn deze werkelijk beschikbare momenten gevonden:';
+  const choice = options.length === 1 ? 'Antwoord met 1, of vertel welke dag/tijd beter past.' : `Antwoord met ${options.map((_option, index) => index + 1).join(', ')} of vertel welke dag/tijd beter past.`;
+  return `${intro}\n${lines.join('\n')}\n\n${choice}${preference ? ` Ik heb je voorkeur (${preference}) genoteerd.` : ''}`;
 }
 
 function mapRun(r: any): PlanningRun {
@@ -980,7 +1166,9 @@ apiRouter.get('/health', async (_req: Request, res: Response) => {
 // ---------------- WHATSAPP TEST CONNECTOR ----------------
 // This transport is never started during application boot. It only connects after an authenticated user presses Connect.
 apiRouter.get('/whatsapp/status', async (req: Request, res: Response) => {
+  ensureWhatsAppWorkers();
   const companyId = String(req.query.companyId || '');
+  await cleanupExpiredWhatsAppProposalsForCompany(companyId);
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
   if (!company || company.name !== 'FavorCool') return res.status(403).json({ error: 'WhatsApp-test is uitsluitend beschikbaar voor FavorCool.' });
   const conversation = await loadWhatsAppConversation(companyId);
@@ -1009,6 +1197,7 @@ apiRouter.get('/whatsapp/test-jobs', async (req: Request, res: Response) => {
 });
 
 apiRouter.post('/whatsapp/connect', async (req: Request, res: Response) => {
+  ensureWhatsAppWorkers();
   const companyId = String(req.body?.company_id || '');
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
   if (!company || company.name !== 'FavorCool') return res.status(403).json({ error: 'WhatsApp-test is uitsluitend beschikbaar voor FavorCool.' });
@@ -1027,17 +1216,10 @@ apiRouter.post('/whatsapp/select-job', async (req: Request, res: Response) => {
   const companyId = String(req.body?.company_id || '');
   const jobId = String(req.body?.job_id || '');
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
-  const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND archived = 0 AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
+  const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
   if (!company || company.name !== 'FavorCool' || !job) return res.status(404).json({ error: 'Testopdracht niet gevonden.' });
   const state = await loadWhatsAppConversation(companyId);
   if (state.automatic && state.selected_job_id !== jobId) return res.status(409).json({ error: 'Er loopt al een automatische WhatsApp-conversatie voor een andere testopdracht.' });
-  if (state.selected_job_id && state.selected_job_id !== jobId) {
-    if (state.phase !== 'confirmed') {
-      await releaseWhatsAppHolds(companyId, state.selected_job_id, state.options.map((option) => option.appointment_id));
-    }
-    Object.assign(state, emptyWhatsAppConversation);
-  }
-  selectedWhatsAppTestJob = { companyId, jobId };
   state.selected_job_id = jobId;
   await saveWhatsAppConversation(companyId, state);
   res.json({ ok: true });
@@ -1047,7 +1229,7 @@ apiRouter.post('/whatsapp/automation/start', async (req: Request, res: Response)
   const companyId = String(req.body?.company_id || '');
   const jobId = String(req.body?.job_id || '');
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
-  const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND archived = 0 AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
+  const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
   if (!company || company.name !== 'FavorCool' || !job) return res.status(404).json({ error: 'Testopdracht niet gevonden.' });
   try {
     const conversation = await startWhatsAppConversation(companyId, jobId);
@@ -1066,10 +1248,10 @@ apiRouter.post('/whatsapp/automation/stop', async (req: Request, res: Response) 
   state.manual_handoff = true;
   if (state.phase !== 'confirmed') state.phase = 'idle';
   state.resume_phase = null;
-  await releaseWhatsAppHolds(companyId, state.selected_job_id || '', state.options.map((option) => option.appointment_id));
+  await deleteWhatsAppProposals(companyId, state.selected_job_id || '', state.options.map((option) => option.appointment_id));
   state.options = [];
   await saveWhatsAppConversation(companyId, state);
-  if (state.selected_job_id) await logActivity(companyId, 'OptiGrid WhatsApp', 'Automatische communicatie gestopt', 'job', state.selected_job_id, 'Tijdelijke reserveringen vrijgegeven; handmatige overname actief.', 'handmatige_invoer');
+  if (state.selected_job_id) await logActivity(companyId, 'OptiGrid WhatsApp', 'Automatische communicatie gestopt', 'job', state.selected_job_id, 'Onbevestigde testvoorstellen verwijderd; handmatige overname actief.', 'handmatige_invoer');
   res.json({ ok: true, conversation: state });
 });
 
@@ -1080,12 +1262,12 @@ apiRouter.post('/whatsapp/handoff', async (req: Request, res: Response) => {
   if (!company || company.name !== 'FavorCool') return res.status(403).json({ error: 'WhatsApp-test is uitsluitend beschikbaar voor FavorCool.' });
   const state = await loadWhatsAppConversation(companyId);
   if (active) {
-    state.resume_phase = state.phase === 'awaiting_phone_confirmation' || state.phase === 'awaiting_information' || state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation' ? state.phase : state.resume_phase;
+    state.resume_phase = state.phase === 'awaiting_information' || state.phase === 'awaiting_date' || state.phase === 'awaiting_confirmation' || state.phase === 'confirmed' ? state.phase : state.resume_phase;
     state.automatic = false;
     state.manual_handoff = true;
     state.phase = 'handoff';
   } else {
-    if (whatsappManager.getStatus().state !== 'connected' || !state.selected_job_id || !['awaiting_phone_confirmation', 'awaiting_information', 'awaiting_date', 'awaiting_confirmation', 'handoff'].includes(state.phase) || (!state.options.length && state.resume_phase !== 'awaiting_phone_confirmation' && state.resume_phase !== 'awaiting_information')) {
+    if (whatsappManager.getStatus().state !== 'connected' || !state.selected_job_id || !['awaiting_information', 'awaiting_date', 'awaiting_confirmation', 'handoff'].includes(state.phase) || (!state.options.length && state.resume_phase !== 'awaiting_information')) {
       return res.status(409).json({ error: 'Er is geen actieve vraag of tijdslot om te hervatten.' });
     }
     state.automatic = true;
@@ -1098,14 +1280,14 @@ apiRouter.post('/whatsapp/handoff', async (req: Request, res: Response) => {
         await askWhatsAppCustomerQuestion(companyId, state.selected_job_id, question);
       } else {
         const options = await createWhatsAppDateOptions(companyId, state.selected_job_id, state.options.map((option) => option.appointment_id));
-        state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso }));
+        state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso, expires_at: whatsappSlotExpiresAt() }));
         state.current_question_id = null;
         state.phase = 'awaiting_date';
         await saveWhatsAppConversation(companyId, state);
         try {
           await sendWhatsAppConversationMessage(companyId, state.selected_job_id, formatWhatsAppOptions(options, state.customer_preference));
         } catch (error) {
-          await releaseWhatsAppHolds(companyId, state.selected_job_id, state.options.map((option) => option.appointment_id));
+          await deleteWhatsAppProposals(companyId, state.selected_job_id, state.options.map((option) => option.appointment_id));
           state.options = [];
           state.automatic = false;
           state.manual_handoff = true;
@@ -1125,11 +1307,35 @@ apiRouter.post('/whatsapp/handoff', async (req: Request, res: Response) => {
 apiRouter.get('/whatsapp/messages', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
   const jobId = String(req.query.jobId || '');
+  await cleanupExpiredWhatsAppProposalsForCompany(companyId);
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
   const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
   if (!company || company.name !== 'FavorCool' || !job) return res.status(404).json({ error: 'Testopdracht niet gevonden.' });
   const rows = await db.prepare(`SELECT id, channel, sender, message, direction, created_at FROM job_communications WHERE company_id = ? AND job_id = ? AND channel = 'whatsapp' ORDER BY created_at ASC LIMIT 250`).all(companyId, jobId);
   res.json(rows);
+});
+
+apiRouter.get('/whatsapp/inbox', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const jobId = String(req.query.jobId || '');
+  const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
+  const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
+  if (!company || company.name !== 'FavorCool' || !job) return res.status(404).json({ error: 'Testopdracht niet gevonden.' });
+  const rows = await db.prepare(`SELECT id, direction, status, attempts, available_at, created_at, updated_at, error_text, payload_json FROM whatsapp_messages WHERE company_id = ? AND job_id = ? ORDER BY created_at DESC LIMIT 100`).all(companyId, jobId) as any[];
+  res.json(rows.map((row) => {
+    const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+    return {
+      id: row.id,
+      direction: row.direction,
+      status: row.status,
+      attempts: Number(row.attempts || 0),
+      available_at: row.available_at,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      error: row.error_text || null,
+      message: String(payload.text || payload.message || ''),
+    };
+  }));
 });
 
 apiRouter.post('/whatsapp/send', async (req: Request, res: Response) => {
@@ -1140,10 +1346,11 @@ apiRouter.post('/whatsapp/send', async (req: Request, res: Response) => {
   const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
   if (!company || company.name !== 'FavorCool' || !job) return res.status(404).json({ error: 'Testopdracht niet gevonden.' });
   try {
-    await whatsappManager.sendToApprovedClient(message);
+    if (whatsappManager.getStatus().state !== 'connected') return res.status(409).json({ error: 'WhatsApp is niet verbonden.' });
+    ensureWhatsAppWorkers();
     const ts = nowIso();
-    const id = await recordWhatsAppMessage(companyId, jobId, 'uitgaand', WHATSAPP_PLANNER_NUMBER, message, ts);
-    res.json({ id, channel: 'whatsapp', sender: WHATSAPP_PLANNER_NUMBER, message, direction: 'uitgaand', created_at: ts });
+    const id = await enqueueWhatsAppOutbound({ companyId, jobId, recipient: WHATSAPP_CLIENT_NUMBER, text: message });
+    res.json({ id, channel: 'whatsapp', sender: WHATSAPP_PLANNER_NUMBER, message, direction: 'uitgaand', created_at: ts, status: 'pending' });
   } catch (error: any) {
     res.status(400).json({ error: error?.message || 'WhatsApp-bericht verzenden is mislukt.' });
   }
@@ -1375,7 +1582,7 @@ apiRouter.get('/dashboard', async (req: Request, res: Response) => {
   const jobs = await db.prepare(`SELECT planning_status FROM jobs WHERE company_id = ? AND archived = 0`).all(companyId) as any[];
   const unplanned = jobs.filter((j) => j.planning_status === 'ongepland').length;
   const waitingInfo = jobs.filter((j) => j.planning_status === 'wacht_op_info').length;
-  const planned = jobs.filter((j) => ['voorstel', 'gereserveerd', 'bevestigd', 'voltooid'].includes(j.planning_status)).length;
+  const planned = jobs.filter((j) => ['gereserveerd', 'bevestigd', 'voltooid'].includes(j.planning_status)).length;
 
   const techs = await db.prepare(`SELECT daily_capacity_hours FROM technicians WHERE company_id = ? AND archived = 0`).all(companyId) as any[];
   const totalCap = techs.reduce((s, t) => s + (Number(t.daily_capacity_hours) || 8), 0);
@@ -2551,10 +2758,8 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
         const conversation = await startWhatsAppConversation(company_id, job.id);
         const sentDateOptions = conversation.phase === 'awaiting_date' && conversation.options.length > 0;
         const eventMessage = sentDateOptions
-          ? `WhatsApp vroeg de klant welke van ${conversation.options.length} tijdelijk gereserveerde, beschikbare datums past. Wacht op klantkeuze.`
-          : conversation.phase === 'awaiting_phone_confirmation'
-            ? 'WhatsApp vraagt eerst of dit het juiste telefoonnummer is. Er worden nog geen opdrachtgegevens of datumvoorstellen gedeeld.'
-            : 'WhatsApp vroeg de klant om de ontbrekende installatie-informatie; daarna volgen beschikbare datums en een expliciet akkoord.';
+          ? `WhatsApp stuurde ${conversation.options.length} vrijblijvende testvoorstellen; er wordt geen capaciteit vastgehouden. Wacht op klantkeuze en expliciet akkoord.`
+          : 'WhatsApp vroeg de klant om de ontbrekende installatie-informatie; daarna volgen beschikbare datums en een expliciet akkoord.';
         result.run.events.push({ id: uid('evt'), timestamp: nowIso(), step_id: 'klantdatum_voorleggen', status: 'voltooid', message: eventMessage, source_type: 'handmatige_invoer' });
         result.run.summary_text = `${result.run.summary_text} ${eventMessage}`.trim();
         await db.prepare(`UPDATE planning_runs SET events_json = ?, summary_text = ? WHERE id = ? AND company_id = ?`)

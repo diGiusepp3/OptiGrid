@@ -232,6 +232,39 @@ test('does not treat the same job\'s prior proposal as a calendar conflict on re
   assert.equal(result.createdAppointments[0]?.start_iso.startsWith('2030-01-02'), true);
 });
 
+test('an unconfirmed WhatsApp proposal does not block another job in the calendar', () => {
+  const base = makeInput();
+  const waProposal = {
+    id: 'appt_whatsapp_unconfirmed',
+    company_id: base.companyId,
+    job_id: 'job_other',
+    title: 'TESTVOORSTEL WhatsApp',
+    start_iso: '2030-01-02T08:00:00',
+    end_iso: '2030-01-02T12:00:00',
+    technician_ids: ['lead_test', 'helper_test'],
+    team_id: 'team_test',
+    warehouse_id: 'wh_test',
+    status: 'voorstel' as const,
+    is_simulation: true,
+    assumptions: [],
+    notes: 'Geen capaciteitsblokkering',
+    created_by: 'OptiGrid WhatsApp',
+    created_at: '2030-01-01T00:00:00.000Z',
+    updated_at: '2030-01-01T00:00:00.000Z',
+  };
+  const result = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    existingAppointments: [waProposal],
+    targetStartDate: '2030-01-02',
+    rules: [{
+      id: 'rule_one_day_horizon', company_id: base.companyId, category: 'Planning', rule_key: 'planning_horizon_days',
+      label: 'One day', description: 'Testregel', rule_type: 'numeriek', value: 1, enabled: true, updated_at: '2030-01-01T00:00:00.000Z',
+    }],
+  });
+  assert.equal(result.run.status, 'voltooid');
+  assert.equal(result.createdAppointments[0]?.start_iso, '2030-01-02T08:00:00');
+});
+
 test('uses multisplit indoor-unit capacity skills when checking a team', () => {
   const base = makeInput();
   const multiSplitJob = {

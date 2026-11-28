@@ -669,7 +669,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                 <p className="mt-0.5 text-slate-600 dark:text-slate-300">{formatDateBE(selectedProposal.start_iso)} · {formatTimeBE(selectedProposal.start_iso)}–{formatTimeBE(selectedProposal.end_iso)} · Magazijn {selectedTeam?.warehouse_name || warehouses.find((warehouse) => warehouse.id === selectedProposal.warehouse_id)?.name || 'niet opgegeven'}</p>
                 {selectedChecks.length > 0 && <ul className="mt-2 space-y-1 text-slate-700 dark:text-slate-200">{selectedChecks.map((check, index) => <li key={`${check.rule}-${index}`} className="flex gap-1.5"><CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-300" /><span><strong>{check.rule}:</strong> {check.detail}</span></li>)}</ul>}
                 {selectedProposal.assumptions.length > 0 && <p className="mt-2 rounded-md bg-amber-100/80 px-2.5 py-1.5 text-amber-900 dark:bg-amber-950/40 dark:text-amber-100"><strong>Aannames:</strong> {selectedProposal.assumptions.join(' · ')}</p>}
-                <p className="mt-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">{selectedProposal.created_by === 'OptiGrid WhatsApp' ? (selectedProposal.status === 'gereserveerd' ? 'Tijdelijke WhatsApp-testreservering' : selectedProposal.status === 'bevestigd' ? 'WhatsApp-testafspraak; geen echte klantafspraak' : 'WhatsApp-testvoorstel') : selectedProposal.is_simulation ? 'Simulatievoorstel' : 'Planningsvoorstel'} · {selectedProposal.status}</p>
+                <p className="mt-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">{selectedProposal.created_by === 'OptiGrid WhatsApp' ? (selectedProposal.status === 'bevestigd' ? 'WhatsApp-testafspraak; geen echte klantafspraak' : 'Onbevestigd WhatsApp-testvoorstel; houdt geen capaciteit vast') : selectedProposal.is_simulation ? 'Simulatievoorstel' : 'Planningsvoorstel'} · {selectedProposal.status}</p>
                 {(() => {
                   const job = jobs.find((item) => item.id === activeRun.job_id);
                   const testOnly = Boolean(job && (job.reference_code.startsWith('SIM-') || job.id.startsWith('fc_scenario_quote_')));
@@ -747,7 +747,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                                 : 'text-amber-600 dark:text-amber-400'
                           }`}
                         >
-                          {appt.created_by === 'OptiGrid WhatsApp' ? (appt.status === 'gereserveerd' ? 'TESTRESERVERING' : appt.status === 'bevestigd' ? 'TESTAFSPRAAK · geen klantafspraak' : 'TESTVOORSTEL') : appt.is_simulation ? 'Simulatie (voorstel)' : appt.status.charAt(0).toUpperCase() + appt.status.slice(1)}
+                          {appt.created_by === 'OptiGrid WhatsApp' ? (appt.status === 'bevestigd' ? 'TESTAFSPRAAK · geen klantafspraak' : 'TESTVOORSTEL · geen capaciteitsblokkering') : appt.is_simulation ? 'Simulatie (voorstel)' : appt.status.charAt(0).toUpperCase() + appt.status.slice(1)}
                         </span>
                       </div>
 

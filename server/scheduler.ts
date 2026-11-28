@@ -370,6 +370,20 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       (indoorUnits && indoorUnits >= 2 ? 2 : 1);
 
     const assumptions: string[] = [];
+    if (effectiveDuration !== null) {
+      const durationSource = job.estimated_duration_minutes != null
+        ? 'opdrachtestimatie'
+        : knowledgeDurationMinutes !== null
+          ? 'gevalideerde bedrijfskennis'
+          : deviceDuration > 0
+            ? 'historische toestelduur'
+            : job.ai_analysis?.proposed_duration_minutes != null
+              ? 'AI-suggestie'
+              : indoorUnits !== null && knowledgeDurationMinutesPerIndoorUnit !== null
+                ? 'bedrijfsrichtduur per binnenunit'
+                : 'scheduler fallback';
+      assumptions.push(`Duurprovenance: ${effectiveDuration} minuten op basis van ${durationSource}; gebruik de broninformatie bij handmatige validatie.`);
+    }
     const usedPerIndoorUnitEstimate = job.estimated_duration_minutes == null
       && knowledgeDurationMinutes == null
       && !(deviceDuration > 0)
@@ -469,6 +483,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       if (effectiveDuration === null) {
         effectiveDuration = indoorUnits && indoorUnits >= 2 ? 360 : 240;
         assumptions.push(`Simulatie-aanname: installatieduur ingesteld op ${effectiveDuration} minuten.`);
+        assumptions.push(`Duurprovenance: ${effectiveDuration} minuten via de bestaande simulatie-fallback; dit is een interne planningsaanname, geen klantopgave of historische meting.`);
       }
       if (indoorUnits === null) {
         assumptions.push('Simulatie-aanname: aantal binnenunits niet bevestigd (verondersteld <= 2 BU).');
@@ -718,6 +733,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       if (preventOverlap) {
         for (const appt of input.existingAppointments) {
           if (appt.job_id === job.id && appt.status === 'voorstel') continue;
+          if (appt.created_by === 'OptiGrid WhatsApp' && appt.is_simulation && appt.status === 'voorstel') continue;
           if (!appt.technician_ids.includes(tech.id)) continue;
           if (!appt.start_iso.startsWith(dateYmd)) continue;
           const aStart = timeToMinutes(appt.start_iso.slice(11, 16));

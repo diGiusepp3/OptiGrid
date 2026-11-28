@@ -1,6 +1,6 @@
 import { AlertTriangle, CheckCircle2, Clock3, Link2, LoaderCircle, MessageCircle, Power, Send, ShieldCheck, Unplug, UserRoundCheck } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type WhatsAppConnection, type WhatsAppMessage, type WhatsAppTestJob } from '../lib/api';
+import { api, type WhatsAppConnection, type WhatsAppInboxState, type WhatsAppMessage, type WhatsAppTestJob } from '../lib/api';
 
 interface WhatsAppConnectViewProps {
   companyId: string;
@@ -46,6 +46,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
   const [jobs, setJobs] = useState<WhatsAppTestJob[]>([]);
   const [selectedJobId, setSelectedJobId] = useState('');
   const [messages, setMessages] = useState<WhatsAppMessage[]>([]);
+  const [inboxState, setInboxState] = useState<WhatsAppInboxState[]>([]);
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -94,11 +95,14 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
   }, [initialJobId, jobs]);
 
   useEffect(() => {
-    if (!selectedJobId) { setMessages([]); return; }
+    if (!selectedJobId) { setMessages([]); setInboxState([]); return; }
     let active = true;
-    const loadMessages = () => api.getWhatsAppMessages(companyId, selectedJobId)
-      .then((items) => { if (active) setMessages(items); })
-      .catch((err: any) => { if (active) setError(err.message || 'Berichten konden niet worden geladen.'); });
+    const loadMessages = () => Promise.all([
+      api.getWhatsAppMessages(companyId, selectedJobId),
+      api.getWhatsAppInboxState(companyId, selectedJobId),
+    ]).then(([items, states]) => {
+      if (active) { setMessages(items); setInboxState(states); }
+    }).catch((err: any) => { if (active) setError(err.message || 'Berichten konden niet worden geladen.'); });
     void api.selectWhatsAppTestJob(companyId, selectedJobId).then(loadMessages).catch((err: any) => setError(err.message || 'Testopdracht selecteren is mislukt.'));
     const timer = window.setInterval(loadMessages, 2000);
     return () => { active = false; window.clearInterval(timer); };
@@ -136,7 +140,9 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
     try {
       await api.sendWhatsAppMessage(companyId, selectedJobId, draft);
       setDraft('');
-      setMessages(await api.getWhatsAppMessages(companyId, selectedJobId));
+      const [items, states] = await Promise.all([api.getWhatsAppMessages(companyId, selectedJobId), api.getWhatsAppInboxState(companyId, selectedJobId)]);
+      setMessages(items);
+      setInboxState(states);
     } catch (err: any) {
       setError(err.message || 'WhatsApp-bericht verzenden is mislukt.');
     } finally { setBusy(false); }
@@ -182,18 +188,13 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
     || conversation?.phase === 'confirmed';
   const appointmentConfirmed = conversation?.phase === 'confirmed';
   const evidenceSteps = [
-    { key: 'phone', label: 'Telefoonnummer door klant bevestigd', available: conversation?.phone_number_verified === true },
     { key: 'preference', label: 'Datumvoorkeur gevraagd', available: datePreferenceAsked },
     { key: 'options', label: 'Werkelijke opties verstuurd', available: optionsSent },
     { key: 'choice', label: 'Klantkeuze ontvangen', available: customerChoiceReceived },
     { key: 'confirmed', label: 'Testafspraak bevestigd', available: appointmentConfirmed },
   ].filter((step) => step.available);
 
-  const conversationStatus = conversation?.automatic && !conversation.phone_number_verified
-    ? 'Wacht op bevestiging van telefoonnummer'
-    : conversation?.phase === 'awaiting_phone_confirmation'
-    ? 'Wacht op bevestiging van telefoonnummer'
-    : conversation?.phase === 'awaiting_information'
+  const conversationStatus = conversation?.phase === 'awaiting_information'
     ? 'Wacht op klantinformatie'
     : conversation?.phase === 'awaiting_date'
       ? 'Wacht op klantkeuze uit de opties'
@@ -255,12 +256,12 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
             </div>
             {connection?.state === 'connected' && <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-700">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div><div className="text-sm font-semibold">Automatische communicatie</div><div className="mt-1 text-xs text-slate-500">{connection.conversation.automatic ? !connection.conversation.phone_number_verified ? 'Wacht eerst op expliciete bevestiging dat dit telefoonnummer juist is. Er zijn nog geen opdrachtgegevens of datums gedeeld.' : connection.conversation.phase === 'awaiting_information' ? 'Wacht op klantinformatie; het antwoord wordt bij de opdracht opgeslagen.' : connection.conversation.phase === 'awaiting_confirmation' ? 'Wacht op expliciet klantakkoord; er is nog niets bevestigd.' : 'Actief · Planner controleert echte klantberichten.' : connection.conversation.manual_handoff && (connection.conversation.options.length || connection.conversation.resume_phase === 'awaiting_information' || connection.conversation.resume_phase === 'awaiting_phone_confirmation') ? 'Gepauzeerd · handmatige overname actief.' : connection.conversation.phase === 'confirmed' ? 'Testafspraak bevestigd · conversatie afgerond.' : 'Uitgeschakeld tot je een testconversatie start.'}</div></div>
+                <div><div className="text-sm font-semibold">Automatische communicatie</div><div className="mt-1 text-xs text-slate-500">{connection.conversation.automatic ? connection.conversation.phase === 'awaiting_information' ? 'Wacht op klantinformatie; het antwoord wordt bij de opdracht opgeslagen.' : connection.conversation.phase === 'awaiting_confirmation' ? 'Wacht op expliciet klantakkoord; er is nog niets bevestigd.' : 'Actief · Planner controleert echte klantberichten.' : connection.conversation.manual_handoff && (connection.conversation.options.length || connection.conversation.resume_phase === 'awaiting_information') ? 'Gepauzeerd · handmatige overname actief.' : connection.conversation.phase === 'confirmed' ? 'Testafspraak bevestigd · conversatie afgerond.' : 'Uitgeschakeld tot je een testconversatie start.'}</div></div>
                 <div className="flex flex-wrap gap-2">
-                  {connection.conversation.automatic ? <><button type="button" onClick={() => handleHandoff(true)} disabled={busy} className="rounded-lg border border-amber-300 px-3 py-2 text-xs font-semibold text-amber-800 dark:border-amber-900 dark:text-amber-200"><UserRoundCheck className="mr-1 inline h-3.5 w-3.5" /> Neem over</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop communicatie</button></> : connection.conversation.manual_handoff && (connection.conversation.options.length || connection.conversation.resume_phase === 'awaiting_information' || connection.conversation.resume_phase === 'awaiting_phone_confirmation') ? <><button type="button" onClick={() => handleHandoff(false)} disabled={busy} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE]">Automatisering hervatten</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop en slots vrijgeven</button></> : <button type="button" onClick={() => { setStartPreviewOpen((open) => !open); setOutreachApproved(false); }} disabled={busy || !selectedJobId} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE] disabled:opacity-50"><MessageCircle className="mr-1 inline h-3.5 w-3.5" /> {startPreviewOpen ? 'Preview sluiten' : 'Datumvraag en opties bekijken'}</button>}
+                  {connection.conversation.automatic ? <><button type="button" onClick={() => handleHandoff(true)} disabled={busy} className="rounded-lg border border-amber-300 px-3 py-2 text-xs font-semibold text-amber-800 dark:border-amber-900 dark:text-amber-200"><UserRoundCheck className="mr-1 inline h-3.5 w-3.5" /> Neem over</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop communicatie</button></> : connection.conversation.manual_handoff && (connection.conversation.options.length || connection.conversation.resume_phase === 'awaiting_information' || connection.conversation.resume_phase === 'confirmed') ? <><button type="button" onClick={() => handleHandoff(false)} disabled={busy} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE]">Automatisering hervatten</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop en voorstellen verwijderen</button></> : <button type="button" onClick={() => { setStartPreviewOpen((open) => !open); setOutreachApproved(false); }} disabled={busy || !selectedJobId} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE] disabled:opacity-50"><MessageCircle className="mr-1 inline h-3.5 w-3.5" /> {startPreviewOpen ? 'Preview sluiten' : 'Datumvraag en opties bekijken'}</button>}
                 </div>
               </div>
-              {connection.conversation.automatic && <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-300">{!connection.conversation.phone_number_verified ? 'Er worden geen opdrachtgegevens of datumvoorstellen gedeeld voordat de klant dit nummer met JA bevestigt.' : connection.conversation.phase === 'awaiting_information' ? 'Er is nog geen datum gereserveerd: OptiGrid wacht op de ontbrekende installatiegegevens.' : `${connection.conversation.options.length} tijdelijke tijdslotreservering(en) actief in de testkalender. OptiGrid wacht op klantakkoord vóór definitieve bevestiging.`}</p>}
+              {connection.conversation.automatic && <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-300">{connection.conversation.phase === 'awaiting_information' ? 'Er is nog geen afspraak voorgesteld: OptiGrid wacht op de ontbrekende installatiegegevens.' : `${connection.conversation.options.length} onbevestigd testvoorstel(len). Er wordt geen capaciteit vastgehouden; OptiGrid controleert opnieuw na expliciet klantakkoord.`}</p>}
             </div>}
           </div>
 
@@ -307,8 +308,8 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
 
           <div className="mt-3 rounded-xl border border-white/80 bg-white/90 p-4 text-sm leading-6 text-slate-700 dark:border-slate-700 dark:bg-[#101C2E]/90 dark:text-slate-200">
             <div className="font-bold text-slate-900 dark:text-white">Wat er na de planningsrun gebeurt</div>
-            <p className="mt-1">Zodra de planner een FavorCool-testbon heeft verwerkt en WhatsApp verbonden is, vraagt OptiGrid eerst alleen of dit telefoonnummer juist is. Zonder expliciet JA worden geen opdrachtgegevens, installatievragen of datumvoorstellen gedeeld. Na bevestiging vraagt OptiGrid zo nodig ontbrekende installatiegegevens op en berekent de planner maximaal drie werkelijk beschikbare testmomenten. Als WhatsApp niet verbonden is, verschijnt dat als geblokkeerde gebeurtenis en kun je de test hier handmatig starten.</p>
-            <p className="mt-2">De momenten zijn tijdelijke testreserveringen in de FavorCool-testkalender. Geen moment wordt als bevestigd getoond zonder expliciet klantakkoord.</p>
+            <p className="mt-1">Zodra de planner een FavorCool-testbon heeft verwerkt en WhatsApp verbonden is, start de klantvraag automatisch naar dit ingestelde testnummer. Open installatievragen gaan eerst naar de klant; daarna berekent de planner één tot drie werkelijk beschikbare testmomenten en vraagt welke past. Als WhatsApp niet verbonden is, verschijnt dat als geblokkeerde gebeurtenis en kun je de test hier handmatig starten.</p>
+            <p className="mt-2">De momenten zijn onbevestigde testvoorstellen. Ze houden geen capaciteit vast. Pas na expliciet klantakkoord en een nieuwe beschikbaarheidscontrole wordt één moment bevestigd.</p>
           </div>
 
           <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-sm leading-5 text-teal-950 dark:text-teal-100">
@@ -351,7 +352,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
         {conversation?.options.length ? <div className="mt-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div><h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">Werkelijk berekende testmomenten</h4><p className="mt-0.5 text-xs text-slate-500">Bron: de actieve WhatsApp-conversatie.</p></div>
-            <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-sky-800 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200">Tijdelijke testreserveringen</span>
+            <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-sky-800 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200">Onbevestigde testvoorstellen</span>
           </div>
           <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {conversation.options.map((option, index) => {
@@ -361,15 +362,15 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
               return <article key={option.appointment_id} className={`overflow-hidden rounded-xl border bg-gradient-to-br p-4 shadow-sm ${confirmed ? 'border-emerald-300 from-emerald-50 to-white dark:border-emerald-900 dark:from-emerald-950/40 dark:to-[#101C2E]' : selected ? 'border-amber-300 from-amber-50 to-white dark:border-amber-900 dark:from-amber-950/40 dark:to-[#101C2E]' : 'border-sky-200 from-sky-50 to-white dark:border-sky-900/70 dark:from-sky-950/30 dark:to-[#101C2E]'}`}>
                 <div className="flex items-start justify-between gap-3">
                   <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-white text-sm font-bold text-slate-700 shadow-sm dark:bg-[#132238] dark:text-slate-100">{index + 1}</span>
-                  <span className={`rounded-full px-2 py-1 text-[10px] font-bold ${confirmed ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200' : waitingForAgreement ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200' : 'bg-sky-100 text-sky-800 dark:bg-sky-900/60 dark:text-sky-200'}`}>{confirmed ? 'Testafspraak bevestigd' : waitingForAgreement ? 'Wacht op expliciet akkoord' : 'Tijdelijk vastgehouden'}</span>
+                <span className={`rounded-full px-2 py-1 text-[10px] font-bold ${confirmed ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200' : waitingForAgreement ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200' : 'bg-sky-100 text-sky-800 dark:bg-sky-900/60 dark:text-sky-200'}`}>{confirmed ? 'Testafspraak bevestigd' : waitingForAgreement ? 'Wacht op expliciet akkoord' : 'Voorstel · geen capaciteitsblokkering'}</span>
                 </div>
                 <div className="mt-3 text-sm font-bold capitalize text-slate-950 dark:text-white">{formatSlotDate(option.start_iso)}</div>
                 <div className="mt-1 flex items-baseline gap-2 text-slate-700 dark:text-slate-200"><Clock3 className="h-4 w-4 text-teal-700 dark:text-teal-300" /><span className="font-mono text-base font-bold tabular-nums">{formatSlotTime(option.start_iso)}–{formatSlotTime(option.end_iso)}</span></div>
-                <p className="mt-3 border-t border-slate-200/80 pt-2.5 text-[11px] leading-4 text-slate-600 dark:border-slate-700 dark:text-slate-300">Testslot: niet bevestigd als gewone klantafspraak.</p>
+                <p className="mt-3 border-t border-slate-200/80 pt-2.5 text-[11px] leading-4 text-slate-600 dark:border-slate-700 dark:text-slate-300">Voorstel verloopt {option.expires_at ? new Intl.DateTimeFormat('nl-BE', { timeZone: 'Europe/Brussels', dateStyle: 'short', timeStyle: 'short' }).format(new Date(option.expires_at)) : '48 uur na aanmaak'}. Er wordt geen capaciteit vastgehouden.</p>
               </article>;
             })}
           </div>
-          <div className="mt-3 flex items-start gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-3 text-xs leading-5 text-sky-950 dark:border-sky-900/70 dark:bg-sky-950/30 dark:text-sky-100"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" /><p>Deze opties blokkeren tijdelijk capaciteit in de testkalender. Een gekozen moment wordt pas een bevestigde testafspraak na een expliciet “Ja, akkoord”. Andere testslots worden daarna vrijgegeven.</p></div>
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-3 text-xs leading-5 text-sky-950 dark:border-sky-900/70 dark:bg-sky-950/30 dark:text-sky-100"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" /><p>Deze onbevestigde voorstellen houden geen capaciteit vast. Een gekozen moment wordt pas een bevestigde testafspraak na een expliciet “Ja, akkoord” en een nieuwe beschikbaarheidscontrole. Andere voorstellen worden daarna verwijderd.</p></div>
         </div> : null}
       </section>}
 
@@ -381,6 +382,12 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
             {jobs.map((job) => <option key={job.id} value={job.id}>{job.reference_code} · {job.city || job.description || 'Installatieopdracht'}</option>)}
           </select>
         </div>
+        {selectedJob && inboxState.length > 0 && <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2.5 dark:border-slate-800 dark:bg-[#0B1423]" aria-label="Duurzame WhatsApp-inboxstatus">
+          <span className="mr-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">Inboxstatus</span>
+          {inboxState.slice(0, 6).map((item) => <span key={item.id} title={item.error || `${item.attempts} pogingen`} className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${item.status === 'failed' || item.status === 'uncertain' ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-200' : item.status === 'pending' || item.status === 'processing' ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200'}`}>
+            {item.direction === 'inbound' ? 'In' : 'Uit'} · {item.status === 'processed' ? 'verwerkt' : item.status === 'sent' ? 'verzonden' : item.status === 'uncertain' ? 'status onzeker' : item.status === 'processing' ? 'in verwerking' : item.status === 'pending' ? 'in wachtrij' : item.status === 'failed' ? 'mislukt' : item.status}
+          </span>)}
+        </div>}
         <div className="grid min-h-[330px] lg:grid-cols-[minmax(0,1fr)_300px]">
           <div className="flex min-h-[330px] flex-col border-b border-slate-200 dark:border-slate-800 lg:border-b-0 lg:border-r">
             <div className="flex-1 space-y-3 overflow-y-auto bg-slate-50/60 p-4 dark:bg-[#0B1423]/50">
