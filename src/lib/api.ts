@@ -47,10 +47,11 @@ export type WhatsAppConnection = {
     selected_job_id: string | null;
     automatic: boolean;
     manual_handoff: boolean;
-    phase: 'idle' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
-    resume_phase: 'awaiting_date' | 'awaiting_confirmation' | null;
+    phase: 'idle' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
+    resume_phase: 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | null;
     options: { appointment_id: string; start_iso: string; end_iso: string }[];
     selected_option_id: string | null;
+    current_question_id: string | null;
     processed_message_ids: string[];
     customer_preference: string;
   };
