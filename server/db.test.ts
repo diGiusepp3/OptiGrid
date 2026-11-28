@@ -41,6 +41,8 @@ test('schema runner splits on statement terminators outside quoted defaults', as
 test('MySQL schema creates the application tables without importing operational records', async () => {
   const schema = await readFile(new URL('./schema.mysql.sql', import.meta.url), 'utf8');
   assert.match(schema, /CREATE TABLE IF NOT EXISTS companies/);
+  assert.match(schema, /calendar_color CHAR\(7\) NOT NULL DEFAULT '#22C55E'/);
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS technicians \([\s\S]*?calendar_color CHAR\(7\) NOT NULL DEFAULT '#22C55E'/);
   assert.match(schema, /CREATE TABLE IF NOT EXISTS jobs/);
   assert.match(schema, /company_id VARCHAR\(191\) NOT NULL/);
   assert.match(schema, /FOREIGN KEY \(company_id\) REFERENCES companies \(id\) ON DELETE CASCADE/);

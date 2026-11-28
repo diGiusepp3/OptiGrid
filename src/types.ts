@@ -65,6 +65,7 @@ export interface Technician {
   id: string;
   company_id: string;
   name: string;
+  calendar_color: string;
   employment_type: 'werknemer' | 'onderaannemer';
   main_warehouse_id: string | null;
   alternative_warehouse_ids: string[];

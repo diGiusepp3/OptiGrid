@@ -18,6 +18,7 @@ function makeInput(overrides: Partial<SchedulingInput> = {}): SchedulingInput {
     id,
     company_id: companyId,
     name: id,
+    calendar_color: '#22C55E',
     employment_type: 'werknemer' as const,
     main_warehouse_id: 'wh_test',
     alternative_warehouse_ids: [],

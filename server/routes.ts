@@ -15,6 +15,7 @@ import type {
   Warehouse,
 } from '../src/types.ts';
 import { db, DEFAULT_WORKING_HOURS, nowIso, seedDefaultCompanyConfig, uid } from './db.ts';
+import { DEFAULT_TECHNICIAN_CALENDAR_COLOR, isTechnicianCalendarColor } from './technician-color.ts';
 import { getAdapterStatusSummary } from './adapters.ts';
 import {
   analyzeJobWithCodexCLI,
@@ -170,6 +171,7 @@ function mapTechnician(r: any): Technician {
     id: r.id,
     company_id: r.company_id,
     name: r.name,
+    calendar_color: r.calendar_color || DEFAULT_TECHNICIAN_CALENDAR_COLOR,
     employment_type: r.employment_type,
     main_warehouse_id: r.main_warehouse_id,
     alternative_warehouse_ids: safeJsonParse(r.alternative_warehouse_ids_json, []),
@@ -1413,23 +1415,27 @@ apiRouter.get('/technicians', async (req: Request, res: Response) => {
 apiRouter.post('/technicians', async (req: Request, res: Response) => {
   const b = req.body || {};
   if (!b.company_id || !b.name) return res.status(400).json({ error: 'Naam van technieker is verplicht.' });
+  if (b.calendar_color !== undefined && !isTechnicianCalendarColor(b.calendar_color)) {
+    return res.status(400).json({ error: 'Kalenderkleur moet een hexkleur in de vorm #RRGGBB zijn.' });
+  }
   const id = uid('tech');
   const ts = nowIso();
   const boolOrNull = (v: unknown) => (v === true ? 1 : v === false ? 0 : null);
 
   await db.prepare(`
     INSERT INTO technicians (
-      id, company_id, name, employment_type, main_warehouse_id, alternative_warehouse_ids_json,
+      id, company_id, name, calendar_color, employment_type, main_warehouse_id, alternative_warehouse_ids_json,
       start_location, working_hours_json, availability_notes, unavailable_dates_json,
       skills_json, supported_brands_json, supported_install_types_json,
       has_driving_license, can_work_independently, can_work_at_height, can_act_as_helper,
       can_lead_team, can_join_dynamic_teams, daily_capacity_hours, experience_years,
       operational_restrictions, notes, validation_status, source, archived, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
   `).run(
     id,
     b.company_id,
     b.name.trim(),
+    b.calendar_color ?? DEFAULT_TECHNICIAN_CALENDAR_COLOR,
     b.employment_type || 'werknemer',
     b.main_warehouse_id || null,
     JSON.stringify(b.alternative_warehouse_ids || []),
@@ -1465,13 +1471,16 @@ apiRouter.put('/technicians/:id', async (req: Request, res: Response) => {
   const b = req.body || {};
   const ex = await db.prepare(`SELECT * FROM technicians WHERE id = ?`).get(req.params.id) as any;
   if (!ex) return res.status(404).json({ error: 'Technieker niet gevonden.' });
+  if (b.calendar_color !== undefined && !isTechnicianCalendarColor(b.calendar_color)) {
+    return res.status(400).json({ error: 'Kalenderkleur moet een hexkleur in de vorm #RRGGBB zijn.' });
+  }
   const ts = nowIso();
   const boolField = (val: unknown, prev: number | null) =>
     val === undefined ? prev : val === null ? null : val ? 1 : 0;
 
   await db.prepare(`
     UPDATE technicians SET
-      name=?, employment_type=?, main_warehouse_id=?, alternative_warehouse_ids_json=?,
+      name=?, calendar_color=?, employment_type=?, main_warehouse_id=?, alternative_warehouse_ids_json=?,
       start_location=?, working_hours_json=?, availability_notes=?, unavailable_dates_json=?,
       skills_json=?, supported_brands_json=?, supported_install_types_json=?,
       has_driving_license=?, can_work_independently=?, can_work_at_height=?, can_act_as_helper=?,
@@ -1480,6 +1489,7 @@ apiRouter.put('/technicians/:id', async (req: Request, res: Response) => {
     WHERE id=?
   `).run(
     b.name ?? ex.name,
+    b.calendar_color ?? ex.calendar_color ?? DEFAULT_TECHNICIAN_CALENDAR_COLOR,
     b.employment_type ?? ex.employment_type,
     b.main_warehouse_id !== undefined ? b.main_warehouse_id : ex.main_warehouse_id,
     b.alternative_warehouse_ids ? JSON.stringify(b.alternative_warehouse_ids) : ex.alternative_warehouse_ids_json,

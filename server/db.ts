@@ -5,6 +5,11 @@ import { fileURLToPath } from 'node:url';
 import mysql, { type ResultSetHeader } from 'mysql2/promise';
 import type { WorkingHoursMap } from '../src/types.ts';
 import { hashPassword, validatePassword } from './auth-crypto.ts';
+import {
+  DEFAULT_TECHNICIAN_CALENDAR_COLOR,
+  isTechnicianCalendarColor,
+  technicianCalendarColorAt,
+} from './technician-color.ts';
 
 const pool = mysql.createPool({
   host: process.env.MYSQL_HOST || '127.0.0.1',
@@ -167,6 +172,7 @@ export async function initDatabase(): Promise<void> {
   }
   const schemaPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'schema.mysql.sql');
   await db.exec(await fs.readFile(schemaPath, 'utf8'));
+  await ensureTechnicianCalendarColor();
   await ensureCompanyColumn('contact_email', "VARCHAR(320) NOT NULL DEFAULT ''");
   await ensureCompanyColumn('tenant_slug', "VARCHAR(191) NOT NULL DEFAULT ''");
   await ensureCompanyColumn('access_token_hash', "VARCHAR(128) NOT NULL DEFAULT ''");
@@ -214,6 +220,38 @@ async function ensureCompanyColumn(name: string, definition: string): Promise<vo
     `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'companies' AND COLUMN_NAME = ?`
   ).get<{ COLUMN_NAME: string }>(name);
   if (!column) await db.exec(`ALTER TABLE companies ADD COLUMN ${name} ${definition}`);
+}
+
+async function ensureTechnicianCalendarColor(): Promise<void> {
+  let column = await db.prepare(
+    `SELECT IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'technicians' AND COLUMN_NAME = 'calendar_color'`
+  ).get<{ IS_NULLABLE: 'YES' | 'NO'; COLUMN_DEFAULT: string | null }>();
+
+  const addedForMigration = !column;
+  if (!column) {
+    await db.exec('ALTER TABLE technicians ADD COLUMN calendar_color CHAR(7) NULL');
+    column = { IS_NULLABLE: 'YES', COLUMN_DEFAULT: null };
+  }
+
+  if (addedForMigration || column.IS_NULLABLE === 'YES') {
+    const technicians = await db.prepare(
+      'SELECT id, company_id, calendar_color FROM technicians ORDER BY company_id ASC, created_at ASC, id ASC'
+    ).all<{ id: string; company_id: string; calendar_color: string | null }>();
+    const colorIndexes = new Map<string, number>();
+
+    for (const technician of technicians) {
+      const colorIndex = colorIndexes.get(technician.company_id) || 0;
+      colorIndexes.set(technician.company_id, colorIndex + 1);
+      if (addedForMigration || !isTechnicianCalendarColor(technician.calendar_color)) {
+        await db.prepare('UPDATE technicians SET calendar_color = ? WHERE id = ?')
+          .run(technicianCalendarColorAt(colorIndex), technician.id);
+      }
+    }
+  }
+
+  if (column.IS_NULLABLE === 'YES' || column.COLUMN_DEFAULT !== DEFAULT_TECHNICIAN_CALENDAR_COLOR) {
+    await db.exec("ALTER TABLE technicians MODIFY COLUMN calendar_color CHAR(7) NOT NULL DEFAULT '#22C55E'");
+  }
 }
 
 export async function seedDefaultCompanyConfig(companyId: string, maxIndoorUnits = 2): Promise<void> {

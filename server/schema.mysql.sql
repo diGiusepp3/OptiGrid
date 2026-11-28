@@ -40,6 +40,7 @@
       id VARCHAR(191) PRIMARY KEY,
       company_id VARCHAR(191) NOT NULL,
       name LONGTEXT NOT NULL,
+      calendar_color CHAR(7) NOT NULL DEFAULT '#22C55E',
       employment_type LONGTEXT NOT NULL DEFAULT ('werknemer'),
       main_warehouse_id VARCHAR(191),
       alternative_warehouse_ids_json LONGTEXT NOT NULL DEFAULT ('[]'),
