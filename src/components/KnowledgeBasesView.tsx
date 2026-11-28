@@ -76,6 +76,38 @@ const MULTISPLIT_SKILL_OPTIONS = [
   'Multi-split vacumeren en druk-/lektest',
 ] as const;
 
+const TECHNICIAN_CALENDAR_COLORS = [
+  '#22C55E',
+  '#3B82F6',
+  '#F59E0B',
+  '#A855F7',
+  '#EF4444',
+  '#06B6D4',
+  '#F97316',
+  '#14B8A6',
+  '#EC4899',
+  '#84CC16',
+  '#6366F1',
+  '#64748B',
+] as const;
+
+type TechnicianWithCalendarColor = Technician & { calendar_color?: string };
+
+function technicianCalendarColor(technician: Technician, fallbackIndex: number): string {
+  const color = (technician as TechnicianWithCalendarColor).calendar_color;
+  const normalizedIndex = ((fallbackIndex % TECHNICIAN_CALENDAR_COLORS.length) + TECHNICIAN_CALENDAR_COLORS.length) % TECHNICIAN_CALENDAR_COLORS.length;
+  return color || TECHNICIAN_CALENDAR_COLORS[normalizedIndex];
+}
+
+function nextTechnicianCalendarColor(technicians: Technician[]): string {
+  const lastColor = technicians.length
+    ? (technicians[technicians.length - 1] as TechnicianWithCalendarColor).calendar_color
+    : undefined;
+  const lastColorIndex = TECHNICIAN_CALENDAR_COLORS.indexOf(lastColor as (typeof TECHNICIAN_CALENDAR_COLORS)[number]);
+  const nextIndex = lastColorIndex >= 0 ? (lastColorIndex + 1) % TECHNICIAN_CALENDAR_COLORS.length : technicians.length % TECHNICIAN_CALENDAR_COLORS.length;
+  return TECHNICIAN_CALENDAR_COLORS[nextIndex];
+}
+
 export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
   section,
   companyId,
@@ -99,6 +131,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
 
   // Technician form state (<1 min entry + full fields)
   const [tName, setTName] = useState('');
+  const [tCalendarColor, setTCalendarColor] = useState<string>(TECHNICIAN_CALENDAR_COLORS[0]);
   const [tType, setTType] = useState<'werknemer' | 'onderaannemer'>('werknemer');
   const [tMainWh, setTMainWh] = useState('');
   const [tAltWhs, setTAltWhs] = useState<string[]>([]);
@@ -195,6 +228,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
     setExtractMsg(null);
     if (section === 'techniekers') {
       setTName('');
+      setTCalendarColor(nextTechnicianCalendarColor(technicians));
       setTType('werknemer');
       setTMainWh(warehouses[0]?.id || '');
       setTAltWhs([]);
@@ -270,6 +304,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
   const openEditTech = (t: Technician) => {
     setEditingId(t.id);
     setTName(t.name);
+    setTCalendarColor(technicianCalendarColor(t, technicians.findIndex((technician) => technician.id === t.id)));
     setTType(t.employment_type);
     setTMainWh(t.main_warehouse_id || '');
     setTAltWhs(t.alternative_warehouse_ids || []);
@@ -355,6 +390,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
         const payload = {
           company_id: companyId,
           name: tName,
+          calendar_color: tCalendarColor,
           employment_type: tType,
           main_warehouse_id: tMainWh || null,
           alternative_warehouse_ids: tAltWhs,
@@ -684,6 +720,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
     () =>
       filteredTechs.map((t) => ({
         ...t,
+        calendar_color: technicianCalendarColor(t, technicians.findIndex((technician) => technician.id === t.id)),
         warehouse_name: warehouses.find((w) => w.id === t.main_warehouse_id)?.name || 'Onbekend',
         skills_text: t.skills.join(', '),
         brands_text: t.supported_brands.join(', '),
@@ -702,7 +739,25 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
 
   const techColumns = useMemo(
     () => [
-      { title: 'Naam', field: 'name', editor: 'input', headerSort: true, minWidth: 140 },
+      {
+        title: 'Naam',
+        field: 'name',
+        editor: 'input',
+        headerSort: true,
+        minWidth: 140,
+        formatter: (cell: any) => {
+          const wrap = document.createElement('div');
+          wrap.className = 'flex items-center gap-2 font-medium';
+          const colorMarker = document.createElement('span');
+          colorMarker.className = 'inline-block h-3 w-3 shrink-0 rounded-full ring-1 ring-black/10';
+          colorMarker.style.backgroundColor = cell.getRow().getData().calendar_color || TECHNICIAN_CALENDAR_COLORS[0];
+          colorMarker.setAttribute('aria-label', `Kalenderkleur ${cell.getRow().getData().calendar_color || TECHNICIAN_CALENDAR_COLORS[0]}`);
+          const name = document.createElement('span');
+          name.textContent = String(cell.getValue() || '');
+          wrap.append(colorMarker, name);
+          return wrap;
+        },
+      },
       {
         title: 'Statuut',
         field: 'employment_type',
@@ -1237,8 +1292,39 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
             {section === 'techniekers' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
-                  <label className="block font-semibold mb-1">Naam *</label>
+                  <label className="mb-1 flex items-center gap-2 font-semibold">
+                    <span className="inline-block h-3.5 w-3.5 rounded-full ring-1 ring-black/10" style={{ backgroundColor: tCalendarColor }} aria-label={`Kalenderkleur ${tCalendarColor}`} />
+                    Naam *
+                  </label>
                   <input required value={tName} onChange={(e) => setTName(e.target.value)} placeholder="bv. Pieter Claes" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1" htmlFor="technician-calendar-color">Kalenderkleur</label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="technician-calendar-color"
+                      type="color"
+                      value={tCalendarColor}
+                      onChange={(e) => setTCalendarColor(e.target.value.toUpperCase())}
+                      className="h-9 w-12 cursor-pointer rounded border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-[#0B1220]"
+                      aria-label="Kalenderkleur kiezen"
+                    />
+                    <span className="font-mono text-[11px] text-slate-500">{tCalendarColor}</span>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5" aria-label="Kleurenpalet">
+                    {TECHNICIAN_CALENDAR_COLORS.map((color) => (
+                      <button
+                        key={color}
+                        type="button"
+                        onClick={() => setTCalendarColor(color)}
+                        className={`h-5 w-5 rounded-full ring-1 ring-black/10 ${tCalendarColor.toUpperCase() === color ? 'outline outline-2 outline-offset-1 outline-slate-500' : ''}`}
+                        style={{ backgroundColor: color }}
+                        aria-label={`Kies kleur ${color}`}
+                        aria-pressed={tCalendarColor.toUpperCase() === color}
+                        title={color}
+                      />
+                    ))}
+                  </div>
                 </div>
                 <div>
                   <label className="block font-semibold mb-1">Statuut</label>
