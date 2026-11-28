@@ -148,6 +148,34 @@ test('reuses device model knowledge and records a real knowledge event', () => {
   assert.match(knowledgeEvent?.message || '', /hergebruikt/i);
 });
 
+test('applies the company duration estimate per indoor unit only when no stronger duration exists', () => {
+  const base = makeInput();
+  const companyRule = {
+    ...base.knowledgeItems[0],
+    id: 'know_duration_per_indoor_unit',
+    scope: 'bedrijf' as const,
+    title: 'Richtduur per binnenunit',
+    structured_rule: { duration_minutes_per_indoor_unit: 60 },
+    answer_text: 'Voorlopige richtduur: circa 60 minuten per binnenunit.',
+    source_ref: '',
+  };
+  const estimated = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, indoor_unit_count: 2, estimated_duration_minutes: null },
+    knowledgeItems: [companyRule],
+  });
+  assert.match(estimated.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '', /Duur: 120 min/);
+  assert.match(estimated.createdAppointments[0]?.assumptions.join(' ') || '', /60 minuten per binnenunit × 2 binnenunits = circa 120 minuten/);
+
+  const explicit = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, indoor_unit_count: 2, estimated_duration_minutes: 180 },
+    knowledgeItems: [companyRule],
+  });
+  assert.match(explicit.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '', /Duur: 180 min/);
+  assert.doesNotMatch(explicit.createdAppointments[0]?.assumptions.join(' ') || '', /per binnenunit/);
+});
+
 test('rejects a fixed team when one member lacks a required skill', () => {
   const input = makeInput({
     technicians: [

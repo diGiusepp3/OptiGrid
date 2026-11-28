@@ -484,6 +484,15 @@ function parseCustomerDuration(question: string, answer: string): number | null 
 
 async function askWhatsAppCustomerQuestion(companyId: string, jobId: string, question: any, includeIntro = false) {
   const state = await loadWhatsAppConversation(companyId);
+  const storedQuestion = String(question.question || '');
+  const customerQuestion = /(?:duur|minuten|uren).*?(?:wanneer|datum|dag)|(?:wanneer|datum|dag).*?(?:duur|minuten|uren)/i.test(storedQuestion)
+    ? 'Heeft u een gewenste datum of periode voor de installatie? Als u geen voorkeur heeft, zoeken wij zelf de eerstvolgende werkelijk beschikbare momenten.'
+    : storedQuestion;
+  if (customerQuestion !== storedQuestion) {
+    await db.prepare(`UPDATE ai_questions SET question = ? WHERE id = ? AND company_id = ? AND job_id = ? AND status = 'open'`)
+      .run(customerQuestion, question.id, companyId, jobId);
+    await logActivity(companyId, 'OptiGrid WhatsApp', 'Planningsvraag verduidelijkt voor klant', 'job', jobId, 'Alleen een optionele voorkeursdatum wordt aan de klant gevraagd; de werkduur wordt intern ingeschat.', 'deterministische_regels');
+  }
   state.selected_job_id = jobId;
   state.automatic = true;
   state.manual_handoff = false;
@@ -493,7 +502,7 @@ async function askWhatsAppCustomerQuestion(companyId: string, jobId: string, que
   state.options = [];
   await saveWhatsAppConversation(companyId, state);
   const prefix = includeIntro ? 'Ik verzamel eerst de ontbrekende installatiegegevens voordat ik beschikbare datums bereken. ' : '';
-  await sendWhatsAppConversationMessage(companyId, jobId, `${prefix}${String(question.question)}\n\nJe kunt gewoon in je eigen woorden antwoorden.`);
+  await sendWhatsAppConversationMessage(companyId, jobId, `${prefix}${customerQuestion}\n\nJe kunt gewoon in je eigen woorden antwoorden.`);
 }
 
 async function storeWhatsAppCustomerAnswer(companyId: string, jobId: string, question: any, answer: string) {

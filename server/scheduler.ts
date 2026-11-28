@@ -249,10 +249,14 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       });
 
     let knowledgeDurationMinutes: number | null = null;
+    let knowledgeDurationMinutesPerIndoorUnit: number | null = null;
     let knowledgeTeamSize: number | null = null;
     for (const k of matchingKnowledge) {
       if (typeof k.structured_rule?.duration_minutes === 'number' && !knowledgeDurationMinutes) {
         knowledgeDurationMinutes = k.structured_rule.duration_minutes;
+      }
+      if (k.scope === 'bedrijf' && typeof k.structured_rule?.duration_minutes_per_indoor_unit === 'number' && !knowledgeDurationMinutesPerIndoorUnit) {
+        knowledgeDurationMinutesPerIndoorUnit = k.structured_rule.duration_minutes_per_indoor_unit;
       }
       if (typeof k.structured_rule?.team_size === 'number' && !knowledgeTeamSize) {
         knowledgeTeamSize = k.structured_rule.team_size;
@@ -338,6 +342,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       knowledgeDurationMinutes ??
       (deviceDuration > 0 ? deviceDuration : null) ??
       job.ai_analysis?.proposed_duration_minutes ??
+      (indoorUnits && knowledgeDurationMinutesPerIndoorUnit ? Math.round(indoorUnits * knowledgeDurationMinutesPerIndoorUnit) : null) ??
       null;
 
     let effectiveTeamSize =
@@ -347,6 +352,15 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       (indoorUnits && indoorUnits >= 2 ? 2 : 1);
 
     const assumptions: string[] = [];
+    const usedPerIndoorUnitEstimate = job.estimated_duration_minutes == null
+      && knowledgeDurationMinutes == null
+      && !(deviceDuration > 0)
+      && job.ai_analysis?.proposed_duration_minutes == null
+      && indoorUnits !== null
+      && knowledgeDurationMinutesPerIndoorUnit !== null;
+    if (usedPerIndoorUnitEstimate) {
+      assumptions.push(`Interne richtduur uit bedrijfskennis: circa ${knowledgeDurationMinutesPerIndoorUnit} minuten per binnenunit × ${indoorUnits} binnenunits = circa ${effectiveDuration} minuten; dit is een schatting, geen historische meting.`);
+    }
 
     if (indoorUnits !== null && indoorUnits > maxIndoorUnits) {
       const msg = `Opdracht bevat ${indoorUnits} binnenunits, terwijl de bedrijfsregel maximaal ${maxIndoorUnits} binnenunits toestaat.`;
