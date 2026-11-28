@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 export type WhatsAppState = 'not_connected' | 'connecting' | 'waiting_for_qr' | 'connected' | 'stopped' | 'error';
 export type IncomingWhatsAppMessage = {
@@ -18,6 +19,8 @@ type Timer = ReturnType<typeof setTimeout>;
 type WhatsAppManagerOptions = {
   openSocket?: OpenSocket;
   resetLoggedOutSession?: () => Promise<void>;
+  persistConnectIntent?: (enabled: boolean) => Promise<void>;
+  readConnectIntent?: () => Promise<boolean>;
   makeQrDataUrl?: (qr: string) => Promise<string>;
   schedule?: (callback: () => void, delay: number) => Timer;
   cancel?: (timer: Timer) => void;
@@ -56,6 +59,34 @@ function assertSessionOutsideProject(sessionDir: string): void {
   const relative = path.relative(path.resolve(process.cwd()), sessionDir);
   if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) {
     throw new Error('WhatsApp-sessiemap moet buiten de Git-projectmap staan.');
+  }
+}
+
+function connectIntentFile(): string {
+  const sessionDir = sessionDirectory();
+  assertSessionOutsideProject(sessionDir);
+  return `${sessionDir}.connect-intent`;
+}
+
+async function persistDefaultConnectIntent(enabled: boolean): Promise<void> {
+  const sessionDir = sessionDirectory();
+  assertSessionOutsideProject(sessionDir);
+  const intentPath = connectIntentFile();
+  const parent = path.dirname(intentPath);
+  await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+  const tempPath = `${intentPath}.${process.pid}.${randomUUID()}.tmp`;
+  await fs.writeFile(tempPath, enabled ? 'enabled\n' : 'disabled\n', { encoding: 'utf8', mode: 0o600 });
+  await fs.chmod(tempPath, 0o600);
+  await fs.rename(tempPath, intentPath);
+  await fs.chmod(intentPath, 0o600);
+}
+
+async function readDefaultConnectIntent(): Promise<boolean> {
+  try {
+    const intent = await fs.readFile(connectIntentFile(), 'utf8');
+    return intent.trim() === 'enabled';
+  } catch {
+    return false;
   }
 }
 
@@ -117,6 +148,9 @@ export class WhatsAppManager {
   private startPromise: Promise<ReturnType<WhatsAppManager['getStatus']>> | null = null;
   private readonly openSocket: OpenSocket;
   private readonly resetLoggedOutSession: () => Promise<void>;
+  private readonly persistConnectIntent: (enabled: boolean) => Promise<void>;
+  private readonly readConnectIntent: () => Promise<boolean>;
+  private intentWrite = Promise.resolve();
   private readonly makeQrDataUrl: (qr: string) => Promise<string>;
   private readonly schedule: (callback: () => void, delay: number) => Timer;
   private readonly cancel: (timer: Timer) => void;
@@ -127,6 +161,8 @@ export class WhatsAppManager {
   public constructor(options: WhatsAppManagerOptions = {}) {
     this.openSocket = options.openSocket || openBaileysSocket;
     this.resetLoggedOutSession = options.resetLoggedOutSession || resetBaileysSession;
+    this.persistConnectIntent = options.persistConnectIntent || persistDefaultConnectIntent;
+    this.readConnectIntent = options.readConnectIntent || readDefaultConnectIntent;
     this.makeQrDataUrl = options.makeQrDataUrl || ((qr) => QRCode.toDataURL(qr, { errorCorrectionLevel: 'M', margin: 2, width: 300 }));
     this.schedule = options.schedule || ((callback, delay) => setTimeout(callback, delay));
     this.cancel = options.cancel || clearTimeout;
@@ -162,12 +198,30 @@ export class WhatsAppManager {
     this.connectedNumber = null;
     this.state = 'connecting';
     this.detail = 'WhatsApp-verbinding wordt gestart; wacht op QR-code.';
-    this.startPromise = this.connect(resetSession);
+    const operation = (async () => {
+      await this.writeConnectIntent(true);
+      if (this.manualStop) return this.getStatus();
+      return this.connect(resetSession);
+    })();
+    this.startPromise = operation;
     try {
       return await this.startPromise;
     } finally {
       this.startPromise = null;
     }
+  }
+
+  /** Resume only a previously opted-in session after the application has initialized its database. */
+  public async restoreAfterRestart(): Promise<{ restored: boolean; status: ReturnType<WhatsAppManager['getStatus']> }> {
+    if (!await this.readConnectIntent()) return { restored: false, status: this.getStatus() };
+    const status = await this.start();
+    return { restored: true, status };
+  }
+
+  private writeConnectIntent(enabled: boolean): Promise<void> {
+    const write = this.intentWrite.then(() => this.persistConnectIntent(enabled));
+    this.intentWrite = write.catch(() => undefined);
+    return write;
   }
 
   private async connect(resetSession = false): Promise<ReturnType<WhatsAppManager['getStatus']>> {
@@ -199,6 +253,7 @@ export class WhatsAppManager {
             this.connectedNumber = connected ? `+${connected}` : null;
             this.socket = null;
             this.generation++;
+            void this.writeConnectIntent(false).catch(() => undefined);
             await socket.logout().catch(() => undefined);
             return;
           }
@@ -221,6 +276,7 @@ export class WhatsAppManager {
             : loggedOut
               ? 'WhatsApp-sessie is afgemeld. Koppel opnieuw met een QR-code.'
               : 'WhatsApp-verbinding is verbroken; er wordt opnieuw verbinding gemaakt.';
+          if (loggedOut) void this.writeConnectIntent(false).catch(() => undefined);
           if (!this.manualStop && !loggedOut) this.scheduleReconnect();
         }
       });
@@ -287,6 +343,9 @@ export class WhatsAppManager {
     this.connectedNumber = null;
     this.state = 'stopped';
     this.detail = 'WhatsApp-verbinding handmatig gestopt; gekoppelde sessie blijft beveiligd opgeslagen.';
+    await this.writeConnectIntent(false).catch((error) => {
+      this.detail = `WhatsApp is gestopt, maar de herstelvoorkeur kon niet worden opgeslagen: ${error instanceof Error ? error.message : 'onbekende fout'}`;
+    });
     if (socket) await socket.end(undefined);
     return this.getStatus();
   }

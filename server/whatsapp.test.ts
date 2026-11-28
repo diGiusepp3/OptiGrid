@@ -39,15 +39,19 @@ function fakeSocket() {
 test('start is singleton and manual stop cancels pending reconnect', async () => {
   const created = fakeSocket();
   let openCount = 0;
+  let persistedIntent: boolean | null = null;
   const scheduled: Array<{ callback: () => void; delay: number; cancelled: boolean }> = [];
   const manager = new WhatsAppManager({
     openSocket: async () => { openCount++; return { socket: created.socket as never }; },
+    persistConnectIntent: async (enabled) => { persistedIntent = enabled; },
+    readConnectIntent: async () => false,
     schedule: (callback, delay) => { const item = { callback, delay, cancelled: false }; scheduled.push(item); return item as never; },
     cancel: (timer) => { const item = timer as unknown as { cancelled: boolean }; item.cancelled = true; },
     retryBaseMs: 100,
   });
   const [first, second] = await Promise.all([manager.start(), manager.start()]);
   assert.equal(openCount, 1);
+  assert.equal(persistedIntent, true);
   assert.equal(first.state, 'connecting');
   assert.equal(second.state, 'connecting');
 
@@ -59,6 +63,7 @@ test('start is singleton and manual stop cancels pending reconnect', async () =>
   assert.equal(manager.getStatus().state, 'error');
 
   await manager.stop();
+  assert.equal(persistedIntent, false);
   assert.equal(scheduled[0].cancelled, true);
   scheduled[0].callback();
   await Promise.resolve();
@@ -71,6 +76,8 @@ test('logged-out disconnect is distinct and does not reconnect automatically', a
   let scheduled = 0;
   const manager = new WhatsAppManager({
     openSocket: async () => ({ socket: created.socket as never }),
+    persistConnectIntent: async () => undefined,
+    readConnectIntent: async () => false,
     schedule: () => { scheduled++; return 1 as never; },
     cancel: () => undefined,
   });
@@ -91,6 +98,8 @@ test('reconnect delay grows exponentially and stops at the configured bound', as
       sockets.push(created);
       return { socket: created.socket as never };
     },
+    persistConnectIntent: async () => undefined,
+    readConnectIntent: async () => false,
     schedule: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer as never; },
     cancel: () => undefined,
     retryBaseMs: 100,
@@ -108,6 +117,24 @@ test('reconnect delay grows exponentially and stops at the configured bound', as
   }
   assert.equal(sockets.length, 4);
   assert.equal(timers.length, 3);
+});
+
+test('restart restoration requires a persisted opt-in', async () => {
+  let storedIntent = false;
+  let openCount = 0;
+  const notOptedIn = new WhatsAppManager({
+    openSocket: async () => { openCount++; return { socket: fakeSocket().socket as never }; },
+    persistConnectIntent: async (enabled) => { storedIntent = enabled; },
+    readConnectIntent: async () => storedIntent,
+  });
+  const skipped = await notOptedIn.restoreAfterRestart();
+  assert.equal(skipped.restored, false);
+  assert.equal(openCount, 0);
+
+  storedIntent = true;
+  const restored = await notOptedIn.restoreAfterRestart();
+  assert.equal(restored.restored, true);
+  assert.equal(openCount, 1);
 });
 
 test('a preferred date is not appointment approval; an explicit yes is', () => {
