@@ -189,6 +189,48 @@ test('rejects a fixed team when one member lacks a required skill', () => {
   assert.match(result.run.team_combinations[0].reasons.join(' '), /Mist vereiste competenties/);
 });
 
+test('does not treat the same job\'s prior proposal as a calendar conflict on replanning', () => {
+  const base = makeInput();
+  const priorProposal = {
+    id: 'appt_previous_test_proposal',
+    company_id: base.companyId,
+    job_id: base.job.id,
+    title: 'TESTVOORSTEL · SIM-TEST-001',
+    start_iso: '2030-01-02T08:00:00',
+    end_iso: '2030-01-02T12:00:00',
+    technician_ids: ['lead_test', 'helper_test'],
+    team_id: 'team_test',
+    warehouse_id: 'wh_test',
+    status: 'voorstel' as const,
+    is_simulation: true,
+    assumptions: [],
+    notes: '',
+    created_by: 'OptiGrid Planner',
+    created_at: '2030-01-01T00:00:00.000Z',
+    updated_at: '2030-01-01T00:00:00.000Z',
+  };
+  const oneDayHorizon = {
+    id: 'rule_one_day_horizon',
+    company_id: base.companyId,
+    category: 'Planning' as const,
+    rule_key: 'planning_horizon_days',
+    label: 'Eén dag testhorizon',
+    description: 'Testregel',
+    rule_type: 'numeriek' as const,
+    value: 1,
+    enabled: true,
+    updated_at: '2030-01-01T00:00:00.000Z',
+  };
+  const result = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    existingAppointments: [priorProposal],
+    rules: [oneDayHorizon],
+  });
+
+  assert.equal(result.run.status, 'voltooid');
+  assert.equal(result.createdAppointments[0]?.start_iso.startsWith('2030-01-02'), true);
+});
+
 test('uses multisplit indoor-unit capacity skills when checking a team', () => {
   const base = makeInput();
   const multiSplitJob = {

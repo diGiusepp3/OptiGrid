@@ -717,6 +717,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       }
       if (preventOverlap) {
         for (const appt of input.existingAppointments) {
+          if (appt.job_id === job.id && appt.status === 'voorstel') continue;
           if (!appt.technician_ids.includes(tech.id)) continue;
           if (!appt.start_iso.startsWith(dateYmd)) continue;
           const aStart = timeToMinutes(appt.start_iso.slice(11, 16));
