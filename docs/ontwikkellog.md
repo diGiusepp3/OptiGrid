@@ -98,3 +98,4 @@
 - De planner vergelijkt een expliciete unitcapaciteit met het aantal binnenunits op de opdracht. Een profiel met `Multi-split montage tot 2 binnenunits` wordt daardoor uitgesloten bij drie units, ook wanneer de algemene Multi-split-tag aanwezig is.
 - Aan 15 bestaande, expliciet fictieve FavorCool-testtechniekers zijn capaciteiten van 2, 3 of 4 binnenunits toegevoegd; drie senior testprofielen kregen ook de twee afwerkingsskills. Alle profielen blijven `te_controleren` en hun notities blijven aangeven dat het om niet-bevestigde testdata gaat.
 - Een scheduler-test controleert dat een 2-unit capaciteit niet voldoet aan een 3-unit opdracht en dat een 3-unit capaciteit wel voldoet.
+- De update is gepubliceerd in commit `0cce444` op `master` en uitgerold naar de bestaande `optigrid.service`; de productiepagina toont de zes multisplit-checkboxes. De WhatsApp-testverbinding is na de serverherstart opnieuw verbonden met het toegestane plannernummer.
