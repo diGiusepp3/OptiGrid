@@ -60,3 +60,9 @@
 - Een WhatsApp `loggedOut`-status liet Baileys ongeldige opgeslagen sleutels opnieuw proberen, waardoor geen verse QR verscheen. Alleen na de expliciete loggedOut-status ruimt een nieuwe, door de gebruiker gestarte koppeling die onbruikbare sessie op en vraagt een nieuwe QR.
 - De wijziging is uitgerold naar de bestaande `optigrid.service`; de live site en lokale endpoint antwoordden HTTP 200. `npm run lint`, `npm run build` en alle 20 bestaande tests slagen.
 - Er is geen klantbericht verzonden en geen afspraak gereserveerd of bevestigd. De vernieuwde QR is zichtbaar; de plannertelefoon moet die nog scannen voordat een echte conversatietest verder kan.
+
+### Testvoortgang na QR-herstel — 28 november 2026
+
+- De plannertelefoon is gekoppeld als +32 456 20 73 54. Baileys gaf na QR-scan eerst de verwachte 515-restart; een herstart met de opgeslagen, geldige inloggegevens bracht de status op `connected`.
+- De echte testconversatie is gestart op `SIM-OFF2524853`. Het eerste uitgaande WhatsApp-bericht is via de allowlist naar het klanttestnummer verzonden en persistent opgeslagen in `job_communications`: OptiGrid vraagt hoeveel minuten de installatie duurt.
+- Er zijn nog geen tijdsloten berekend of gereserveerd: OptiGrid wacht op het klantantwoord. Automatische herstart bij Baileys-code 515 blijft een verbeterpunt; deze keer is de herverbinding handmatig via de bestaande Connect-knop uitgevoerd.
