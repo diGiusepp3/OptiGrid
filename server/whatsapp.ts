@@ -26,6 +26,7 @@ class WhatsAppManager {
   private messageHandler: ((message: IncomingWhatsAppMessage) => Promise<void>) | null = null;
   private manualStop = false;
   private generation = 0;
+  private sessionLoggedOut = false;
 
   public onMessage(handler: (message: IncomingWhatsAppMessage) => Promise<void>) {
     this.messageHandler = handler;
@@ -81,7 +82,15 @@ class WhatsAppManager {
     this.connectedNumber = null;
 
     try {
-      const sessionDir = await this.prepareSessionDirectory();
+      let sessionDir = await this.prepareSessionDirectory();
+      if (this.sessionLoggedOut) {
+        // WhatsApp has explicitly invalidated these credentials (401/loggedOut).
+        // Clear only that irrecoverable session so the next user-requested connect
+        // starts a fresh QR flow instead of retrying invalid credentials forever.
+        await fs.rm(sessionDir, { recursive: true, force: true });
+        sessionDir = await this.prepareSessionDirectory();
+        this.sessionLoggedOut = false;
+      }
       const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
       const socket = makeWASocket({
         auth: state,
@@ -129,6 +138,7 @@ class WhatsAppManager {
           this.qrDataUrl = null;
           const code = (lastDisconnect?.error as any)?.output?.statusCode;
           const loggedOut = code === DisconnectReason.loggedOut;
+          if (loggedOut) this.sessionLoggedOut = true;
           this.state = this.manualStop ? 'stopped' : loggedOut ? 'not_connected' : 'error';
           this.detail = this.manualStop
             ? 'WhatsApp-verbinding handmatig gestopt.'
