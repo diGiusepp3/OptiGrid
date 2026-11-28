@@ -31,6 +31,9 @@ export type QueuedWhatsAppOutbound = {
   text: string;
 };
 
+export type WhatsAppConversationTarget = { companyId: string; jobId: string };
+export type WhatsAppInboundHandler = (message: IncomingWhatsAppMessage) => Promise<void | WhatsAppConversationTarget>;
+
 function makeInboundQueueId(providerMessageId: string): string {
   return `wa_in_${createHash('sha256').update(providerMessageId).digest('hex')}`;
 }
@@ -112,12 +115,19 @@ async function fail(row: WhatsAppQueueRow, error: unknown): Promise<void> {
   `).run(terminal ? 'failed' : 'pending', delaySeconds, errorText(error), row.id);
 }
 
-export async function processNextWhatsAppInbound(handle: (message: IncomingWhatsAppMessage) => Promise<void>): Promise<boolean> {
+export async function processNextWhatsAppInbound(handle: WhatsAppInboundHandler): Promise<boolean> {
   const row = await claimNext('inbound');
   if (!row) return false;
   try {
     const message = parsePayload<InboundPayload>(row.payload_json);
-    await handle({ ...message });
+    const target = await handle({ ...message });
+    if (target?.companyId && target.jobId) {
+      await db.prepare(`
+        UPDATE whatsapp_messages
+        SET company_id = ?, job_id = ?, updated_at = DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ')
+        WHERE id = ? AND status = 'processing'
+      `).run(target.companyId, target.jobId, row.id);
+    }
     await finish(row.id, 'processed');
   } catch (error) {
     await fail(row, error);
@@ -162,7 +172,7 @@ export async function processNextWhatsAppOutbound(send: (message: QueuedWhatsApp
 }
 
 export type WhatsAppQueueWorkers = {
-  handleInbound: (message: IncomingWhatsAppMessage) => Promise<void>;
+  handleInbound: WhatsAppInboundHandler;
   sendOutbound: (message: QueuedWhatsAppOutbound) => Promise<unknown>;
   intervalMs?: number;
 };
