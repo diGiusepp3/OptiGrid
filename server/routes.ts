@@ -990,10 +990,27 @@ apiRouter.post('/whatsapp/handoff', async (req: Request, res: Response) => {
     state.resume_phase = null;
     if (state.phase === 'awaiting_information') {
       const question = await getNextWhatsAppQuestion(companyId, state.selected_job_id, state.current_question_id);
-      if (!question) return res.status(409).json({ error: 'Er staat geen open installatievraag meer om te hervatten.' });
-      state.current_question_id = String(question.id);
-      await saveWhatsAppConversation(companyId, state);
-      await sendWhatsAppConversationMessage(companyId, state.selected_job_id, `${String(question.question)}\n\nJe kunt gewoon in je eigen woorden antwoorden.`);
+      if (question) {
+        await askWhatsAppCustomerQuestion(companyId, state.selected_job_id, question);
+      } else {
+        const options = await createWhatsAppDateOptions(companyId, state.selected_job_id, state.options.map((option) => option.appointment_id));
+        state.options = options.map((option) => ({ appointment_id: option.id, start_iso: option.start_iso, end_iso: option.end_iso }));
+        state.current_question_id = null;
+        state.phase = 'awaiting_date';
+        await saveWhatsAppConversation(companyId, state);
+        try {
+          await sendWhatsAppConversationMessage(companyId, state.selected_job_id, formatWhatsAppOptions(options, state.customer_preference));
+        } catch (error) {
+          await releaseWhatsAppHolds(companyId, state.selected_job_id, state.options.map((option) => option.appointment_id));
+          state.options = [];
+          state.automatic = false;
+          state.manual_handoff = true;
+          state.phase = 'handoff';
+          state.resume_phase = 'awaiting_information';
+          await saveWhatsAppConversation(companyId, state);
+          throw error;
+        }
+      }
     }
   }
   await saveWhatsAppConversation(companyId, state);
