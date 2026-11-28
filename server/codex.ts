@@ -6,6 +6,10 @@ import path from 'path';
 import type { JobAIAnalysis, KnowledgeItem, ResultSourceType } from '../src/types.ts';
 import { doclingAdapter, sqliteVecAdapter } from './adapters.ts';
 import { db, nowIso, uid } from './db.ts';
+import {
+  interpretWhatsAppMessage,
+  type WhatsAppIntentKind,
+} from './whatsapp-intelligence.ts';
 
 function sha256(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex');
@@ -937,7 +941,7 @@ VOORBEELDRIJEN: ${JSON.stringify(params.sampleRows.slice(0, 3))}`;
 }
 
 export type WhatsAppIntent = {
-  intent: 'choose_option' | 'request_alternative' | 'technical_question' | 'agree' | 'reject' | 'other';
+  intent: WhatsAppIntentKind;
   selected_date: string;
   customer_preference: string;
   knowledge_ids: string[];
@@ -955,65 +959,55 @@ export async function interpretWhatsAppMessageWithCodex(params: {
   knowledge: { id: string; title: string; answer_text: string }[];
 }): Promise<WhatsAppIntent> {
   const startMs = Date.now();
-  const schema: Record<string, unknown> = {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      intent: { type: 'string', enum: ['choose_option', 'request_alternative', 'technical_question', 'agree', 'reject', 'other'] },
-      selected_date: { type: 'string' },
-      customer_preference: { type: 'string' },
-      knowledge_ids: { type: 'array', items: { type: 'string' } },
-      response_text: { type: 'string' },
-      confidence: { type: 'number', minimum: 0, maximum: 1 },
-      requires_handoff: { type: 'boolean' },
+  const usage: { current: { inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean } | null } = { current: null };
+  const interpreted = await interpretWhatsAppMessage({
+    message: params.message,
+    context: {
+      job_summary: params.jobSummary,
+      options: params.options,
+      knowledge: params.knowledge,
     },
-    required: ['intent', 'selected_date', 'customer_preference', 'knowledge_ids', 'response_text', 'confidence', 'requires_handoff'],
-  };
-  const prompt = `Interpreteer het bericht van een klant in een strikt testgesprek voor HVAC-planning. Geef geen planning of technische feiten die niet in de gegevens staan.
-
-Regels:
-- Kies een datum alleen als de klant één van de werkelijk aangeboden opties duidelijk kiest.
-- Een losse datum buiten de opties is een verzoek om een alternatief; keur die datum niet goed.
-- Bij een technische vraag mag response_text alleen informatie uit de opgegeven kennisitems parafraseren. Vermeld de bijbehorende kennisitem-id's. Als de kennis niet volstaat, laat response_text leeg en zet requires_handoff true.
-- Bij onduidelijke intentie: requires_handoff true.
-- Houd response_text kort en in het Nederlands.
-- Stuur geen bevestiging; de server controleert beschikbaarheid en maakt de afspraak.
-
-OPDRACHT: ${params.jobSummary}
-AANGEBODEN OPTIES: ${JSON.stringify(params.options)}
-GEVALIDEERDE KENNIS: ${JSON.stringify(params.knowledge)}
-KLANTBERICHT: ${params.message}`;
-
-  const { data, inputTokens, outputTokens, modelLabel, isLocal } = await runCodexSingleShot({ prompt, schema, timeoutMs: 45_000 });
-  const validKnowledge = new Set(params.knowledge.map((item) => item.id));
-  const knowledgeIds = Array.isArray(data?.knowledge_ids)
-    ? data.knowledge_ids.map((id: unknown) => String(id)).filter((id: string) => validKnowledge.has(id))
-    : [];
-  const requiresHandoff = Boolean(data?.requires_handoff)
-    || (data?.intent === 'technical_question' && (!String(data?.response_text || '').trim() || knowledgeIds.length === 0));
-
-  await logUsage({
-    companyId: params.companyId,
-    jobId: params.jobId,
-    operation: 'WhatsApp-testbericht interpreteren',
-    model: modelLabel,
-    sourceType: 'codex_cli',
-    inputTokens,
-    outputTokens,
-    cached: false,
-    isLocal,
-    durationMs: Date.now() - startMs,
+    provider: async (prompt, schema) => {
+      const result = await runCodexSingleShot({ prompt, schema, timeoutMs: 45_000 });
+      usage.current = {
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
+        modelLabel: result.modelLabel,
+        isLocal: result.isLocal,
+      };
+      return result.data;
+    },
   });
 
+  if (usage.current) {
+    await logUsage({
+      companyId: params.companyId,
+      jobId: params.jobId,
+      operation: 'WhatsApp-testbericht interpreteren',
+      model: usage.current.modelLabel,
+      sourceType: 'codex_cli',
+      inputTokens: usage.current.inputTokens,
+      outputTokens: usage.current.outputTokens,
+      cached: false,
+      isLocal: usage.current.isLocal,
+      durationMs: Date.now() - startMs,
+    });
+  }
+
+  const priority: WhatsAppIntentKind[] = ['choose_option', 'request_alternative', 'technical_question', 'agree', 'reject', 'other'];
+  const intent = priority.find((candidate) => interpreted.intents.includes(candidate)) || 'other';
+  const selectedOption = interpreted.selected_option_ids[0];
+  const selectedDate = selectedOption
+    ? params.options.find((option) => option.id === selectedOption)?.start_iso || ''
+    : interpreted.selected_date;
+
   return {
-    intent: ['choose_option', 'request_alternative', 'technical_question', 'agree', 'reject', 'other'].includes(data?.intent)
-      ? data.intent
-      : 'other',
-    selected_date: String(data?.selected_date || ''),
-    customer_preference: String(data?.customer_preference || ''),
-    knowledge_ids: knowledgeIds,
-    response_text: requiresHandoff ? '' : String(data?.response_text || ''),
-    confidence: Math.max(0, Math.min(1, Number(data?.confidence) || 0)),
-    requires_handoff: requiresHandoff,
+    intent,
+    selected_date: selectedDate,
+    customer_preference: interpreted.customer_preferences.join('; '),
+    knowledge_ids: interpreted.knowledge_ids,
+    response_text: interpreted.reply_guidance,
+    confidence: interpreted.confidence,
+    requires_handoff: interpreted.requires_handoff,
   };
 }

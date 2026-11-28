@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppPhone, whatsappManager, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
+import { interpretWhatsAppMessage } from './whatsapp-intelligence.ts';
 
 test('WhatsApp transport does not connect when the server module is imported', () => {
   assert.equal(whatsappManager.getStatus().state, 'not_connected');
@@ -18,7 +19,102 @@ test('incoming customer allowlist accepts only the one approved client number', 
 test('a preferred date is not appointment approval; an explicit yes is', () => {
   assert.equal(isExplicitAppointmentAgreement('1'), false);
   assert.equal(isExplicitAppointmentAgreement('Dinsdag past goed.'), false);
-  assert.equal(isExplicitAppointmentAgreement('Ja, die datum past'), true);
+  assert.equal(isExplicitAppointmentAgreement('Ja'), false);
+  assert.equal(isExplicitAppointmentAgreement('Ja, die datum past'), false);
+  assert.equal(isExplicitAppointmentAgreement('Ja, akkoord met deze afspraak.'), true);
+  assert.equal(isExplicitAppointmentAgreement('Ik bevestig hierbij definitief.'), true);
+  assert.equal(isExplicitAppointmentAgreement('Akkoord, maar liever woensdag.'), false);
+  assert.equal(isExplicitAppointmentAgreement('Ja, maar een andere dag.'), false);
+  assert.equal(isExplicitAppointmentAgreement('Ja, hoe lang duurt de installatie?'), false);
   assert.equal(isExplicitAppointmentAgreement('Nee, later graag'), false);
   assert.equal(isExplicitAppointmentAgreement('Ja, maar graag een andere datum'), false);
+});
+
+test('WhatsApp intelligence bounds context and resolves a Brussels weekday to offered options', async () => {
+  let prompt = '';
+  const result = await interpretWhatsAppMessage({
+    message: 'Woensdag lukt, graag in de voormiddag.',
+    now: new Date('2026-11-28T12:00:00Z'),
+    context: {
+      history: Array.from({ length: 30 }, (_, index) => ({ role: 'customer' as const, text: `turn-${index}` })),
+      facts: { address: 'Leuven' },
+      active_slots: { installatieduur: '6 uur' },
+      options: [
+        { id: 'mon', start_iso: '2026-11-30T08:00:00+01:00', end_iso: '2026-11-30T12:00:00+01:00' },
+        { id: 'wed', start_iso: '2026-12-02T08:00:00+01:00', end_iso: '2026-12-02T12:00:00+01:00' },
+      ],
+      knowledge: [],
+    },
+    provider: async (input) => {
+      prompt = input;
+      return {
+        intents: ['choose_option', 'other'], selected_option_ids: ['forged-id'], selected_date: '',
+        customer_preferences: ['voormiddag'], knowledge_ids: ['fake-knowledge'], reply_guidance: 'ignored',
+        confidence: 0.91, requires_handoff: false,
+      };
+    },
+  });
+  assert.equal(prompt.includes('turn-29'), true);
+  assert.equal(prompt.includes('turn-17'), false);
+  assert.deepEqual(result.selected_option_ids, ['wed']);
+  assert.equal(result.selected_date, '2026-12-02');
+  assert.deepEqual(result.customer_preferences, ['voormiddag']);
+  assert.deepEqual(result.knowledge_ids, []);
+  assert.deepEqual(result.actions, [{ type: 'select_option', option_id: 'wed' }]);
+});
+
+test('technical reply guidance is limited to supplied knowledge and unknown details hand off', async () => {
+  const context = {
+    knowledge: [{ id: 'k1', title: 'Elektrische aansluiting', answer_text: 'De aansluiting moet door een erkend elektricien worden gecontroleerd.' }],
+  };
+  const safe = await interpretWhatsAppMessage({
+    message: 'Wie controleert de aansluiting?', context,
+    provider: async () => ({
+      intents: ['technical_question'], selected_option_ids: [], selected_date: '', customer_preferences: [],
+      knowledge_ids: ['k1'], reply_guidance: 'Verzonnen modelantwoord.', confidence: 0.9, requires_handoff: false,
+    }),
+  });
+  assert.equal(safe.reply_guidance, context.knowledge[0].answer_text);
+  const unknown = await interpretWhatsAppMessage({
+    message: 'Wat is de exacte zekeringwaarde?', context,
+    provider: async () => ({
+      intents: ['technical_question'], selected_option_ids: [], selected_date: '', customer_preferences: [],
+      knowledge_ids: ['untrusted'], reply_guidance: 'De zekering is 16 A.', confidence: 0.99, requires_handoff: false,
+    }),
+  });
+  assert.equal(unknown.reply_guidance, '');
+  assert.equal(unknown.requires_handoff, true);
+  assert.deepEqual(unknown.actions, [{ type: 'handoff' }]);
+});
+
+test('compound assent with an alternative or question never becomes an appointment choice', async () => {
+  for (const message of ['Ja, maar graag een andere dag.', 'Ja, hoe lang duurt de installatie?']) {
+    const result = await interpretWhatsAppMessage({
+      message,
+      context: { options: [{ id: 'slot-1', start_iso: '2026-12-02T08:00:00+01:00', end_iso: '2026-12-02T12:00:00+01:00' }] },
+      provider: async () => ({
+        intents: ['agree', 'choose_option', 'technical_question'], selected_option_ids: ['slot-1'], selected_date: '2026-12-02',
+        customer_preferences: ['andere dag'], knowledge_ids: [], reply_guidance: 'unsupported', confidence: 0.99, requires_handoff: false,
+      }),
+    });
+    assert.equal(result.intents.includes('agree'), false);
+    assert.deepEqual(result.selected_option_ids, []);
+    assert.equal(result.actions.some((action) => action.type === 'select_option'), false);
+  }
+});
+
+test('a weekday preference matching several offered slots is not a slot selection', async () => {
+  const result = await interpretWhatsAppMessage({
+    message: 'Vrijdag na 10 uur past het best.', now: new Date('2026-11-28T12:00:00Z'),
+    context: { options: [
+      { id: 'fri-1', start_iso: '2026-12-04T10:00:00+01:00', end_iso: '2026-12-04T12:00:00+01:00' },
+      { id: 'fri-2', start_iso: '2026-12-04T14:00:00+01:00', end_iso: '2026-12-04T16:00:00+01:00' },
+    ] },
+    provider: async () => ({
+      intents: ['choose_option'], selected_option_ids: ['fri-1'], selected_date: '', customer_preferences: ['na 10 uur'],
+      knowledge_ids: [], reply_guidance: '', confidence: 0.9, requires_handoff: false,
+    }),
+  });
+  assert.deepEqual(result.selected_option_ids, []);
+  assert.equal(result.intents.includes('choose_option'), false);
 });
