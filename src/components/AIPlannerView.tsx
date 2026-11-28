@@ -34,7 +34,7 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
           <div>
             <h1 className="font-display text-2xl font-bold text-[#0B1220] dark:text-[#F0F5F9]">AI Planner</h1>
             <p className="text-sm text-slate-500 dark:text-slate-400">
-              Deterministische constraint-gebaseerde planning gecombineerd met multimodale Codex CLI-analyse en lokale kennisregels.
+              Deterministische constraint-gebaseerde planning gecombineerd met multimodale AI-analyse en lokale kennisregels.
             </p>
           </div>
           <button

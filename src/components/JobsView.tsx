@@ -243,7 +243,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
       await onRefresh();
       setActiveTab('ai-analyse');
     } catch (err: any) {
-      setAnalyzeError(err.message || 'Codex CLI-analyse kon niet worden uitgevoerd.');
+      setAnalyzeError(err.message || 'AI-analyse kon niet worden uitgevoerd.');
     } finally {
       setAnalyzing(false);
     }
@@ -308,7 +308,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
               className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#17283E] text-xs font-semibold text-[#0B1220] dark:text-[#F0F5F9] hover:border-[#36D9AE] transition-colors"
             >
               {analyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[#36D9AE]" /> : <Sparkles className="w-3.5 h-3.5 text-[#36D9AE]" />}
-              <span>{analyzing ? 'Codex CLI analyseert...' : 'Analyseer met Codex CLI'}</span>
+              <span>{analyzing ? 'AI analyseert...' : 'Analyseer met AI'}</span>
             </button>
 
             <button
@@ -559,7 +559,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
                         {!ai ? (
                           <div className="py-8 text-center space-y-3">
                             <p className="text-xs text-slate-500">
-                              Nog geen Codex CLI / multimodale foto-analyse uitgevoerd voor deze opdracht. Upload eventueel eerst foto’s aan de rechterzijde en klik op analyseren.
+                              Nog geen multimodale AI-fotoanalyse uitgevoerd voor deze opdracht. Upload eventueel eerst foto’s aan de rechterzijde en klik op analyseren.
                             </p>
                             <button
                               type="button"
@@ -568,7 +568,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
                               className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#36D9AE] text-[#0B1220] text-xs font-bold"
                             >
                               <Sparkles className="w-3.5 h-3.5" />
-                              <span>{analyzing ? 'Analyseren...' : 'Start Codex CLI-analyse'}</span>
+                              <span>{analyzing ? 'Analyseren...' : 'Start AI-analyse'}</span>
                             </button>
                           </div>
                         ) : (
@@ -809,7 +809,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
             </div>
           </div>
 
-          {/* Right 4 cols: Associated Photographs & Codex CLI Trigger */}
+          {/* Right 4 cols: Associated Photographs & AI Trigger */}
           <div className="lg:col-span-4 space-y-4">
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-5 space-y-4">
               <div className="flex items-center justify-between">
@@ -868,7 +868,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
                     className="w-full py-2.5 rounded-lg bg-[#17283E] text-[#36D9AE] text-xs font-bold hover:bg-[#1f3552] transition-colors flex items-center justify-center gap-2"
                   >
                     {analyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                    <span>{analyzing ? 'Analyseren...' : "Analyseer foto's met Codex CLI"}</span>
+                    <span>{analyzing ? 'Analyseren...' : "Analyseer foto's met AI"}</span>
                   </button>
                 </div>
               )}
