@@ -951,6 +951,7 @@ export type WhatsAppIntent = {
   customer_preferences: string[];
   knowledge_ids: string[];
   response_text: string;
+  reply_guidance: string;
   confidence: number;
   requires_handoff: boolean;
   actions: WhatsAppProposedAction[];
@@ -1018,6 +1019,7 @@ export async function interpretWhatsAppMessageWithCodex(params: {
     customer_preferences: interpreted.customer_preferences,
     knowledge_ids: interpreted.knowledge_ids,
     response_text: interpreted.reply_guidance,
+    reply_guidance: interpreted.reply_guidance,
     confidence: interpreted.confidence,
     requires_handoff: interpreted.requires_handoff,
     actions: interpreted.actions,
