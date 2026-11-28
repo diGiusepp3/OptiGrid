@@ -152,6 +152,24 @@ function inferInstallationType(job: Job, matchedDevices: Device[]): string | nul
   return null;
 }
 
+function technicianHasRequiredSkill(skills: string[], requiredSkill: string, indoorUnits: number | null): boolean {
+  if (requiredSkill.toLowerCase() !== 'multi-split montage') {
+    return skills.some((skill) => skill.toLowerCase() === requiredSkill.toLowerCase());
+  }
+
+  const capacities = skills.flatMap((skill) => {
+    const capacity = skill.match(/^multi-split montage tot (\d+) binnenunits$/i);
+    return capacity ? [Number(capacity[1])] : [];
+  });
+
+  if (capacities.length > 0 && indoorUnits !== null) {
+    return Math.max(...capacities) >= indoorUnits;
+  }
+
+  return skills.some((skill) => skill.toLowerCase() === requiredSkill.toLowerCase())
+    || (indoorUnits !== null && capacities.some((capacity) => capacity >= indoorUnits));
+}
+
 function missingWarehouseMaterials(job: Job, warehouse: Warehouse | undefined): string[] {
   const stock = new Set((warehouse?.available_materials || []).map((item) => item.trim().toLowerCase()));
   return (job.required_resources || []).filter((resource) => !stock.has(resource.trim().toLowerCase()));
@@ -510,7 +528,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
 
       // Skill check
       const missingSkills = requiredSkills.filter(
-        (reqSkill) => !tech.skills.some((s) => s.toLowerCase() === reqSkill.toLowerCase())
+        (reqSkill) => !technicianHasRequiredSkill(tech.skills, reqSkill, indoorUnits)
       );
       if (requiredSkills.length > 0) {
         if (missingSkills.length === 0) {

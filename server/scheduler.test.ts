@@ -189,6 +189,66 @@ test('rejects a fixed team when one member lacks a required skill', () => {
   assert.match(result.run.team_combinations[0].reasons.join(' '), /Mist vereiste competenties/);
 });
 
+test('uses multisplit indoor-unit capacity skills when checking a team', () => {
+  const base = makeInput();
+  const multiSplitJob = {
+    ...base.job,
+    description: 'Multi-split - 3 - test buitenunit',
+    indoor_unit_count: 3,
+    required_skills: ['Airco-installatie', 'Multi-split montage'],
+  };
+  const multiSplitDevices = base.devices.map((device) => ({
+    ...device,
+    split_type: 'multi-split' as const,
+    required_skills: ['Airco-installatie', 'Multi-split montage'],
+  }));
+  const maxUnitRule = {
+    id: 'rule_max_indoor_units',
+    company_id: base.companyId,
+    category: 'Planning' as const,
+    rule_key: 'max_indoor_units',
+    label: 'Max binnenunits',
+    description: 'Testregel',
+    rule_type: 'harde_beperking' as const,
+    value: 4,
+    enabled: true,
+    updated_at: '2026-01-01T00:00:00.000Z',
+  };
+  const technicianWithCapacity = (technician: typeof base.technicians[number], capacity: number) => ({
+    ...technician,
+    supported_install_types: ['multi-split'],
+    skills: ['Airco-installatie', 'Montage binnenunit', `Multi-split montage tot ${capacity} binnenunits`],
+  });
+
+  const limited = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: multiSplitJob,
+    devices: multiSplitDevices,
+    rules: [maxUnitRule],
+    technicians: [
+      technicianWithCapacity(base.technicians[0], 3),
+      technicianWithCapacity(base.technicians[1], 2),
+    ],
+  });
+  assert.equal(limited.run.status, 'uitzondering');
+  assert.match(
+    limited.run.candidates.find((candidate) => candidate.technician_id === 'helper_test')?.rejection_reasons.join(' ') || '',
+    /Multi-split montage/,
+  );
+
+  const capable = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: multiSplitJob,
+    devices: multiSplitDevices,
+    rules: [maxUnitRule],
+    technicians: [
+      technicianWithCapacity(base.technicians[0], 3),
+      technicianWithCapacity(base.technicians[1], 3),
+    ],
+  });
+  assert.equal(capable.run.status, 'voltooid');
+});
+
 test('rejects a team whose warehouse lacks a required material', () => {
   const input = makeInput({
     job: { ...makeInput().job, required_resources: ['NP-MBALK-600'] },

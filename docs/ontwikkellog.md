@@ -91,3 +91,10 @@
 - De testregel voor maximaal aantal binnenunits is aangepast van 2 naar 4, passend bij het te testen 4MXM80A-systeem. De kennisbank bevat een bronverwijzing naar Daikin; exacte combinatiegeschiktheid blijft te controleren.
 - Een bug verhinderde kandidaatselectie doordat niet-gevalideerde AI-competentiesuggesties meteen als harde eisen golden. De lokale fix bewaart AI-voorstellen apart en gebruikt ze pas als harde uitsluiting na expertvalidatie. Scheduler-tests zijn toegevoegd en lokaal gevalideerd (lint, 23 tests en build). Commit 2dc01ca is naar GitHub gepusht en uitgerold naar de bestaande optigrid.service; de service is actief, /api/health geeft 200 en de WhatsApp-verbinding met het toegestane plannernummer is hersteld.
 - Er zijn nog geen planningsvoorstellen opgeslagen voor deze testkopie. De drie onopgeloste technische vragen moeten eerst worden afgehandeld; er is geen klantbericht verzonden en geen kalenderafspraak bevestigd.
+
+### Multi-split competenties in techniekermenu — 28 november 2026
+
+- Het techniekermenu heeft aanvinkbare competenties voor Multi-split montage algemeen, capaciteit tot 2/3/4 binnenunits, multisplit-inbedrijfstelling en vacumeren/druk- en lektest. De opties worden samen met overige competenties in hetzelfde techniekerprofiel opgeslagen.
+- De planner vergelijkt een expliciete unitcapaciteit met het aantal binnenunits op de opdracht. Een profiel met `Multi-split montage tot 2 binnenunits` wordt daardoor uitgesloten bij drie units, ook wanneer de algemene Multi-split-tag aanwezig is.
+- Aan 15 bestaande, expliciet fictieve FavorCool-testtechniekers zijn capaciteiten van 2, 3 of 4 binnenunits toegevoegd; drie senior testprofielen kregen ook de twee afwerkingsskills. Alle profielen blijven `te_controleren` en hun notities blijven aangeven dat het om niet-bevestigde testdata gaat.
+- Een scheduler-test controleert dat een 2-unit capaciteit niet voldoet aan een 3-unit opdracht en dat een 3-unit capaciteit wel voldoet.

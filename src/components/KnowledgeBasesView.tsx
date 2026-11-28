@@ -67,6 +67,15 @@ function fromTriBool(v: TriBool): boolean | null {
   return null;
 }
 
+const MULTISPLIT_SKILL_OPTIONS = [
+  'Multi-split montage',
+  'Multi-split montage tot 2 binnenunits',
+  'Multi-split montage tot 3 binnenunits',
+  'Multi-split montage tot 4 binnenunits',
+  'Multi-split inbedrijfstelling',
+  'Multi-split vacumeren en druk-/lektest',
+] as const;
+
 export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
   section,
   companyId,
@@ -96,6 +105,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
   const [tStartLoc, setTStartLoc] = useState('');
   const [tAvailNotes, setTAvailNotes] = useState('Standaard ma-vr');
   const [tSkills, setTSkills] = useState('');
+  const [tMultisplitSkills, setTMultisplitSkills] = useState<string[]>([]);
   const [tBrands, setTBrands] = useState('');
   const [tInstallTypes, setTInstallTypes] = useState('');
   const [tLicense, setTLicense] = useState<TriBool>('onbekend');
@@ -191,6 +201,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
       setTStartLoc('');
       setTAvailNotes('Standaard ma-vr');
       setTSkills('');
+      setTMultisplitSkills([]);
       setTBrands('');
       setTInstallTypes('');
       setTLicense('ja');
@@ -265,6 +276,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
     setTStartLoc(t.start_location);
     setTAvailNotes(t.availability_notes);
     setTSkills(t.skills.join(', '));
+    setTMultisplitSkills(t.skills.filter((skill) => MULTISPLIT_SKILL_OPTIONS.includes(skill as (typeof MULTISPLIT_SKILL_OPTIONS)[number])));
     setTBrands(t.supported_brands.join(', '));
     setTInstallTypes(t.supported_install_types.join(', '));
     setTLicense(toTriBool(t.has_driving_license));
@@ -1249,8 +1261,50 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
                   <input value={tStartLoc} onChange={(e) => setTStartLoc(e.target.value)} placeholder="bv. 3960 Bree" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2" />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="block font-semibold mb-1">Competenties (komma-gescheiden)</label>
-                  <input value={tSkills} onChange={(e) => setTSkills(e.target.value)} placeholder="bv. Koeltechnisch certificaat cat. I, Single-split, Multi-split" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2" />
+                  <label className="block font-semibold mb-1">Overige competenties (komma-gescheiden)</label>
+                  <input
+                    value={tSkills}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      const parsedSkills = value.split(',').map((skill) => skill.trim()).filter(Boolean);
+                      setTSkills(value);
+                      setTMultisplitSkills(
+                        MULTISPLIT_SKILL_OPTIONS.filter((skill) => parsedSkills.some((parsed) => parsed.toLowerCase() === skill.toLowerCase())),
+                      );
+                    }}
+                    placeholder="bv. Koeltechnisch certificaat cat. I, Single-split montage"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2"
+                  />
+                  <fieldset className="mt-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3">
+                    <legend className="px-1 font-semibold">Multi-split competenties</legend>
+                    <p className="mb-2 text-[11px] text-slate-500">Vink alleen montagecapaciteiten aan die voor deze testtechnieker gelden.</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {MULTISPLIT_SKILL_OPTIONS.map((skill) => (
+                        <label key={skill} className="flex items-start gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                          <input
+                            type="checkbox"
+                            checked={tMultisplitSkills.includes(skill)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              const current = tSkills.split(',').map((value) => value.trim()).filter(Boolean);
+                              const next = checked
+                                ? [...current, skill]
+                                : current.filter((value) => value.toLowerCase() !== skill.toLowerCase());
+                              const unique = Array.from(new Set(next));
+                              setTSkills(unique.join(', '));
+                              setTMultisplitSkills((selected) =>
+                                checked
+                                  ? selected.includes(skill) ? selected : [...selected, skill]
+                                  : selected.filter((value) => value !== skill),
+                              );
+                            }}
+                            className="mt-0.5 h-4 w-4 accent-[#36D9AE]"
+                          />
+                          <span>{skill}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
                 </div>
                 <div>
                   <label className="block font-semibold mb-1">Ondersteunde merken</label>
