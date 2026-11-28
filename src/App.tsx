@@ -207,6 +207,56 @@ export default function App() {
     }
   };
 
+  const handleCreateTestOffer = async (templateJobId: string, sequence: number, targetStartDate?: string) => {
+    if (!activeCompanyId) throw new Error('Er is geen actief bedrijf geselecteerd.');
+    const template = jobs.find((job) => job.id === templateJobId && job.reference_code.startsWith('SIM-') && !job.archived);
+    if (!template) throw new Error('De gekozen SIM-testofferte is niet meer beschikbaar.');
+
+    const token = `${Date.now().toString(36).toUpperCase()}-${String(sequence).padStart(2, '0')}`;
+    setPlanningRunning(true);
+    setBannerMsg(null);
+    try {
+      const testJob = await api.createJob({
+        company_id: activeCompanyId,
+        reference_code: `SIM-AUTO-${token}`,
+        customer_name: `Proefklant ${token}`,
+        customer_email: '',
+        customer_phone: '',
+        installation_address: 'Proefadres 13',
+        postal_code: '9041',
+        city: 'Oostakker',
+        description: `Nieuwe testofferte op basis van ${template.reference_code}. Technische opdrachtgegevens gekopieerd; geen echt klantdossier.`,
+        products: template.products,
+        indoor_unit_count: template.indoor_unit_count,
+        outdoor_unit_count: template.outdoor_unit_count,
+        technical_requirements: template.technical_requirements,
+        required_skills: template.required_skills,
+        required_resources: template.required_resources,
+        estimated_duration_minutes: template.estimated_duration_minutes,
+        suggested_team_size: template.suggested_team_size,
+        customer_preferences: 'TESTDATA · geen externe klantcommunicatie',
+        priority: template.priority,
+        source: 'handmatige_invoer',
+      });
+
+      const result = await api.runPlanner({
+        company_id: activeCompanyId,
+        job_id: testJob.id,
+        simulation_mode: true,
+        target_start_date: targetStartDate,
+        trigger_source: 'Automatische testinstroom',
+      });
+      await refreshCompanyData();
+      if (result.latestRun) setActiveRunId(result.latestRun.id);
+      return { job: testJob, run: result.latestRun };
+    } catch (error: any) {
+      setBannerMsg({ type: 'err', text: `Testofferte kon niet volledig worden ingepland: ${error?.message || 'onbekende fout'}` });
+      throw error;
+    } finally {
+      setPlanningRunning(false);
+    }
+  };
+
   const handleQuickAction = (action: 'new-tech' | 'new-job' | 'new-device' | 'analyze-photos' | 'import-csv' | 'open-live') => {
     if (action === 'new-tech') {
       setRoute('techniekers');
@@ -464,6 +514,7 @@ export default function App() {
               running={planningRunning}
               onRunBatch={(sim, date) => handleRunPlanning(undefined, sim, date)}
               onRunSingle={(jid, sim, date) => handleRunPlanning(jid, sim, date)}
+              onCreateTestOffer={handleCreateTestOffer}
               onInspectRunInLive={(runId) => {
                 setActiveRunId(runId);
                 setRoute('optigrid-live');
