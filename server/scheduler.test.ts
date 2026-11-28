@@ -242,6 +242,28 @@ test('honors technician unavailability and business team-size rules', () => {
   assert.equal(solo.createdAppointments[0]?.team_id, null);
 });
 
+test('searches beyond 14 days through the default planning horizon', () => {
+  const base = makeInput({ targetStartDate: '2030-01-02' });
+  const blockedDates = Array.from({ length: 24 }, (_, index) => {
+    const date = new Date(Date.UTC(2030, 0, 2 + index));
+    return date.toISOString().slice(0, 10);
+  });
+  const result = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    technicians: base.technicians.map((technician) => ({
+      ...technician,
+      unavailable_dates: blockedDates,
+    })),
+  });
+
+  assert.equal(result.run.status, 'voltooid');
+  assert.equal(result.createdAppointments[0]?.start_iso.startsWith('2030-01-28'), true);
+  assert.match(
+    result.run.events.find((event) => event.step_id === 'beschikbaarheid_controleren')?.message || '',
+    /180 kalenderdagen/,
+  );
+});
+
 test('applies stored WhatsApp customer weekday and time preferences to real slot search', () => {
   const result = new DeterministicConstraintScheduler().solveJobPlanning(makeInput({
     targetStartDate: '2030-01-02',

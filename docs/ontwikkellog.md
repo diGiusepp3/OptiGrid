@@ -75,3 +75,9 @@
 - De klant kreeg een correctiebericht dat de duur intern wordt ingeschat, gevolgd door drie werkelijk door de scheduler beschikbaar bevonden tijdsloten van telkens 120 minuten. Die slots staan als tijdelijke reserveringen op 30 november, 2 december en 3 december 2026. Geen slot is bevestigd; de communicatiehistoriek toont nog geen inkomend antwoord.
 - De eerdere dubbele ploeggroottevraag is gearchiveerd; de geldige voorkeur van twee techniekers blijft staan. De twee binnenunits en interne richtduur van 120 minuten zijn op de opdracht opgeslagen.
 - Bronnen voor de externe vergelijking: [LG installatieduur](https://www.lg.com/global/business/insights/hvac/blog/ac-installation-time/), [Nesta air-to-air rapport](https://media.nesta.org.uk/documents/Air_to_air_report__findings_and_learnings.pdf), [UK Space Cooling Market Landscape Update](https://assets.publishing.service.gov.uk/media/6aabbc0f2f29b3888481860a/uk-space-cooling-market-landscape-update-report.pdf).
+
+### Planningshorizon verlengd — 28 november 2026
+
+- De scheduler zocht uitsluitend 14 kalenderdagen vooruit en rapporteerde dit onjuist als 14 werkdagen. De beschikbaarheidszoektocht gebruikt nu standaard 180 kalenderdagen vooruit; de bestaande bedrijfsregel `planning_horizon_days` kan de waarde instellen (begrensd op 1–366 dagen).
+- Kandidaatdatums blijven gecontroleerd tegen werktijden, verlof, bestaande afspraken, teamcompetenties en de regel tegen dubbele boekingen. De run toont de gebruikte horizon en het aantal onderzochte datums.
+- Scheduler-test toegevoegd voor een ploeg die de eerste 24 dagen niet beschikbaar is; het voorstel wordt daarna gevonden. `npm run lint`, 22 tests en `npm run build` slagen. Alleen de bestaande servercode wordt uitgerold; geen database-, plannings- of WhatsApp-testrecords gewijzigd.

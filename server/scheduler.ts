@@ -620,10 +620,14 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       'deterministische_regels'
     );
 
-    // 8. Beschikbaarheid controleren (next 14 calendar days starting tomorrow or targetStartDate)
+    // 8. Beschikbaarheid controleren across the planning horizon, starting tomorrow or targetStartDate.
     const startBase = input.targetStartDate ? new Date(`${input.targetStartDate}T08:00:00`) : new Date(Date.now() + 86400000);
+    const configuredHorizon = Number(getRuleValue(input.rules, 'planning_horizon_days', 180));
+    const planningHorizonDays = Number.isFinite(configuredHorizon)
+      ? Math.max(1, Math.min(366, Math.floor(configuredHorizon)))
+      : 180;
     const candidateDays: string[] = [];
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; i < planningHorizonDays; i++) {
       const d = new Date(startBase.getTime() + i * 86400000);
       const dk = getDayKey(d);
       if (dk !== 'zo') {
@@ -710,7 +714,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     setStep(
       'beschikbaarheid_controleren',
       'voltooid',
-      `Beschikbaarheid en conflicten gecontroleerd voor ${candidateDays.length} werkdagen (${candidateDays[0] || 'geen passende datum'} t.e.m. ${candidateDays[candidateDays.length - 1] || 'geen passende datum'}).${appliedPreferenceDetails ? ` Klantvoorkeur toegepast: ${appliedPreferenceDetails}.` : ''}`,
+      `Beschikbaarheid en conflicten gecontroleerd over ${planningHorizonDays} kalenderdagen; ${candidateDays.length} kandidaatdatums (${candidateDays[0] || 'geen passende datum'} t.e.m. ${candidateDays[candidateDays.length - 1] || 'geen passende datum'}).${appliedPreferenceDetails ? ` Klantvoorkeur toegepast: ${appliedPreferenceDetails}.` : ''}`,
       'deterministische_regels'
     );
 
@@ -904,7 +908,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
         slotCandidates.push({ comb, startIso: foundSlot.startIso, endIso: foundSlot.endIso, score });
       } else {
         comb.feasible = false;
-        comb.reasons.push('Geen vrij tijdslot gevonden binnen 14 werkdagen zonder overlap.');
+        comb.reasons.push(`Geen vrij tijdslot gevonden binnen ${planningHorizonDays} kalenderdagen zonder overlap.`);
       }
     }
 
@@ -914,7 +918,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       const reasons = [
         eligibleTechObjs.length === 0
           ? 'Geen enkele technieker voldoet aan alle vereiste competenties/beperkingen.'
-          : 'Geen enkele geschikte ploeg heeft een vrij aaneensluitend tijdslot binnen de komende 14 werkdagen.',
+          : `Geen enkele geschikte ploeg heeft een vrij aaneensluitend tijdslot binnen ${planningHorizonDays} kalenderdagen.`,
       ];
       for (const c of candidates.filter((x) => !x.eligible)) {
         reasons.push(`${c.technician_name}: ${c.rejection_reasons.join(', ')}`);
