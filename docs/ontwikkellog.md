@@ -37,3 +37,18 @@
 - De twee nieuwe CSV-bronnen zijn tenant-gescheiden verwerkt voor FavorCool: 399 toestelprofielen toegevoegd; 22 bestaande profielen behouden. Catalogusprofielen blijven `te_controleren`; onbekende duur, capaciteit, competenties en technische vereisten zijn leeg gelaten.
 - De 764 waargenomen buitenunit/binnenunit-combinaties zijn opgenomen in 421 modelgebonden kennisregels, met expliciete status als historische, onbevestigde waarneming. Ze zijn geen bevestigde compatibiliteitsregels. Bij plannergebruik kunnen ze als lokale kennis worden hergebruikt en geteld.
 - Alleen `devices`, `knowledge_items`, importhistoriek en activiteitslog zijn gewijzigd. Geen opdrachten, afspraken, klantcontacten, bestellingen of AI-aanroepen.
+
+### WhatsApp-proefdossier en echte media-analyse — 28 november 2026
+
+- Proefdossier `SIM-OFF2524853` (FavorCool) geselecteerd. De 12 foto's uit `Downloads/afbeeldingen_complex_dossier.zip` zijn als werffoto's aan die bestaande testopdracht gekoppeld.
+- Eerste fotoanalyse faalde werkelijk: de server wees `CODEX_HOME` naar een ontbrekende map. Na controle van de bestaande serverconfiguratie is multimodale analyse via de geconfigureerde OpenAI Responses API toegevoegd; er is geen Gemini gebruikt.
+- De analyse draaide met alle 12 foto's en gaf HTTP 200 terug met `sourceType=openai_api`. De echte analyse is in FavorCool opgeslagen en maakte vier open AI-vragen aan over montageplaatsen, duur/datum, hoogtewerk en ploeggrootte. Deze antwoorden zijn nog niet ingevuld.
+- De WhatsApp-testopdrachtlijst was begrensd op 100 rijen en liet het gekozen dossier daardoor niet zien. De limiet is verhoogd; de echte opdracht is nu selecteerbaar.
+- De planning bij een gekozen tijdslot vraagt expliciet om klantakkoord. Alleen een expliciete bevestiging voert een hercontrole uit en bevestigt de afspraak; een datumvoorkeur alleen is geen akkoord.
+- Gevalideerd met `npm run lint`, 20 tests en `npm run build`. De bestaande `optigrid.service` is bijgewerkt; HTTP 200 gecontroleerd. Geen schemawijziging of nieuwe infrastructuur.
+- WhatsApp is nog niet gekoppeld en er is geen WhatsApp-bericht verstuurd. QR-start wacht op actiebevestiging; externe communicatie blijft uit tot de gebruiker de echte test start.
+
+### Open punten
+
+- Baileys gebruikt het onofficiële WhatsApp Web-protocol; accountblokkering blijft mogelijk. De sessie wordt buiten de repository opgeslagen met beperkte bestandsrechten.
+- De klant moet nog antwoorden op de vier AI-vragen voordat de opdracht technisch compleet is en de planningsconversatie verder kan.
