@@ -1,4 +1,4 @@
-import makeWASocket, { DisconnectReason, useMultiFileAuthState, type WASocket } from '@whiskeysockets/baileys';
+﻿import makeWASocket, { DisconnectReason, useMultiFileAuthState, type WASocket } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -12,13 +12,98 @@ export type IncomingWhatsAppMessage = {
   timestamp: string;
 };
 
+type SocketLike = Pick<WASocket, 'ev' | 'user' | 'logout' | 'end' | 'sendMessage'>;
+type OpenSocket = () => Promise<{ socket: SocketLike; saveCreds?: () => Promise<void> }>;
+type Timer = ReturnType<typeof setTimeout>;
+type WhatsAppManagerOptions = {
+  openSocket?: OpenSocket;
+  resetLoggedOutSession?: () => Promise<void>;
+  makeQrDataUrl?: (qr: string) => Promise<string>;
+  schedule?: (callback: () => void, delay: number) => Timer;
+  cancel?: (timer: Timer) => void;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+  maxReconnectAttempts?: number;
+};
+
 export const normalizeWhatsAppPhone = (value: string) => value.replace(/\D/g, '').replace(/^00/, '');
 export const WHATSAPP_PLANNER_NUMBER = process.env.WHATSAPP_PLANNER_NUMBER || '+32456207354';
 export const WHATSAPP_CLIENT_NUMBER = process.env.WHATSAPP_CLIENT_NUMBER || '+32478118430';
 export const isAllowedWhatsAppCustomerNumber = (value: string) => normalizeWhatsAppPhone(value) === normalizeWhatsAppPhone(WHATSAPP_CLIENT_NUMBER);
 
-class WhatsAppManager {
-  private socket: WASocket | null = null;
+/** Indicates the provider call was not made, so an outbox row is safe to retry. */
+export class WhatsAppNotDispatchedError extends Error {
+  public readonly safeToRetry = true;
+}
+
+/** Resolve only an explicit phone-number JID. LIDs are accepted only when Baileys supplies a phone JID alias. */
+export function resolveWhatsAppPhoneJid(remoteJid: string | null | undefined, remoteJidAlt?: string | null): string | null {
+  const candidates = [remoteJid, remoteJidAlt];
+  for (const candidate of candidates) {
+    if (!candidate || !candidate.endsWith('@s.whatsapp.net')) continue;
+    const local = candidate.slice(0, -'@s.whatsapp.net'.length).split(':')[0];
+    const number = normalizeWhatsAppPhone(local);
+    if (number) return number;
+  }
+  return null;
+}
+
+function sessionDirectory(): string {
+  return path.resolve(process.env.OPTIGRID_WHATSAPP_SESSION_DIR || path.join(os.homedir(), '.local', 'share', 'optigrid', 'whatsapp-session'));
+}
+
+function assertSessionOutsideProject(sessionDir: string): void {
+  const relative = path.relative(path.resolve(process.cwd()), sessionDir);
+  if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) {
+    throw new Error('WhatsApp-sessiemap moet buiten de Git-projectmap staan.');
+  }
+}
+
+async function resetBaileysSession(): Promise<void> {
+  const sessionDir = sessionDirectory();
+  assertSessionOutsideProject(sessionDir);
+  await fs.rm(sessionDir, { recursive: true, force: true });
+  await fs.mkdir(sessionDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(sessionDir, 0o700);
+}
+
+async function openBaileysSocket(): Promise<{ socket: SocketLike; saveCreds: () => Promise<void> }> {
+  const sessionDir = sessionDirectory();
+  assertSessionOutsideProject(sessionDir);
+  await fs.mkdir(sessionDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(sessionDir, 0o700);
+  const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+  const socket = makeWASocket({
+    auth: state,
+    printQRInTerminal: false,
+    markOnlineOnConnect: false,
+    browser: ['OptiGrid', 'Chrome', '1.0.0'],
+    syncFullHistory: false,
+  });
+  const tighten = async (directory: string): Promise<void> => {
+    await fs.chmod(directory, 0o700).catch(() => undefined);
+    const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
+    await Promise.all(entries.map(async (entry) => {
+      const fullPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await fs.chmod(fullPath, 0o700).catch(() => undefined);
+        await tighten(fullPath);
+      } else if (entry.isFile()) {
+        await fs.chmod(fullPath, 0o600).catch(() => undefined);
+      }
+    }));
+  };
+  await tighten(sessionDir);
+  socket.ev.on('creds.update', async () => {
+    await saveCreds();
+    await tighten(sessionDir);
+  });
+  // Credentials remain under the private user data directory. Tighten again after successful auth.
+  return { socket, saveCreds: async () => { await saveCreds(); await tighten(sessionDir); } };
+}
+
+export class WhatsAppManager {
+  private socket: SocketLike | null = null;
   private qrDataUrl: string | null = null;
   private state: WhatsAppState = 'not_connected';
   private detail = 'WhatsApp is nog niet gekoppeld.';
@@ -27,6 +112,28 @@ class WhatsAppManager {
   private manualStop = false;
   private generation = 0;
   private sessionLoggedOut = false;
+  private retryCount = 0;
+  private reconnectTimer: Timer | null = null;
+  private startPromise: Promise<ReturnType<WhatsAppManager['getStatus']>> | null = null;
+  private readonly openSocket: OpenSocket;
+  private readonly resetLoggedOutSession: () => Promise<void>;
+  private readonly makeQrDataUrl: (qr: string) => Promise<string>;
+  private readonly schedule: (callback: () => void, delay: number) => Timer;
+  private readonly cancel: (timer: Timer) => void;
+  private readonly retryBaseMs: number;
+  private readonly retryMaxMs: number;
+  private readonly maxReconnectAttempts: number;
+
+  public constructor(options: WhatsAppManagerOptions = {}) {
+    this.openSocket = options.openSocket || openBaileysSocket;
+    this.resetLoggedOutSession = options.resetLoggedOutSession || resetBaileysSession;
+    this.makeQrDataUrl = options.makeQrDataUrl || ((qr) => QRCode.toDataURL(qr, { errorCorrectionLevel: 'M', margin: 2, width: 300 }));
+    this.schedule = options.schedule || ((callback, delay) => setTimeout(callback, delay));
+    this.cancel = options.cancel || clearTimeout;
+    this.retryBaseMs = options.retryBaseMs ?? 1_000;
+    this.retryMaxMs = options.retryMaxMs ?? 60_000;
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 8;
+  }
 
   public onMessage(handler: (message: IncomingWhatsAppMessage) => Promise<void>) {
     this.messageHandler = handler;
@@ -43,73 +150,42 @@ class WhatsAppManager {
     };
   }
 
-  private getSessionDirectory() {
-    return path.resolve(process.env.OPTIGRID_WHATSAPP_SESSION_DIR || path.join(os.homedir(), '.local', 'share', 'optigrid', 'whatsapp-session'));
-  }
-
-  private async prepareSessionDirectory() {
-    const sessionDir = this.getSessionDirectory();
-    const relative = path.relative(path.resolve(process.cwd()), sessionDir);
-    if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) {
-      throw new Error('WhatsApp-sessiemap moet buiten de Git-projectmap staan.');
-    }
-    await fs.mkdir(sessionDir, { recursive: true, mode: 0o700 });
-    await fs.chmod(sessionDir, 0o700);
-    return sessionDir;
-  }
-
-  private async tightenSessionPermissions(sessionDir: string) {
-    await fs.chmod(sessionDir, 0o700).catch(() => undefined);
-    const entries = await fs.readdir(sessionDir, { withFileTypes: true }).catch(() => []);
-    await Promise.all(entries.map(async (entry) => {
-      const fullPath = path.join(sessionDir, entry.name);
-      if (entry.isDirectory()) {
-        await fs.chmod(fullPath, 0o700).catch(() => undefined);
-        await this.tightenSessionPermissions(fullPath);
-      } else if (entry.isFile()) {
-        await fs.chmod(fullPath, 0o600).catch(() => undefined);
-      }
-    }));
-  }
-
   public async start() {
     if (this.socket && (this.state === 'connecting' || this.state === 'waiting_for_qr' || this.state === 'connected')) return this.getStatus();
+    if (this.startPromise) return this.startPromise;
+    this.cancelReconnect();
     this.manualStop = false;
-    const generation = ++this.generation;
-    this.state = 'connecting';
-    this.detail = 'WhatsApp-verbinding wordt gestart; wacht op QR-code.';
+    this.retryCount = 0;
+    const resetSession = this.sessionLoggedOut;
+    this.sessionLoggedOut = false;
     this.qrDataUrl = null;
     this.connectedNumber = null;
-
+    this.state = 'connecting';
+    this.detail = 'WhatsApp-verbinding wordt gestart; wacht op QR-code.';
+    this.startPromise = this.connect(resetSession);
     try {
-      let sessionDir = await this.prepareSessionDirectory();
-      if (this.sessionLoggedOut) {
-        // WhatsApp has explicitly invalidated these credentials (401/loggedOut).
-        // Clear only that irrecoverable session so the next user-requested connect
-        // starts a fresh QR flow instead of retrying invalid credentials forever.
-        await fs.rm(sessionDir, { recursive: true, force: true });
-        sessionDir = await this.prepareSessionDirectory();
-        this.sessionLoggedOut = false;
+      return await this.startPromise;
+    } finally {
+      this.startPromise = null;
+    }
+  }
+
+  private async connect(resetSession = false): Promise<ReturnType<WhatsAppManager['getStatus']>> {
+    if (this.manualStop) return this.getStatus();
+    const generation = ++this.generation;
+    this.state = 'connecting';
+    try {
+      if (resetSession) await this.resetLoggedOutSession();
+      const { socket } = await this.openSocket();
+      if (generation !== this.generation || this.manualStop) {
+        await socket.end(undefined);
+        return this.getStatus();
       }
-      const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-      const socket = makeWASocket({
-        auth: state,
-        printQRInTerminal: false,
-        markOnlineOnConnect: false,
-        browser: ['OptiGrid', 'Chrome', '1.0.0'],
-        syncFullHistory: false,
-      });
       this.socket = socket;
-
-      socket.ev.on('creds.update', async () => {
-        await saveCreds();
-        await this.tightenSessionPermissions(sessionDir);
-      });
-
       socket.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-        if (generation !== this.generation) return;
+        if (generation !== this.generation || this.manualStop) return;
         if (qr) {
-          this.qrDataUrl = await QRCode.toDataURL(qr, { errorCorrectionLevel: 'M', margin: 2, width: 300 });
+          this.qrDataUrl = await this.makeQrDataUrl(qr);
           this.state = 'waiting_for_qr';
           this.detail = 'Scan deze QR met de plannertelefoon via WhatsApp > Gekoppelde apparaten.';
         }
@@ -121,7 +197,6 @@ class WhatsAppManager {
             this.state = 'error';
             this.detail = 'De gekoppelde WhatsApp is niet het toegestane plannernummer; sessie wordt gesloten.';
             this.connectedNumber = connected ? `+${connected}` : null;
-            this.qrDataUrl = null;
             this.socket = null;
             this.generation++;
             await socket.logout().catch(() => undefined);
@@ -131,30 +206,30 @@ class WhatsAppManager {
           this.detail = 'WhatsApp is verbonden met het toegestane plannernummer.';
           this.connectedNumber = `+${connected}`;
           this.qrDataUrl = null;
-          await this.tightenSessionPermissions(sessionDir);
+          this.retryCount = 0;
         }
         if (connection === 'close') {
-          this.socket = null;
+          if (this.socket === socket) this.socket = null;
           this.qrDataUrl = null;
-          const code = (lastDisconnect?.error as any)?.output?.statusCode;
+          const code = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
           const loggedOut = code === DisconnectReason.loggedOut;
-          if (loggedOut) this.sessionLoggedOut = true;
+          this.sessionLoggedOut = loggedOut;
+          this.connectedNumber = null;
           this.state = this.manualStop ? 'stopped' : loggedOut ? 'not_connected' : 'error';
           this.detail = this.manualStop
             ? 'WhatsApp-verbinding handmatig gestopt.'
             : loggedOut
               ? 'WhatsApp-sessie is afgemeld. Koppel opnieuw met een QR-code.'
-              : 'WhatsApp-verbinding is verbroken. Start opnieuw om te verbinden.';
-          this.connectedNumber = null;
+              : 'WhatsApp-verbinding is verbroken; er wordt opnieuw verbinding gemaakt.';
+          if (!this.manualStop && !loggedOut) this.scheduleReconnect();
         }
       });
-
       socket.ev.on('messages.upsert', async ({ type, messages }) => {
         if (type !== 'notify' || generation !== this.generation || this.state !== 'connected') return;
         for (const message of messages) {
           if (!message.key.id || message.key.fromMe) continue;
           const remoteJid = String(message.key.remoteJid || '');
-          const sender = normalizeWhatsAppPhone(remoteJid.split('@')[0].split(':')[0]);
+          const sender = resolveWhatsAppPhoneJid(remoteJid, (message.key as { remoteJidAlt?: string }).remoteJidAlt);
           if (!sender || !isAllowedWhatsAppCustomerNumber(sender)) continue;
           const body = message.message?.conversation
             || message.message?.extendedTextMessage?.text
@@ -162,27 +237,49 @@ class WhatsAppManager {
             || message.message?.listResponseMessage?.title
             || '';
           if (!body.trim()) continue;
-          await this.messageHandler?.({
-            id: message.key.id,
-            sender: `+${sender}`,
-            text: body.trim(),
-            timestamp: new Date(Number(message.messageTimestamp || Math.floor(Date.now() / 1000)) * 1000).toISOString(),
-          });
+          const timestamp = Number(message.messageTimestamp || Math.floor(Date.now() / 1000));
+          try {
+            await this.messageHandler?.({
+              id: message.key.id,
+              sender: `+${sender}`,
+              text: body.trim(),
+              timestamp: new Date(timestamp * 1000).toISOString(),
+            });
+          } catch (error) {
+            this.detail = `Bericht kon niet duurzaam worden opgeslagen: ${error instanceof Error ? error.message : 'onbekende fout'}`;
+          }
         }
       });
-
-      await this.tightenSessionPermissions(sessionDir);
       return this.getStatus();
     } catch (error) {
-      this.socket = null;
-      this.state = 'error';
-      this.detail = error instanceof Error ? error.message : 'WhatsApp-sessie starten is mislukt.';
-      throw error;
+      if (generation === this.generation && !this.manualStop) {
+        this.socket = null;
+        this.state = 'error';
+        this.detail = error instanceof Error ? error.message : 'WhatsApp-sessie starten is mislukt.';
+        this.scheduleReconnect();
+      }
+      return this.getStatus();
     }
+  }
+
+  private scheduleReconnect() {
+    if (this.manualStop || this.sessionLoggedOut || this.reconnectTimer || this.retryCount >= this.maxReconnectAttempts) return;
+    const delay = Math.min(this.retryBaseMs * (2 ** this.retryCount), this.retryMaxMs);
+    this.retryCount++;
+    this.reconnectTimer = this.schedule(() => {
+      this.reconnectTimer = null;
+      if (!this.manualStop && !this.sessionLoggedOut && !this.socket) void this.connect();
+    }, delay);
+  }
+
+  private cancelReconnect() {
+    if (this.reconnectTimer) this.cancel(this.reconnectTimer);
+    this.reconnectTimer = null;
   }
 
   public async stop() {
     this.manualStop = true;
+    this.cancelReconnect();
     this.generation++;
     const socket = this.socket;
     this.socket = null;
@@ -195,13 +292,12 @@ class WhatsAppManager {
   }
 
   public async sendToApprovedClient(text: string) {
-    if (!this.socket || this.state !== 'connected') throw new Error('WhatsApp is niet verbonden.');
+    if (!this.socket || this.state !== 'connected') throw new WhatsAppNotDispatchedError('WhatsApp is niet verbonden.');
     const normalizedText = text.trim();
-    if (!normalizedText || normalizedText.length > 4000) throw new Error('Bericht moet 1 tot 4000 tekens bevatten.');
+    if (!normalizedText || normalizedText.length > 4000) throw new WhatsAppNotDispatchedError('Bericht moet 1 tot 4000 tekens bevatten.');
     const jid = `${normalizeWhatsAppPhone(WHATSAPP_CLIENT_NUMBER)}@s.whatsapp.net`;
     return this.socket.sendMessage(jid, { text: normalizedText });
   }
 }
 
 export const whatsappManager = new WhatsAppManager();
-

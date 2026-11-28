@@ -1,6 +1,7 @@
-import assert from 'node:assert/strict';
+﻿import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppPhone, whatsappManager, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
+import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppPhone, resolveWhatsAppPhoneJid, WhatsAppManager, whatsappManager, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
 import { interpretWhatsAppMessage } from './whatsapp-intelligence.ts';
 
@@ -14,6 +15,99 @@ test('incoming customer allowlist accepts only the one approved client number', 
   assert.equal(isAllowedWhatsAppCustomerNumber('+32 478 11 84 30'), true);
   assert.equal(isAllowedWhatsAppCustomerNumber(WHATSAPP_PLANNER_NUMBER), false);
   assert.equal(isAllowedWhatsAppCustomerNumber('+32470000000'), false);
+});
+
+test('phone allowlist resolution rejects LIDs and non-private JIDs unless a phone JID alias exists', () => {
+  assert.equal(resolveWhatsAppPhoneJid('123456@lid'), null);
+  assert.equal(resolveWhatsAppPhoneJid('32478118430@g.us'), null);
+  assert.equal(resolveWhatsAppPhoneJid('123456@lid', '32478118430@s.whatsapp.net'), '32478118430');
+  assert.equal(resolveWhatsAppPhoneJid('32478118430:4@s.whatsapp.net'), '32478118430');
+});
+
+function fakeSocket() {
+  const ev = new EventEmitter();
+  const socket = {
+    ev,
+    user: { id: `${normalizeWhatsAppPhone(WHATSAPP_PLANNER_NUMBER)}:1@s.whatsapp.net` },
+    logout: async () => undefined,
+    end: async () => undefined,
+    sendMessage: async () => ({ key: { id: 'sent' } }),
+  };
+  return { socket, ev };
+}
+
+test('start is singleton and manual stop cancels pending reconnect', async () => {
+  const created = fakeSocket();
+  let openCount = 0;
+  const scheduled: Array<{ callback: () => void; delay: number; cancelled: boolean }> = [];
+  const manager = new WhatsAppManager({
+    openSocket: async () => { openCount++; return { socket: created.socket as never }; },
+    schedule: (callback, delay) => { const item = { callback, delay, cancelled: false }; scheduled.push(item); return item as never; },
+    cancel: (timer) => { const item = timer as unknown as { cancelled: boolean }; item.cancelled = true; },
+    retryBaseMs: 100,
+  });
+  const [first, second] = await Promise.all([manager.start(), manager.start()]);
+  assert.equal(openCount, 1);
+  assert.equal(first.state, 'connecting');
+  assert.equal(second.state, 'connecting');
+
+  created.ev.emit('connection.update', { connection: 'open' });
+  assert.equal(manager.getStatus().state, 'connected');
+  created.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 500 } } } });
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].delay, 100);
+  assert.equal(manager.getStatus().state, 'error');
+
+  await manager.stop();
+  assert.equal(scheduled[0].cancelled, true);
+  scheduled[0].callback();
+  await Promise.resolve();
+  assert.equal(openCount, 1);
+  assert.equal(manager.getStatus().state, 'stopped');
+});
+
+test('logged-out disconnect is distinct and does not reconnect automatically', async () => {
+  const created = fakeSocket();
+  let scheduled = 0;
+  const manager = new WhatsAppManager({
+    openSocket: async () => ({ socket: created.socket as never }),
+    schedule: () => { scheduled++; return 1 as never; },
+    cancel: () => undefined,
+  });
+  await manager.start();
+  created.ev.emit('connection.update', { connection: 'open' });
+  created.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 401 } } } });
+  assert.equal(manager.getStatus().state, 'not_connected');
+  assert.match(manager.getStatus().detail, /afgemeld/);
+  assert.equal(scheduled, 0);
+});
+
+test('reconnect delay grows exponentially and stops at the configured bound', async () => {
+  const sockets: ReturnType<typeof fakeSocket>[] = [];
+  const timers: Array<{ callback: () => void; delay: number }> = [];
+  const manager = new WhatsAppManager({
+    openSocket: async () => {
+      const created = fakeSocket();
+      sockets.push(created);
+      return { socket: created.socket as never };
+    },
+    schedule: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer as never; },
+    cancel: () => undefined,
+    retryBaseMs: 100,
+    retryMaxMs: 250,
+    maxReconnectAttempts: 3,
+  });
+  await manager.start();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    sockets[attempt].ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 500 } } } });
+    if (attempt < 3) {
+      assert.equal(timers[attempt].delay, [100, 200, 250][attempt]);
+      timers[attempt].callback();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  assert.equal(sockets.length, 4);
+  assert.equal(timers.length, 3);
 });
 
 test('a preferred date is not appointment approval; an explicit yes is', () => {
