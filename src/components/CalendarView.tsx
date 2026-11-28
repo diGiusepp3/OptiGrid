@@ -83,6 +83,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [selectedApptId, setSelectedApptId] = useState<string | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
+  const [moveFeedback, setMoveFeedback] = useState<{ kind: 'checking' | 'success'; message: string } | null>(null);
 
   const filteredAppointments = useMemo(() => {
     return appointments.filter((a) => {
@@ -134,7 +135,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         const startTime = appt.start_iso.slice(11, 19) || '08:00:00';
         const endTime = appt.end_iso.slice(11, 19) || '12:00:00';
         const nextTechs = targetTechId ? [targetTechId] : appt.technician_ids;
-        await onMoveAppointment(apptId, `${targetYmd}T${startTime}`, `${targetYmd}T${endTime}`, nextTechs);
+        const nextStart = `${targetYmd}T${startTime}`;
+        const nextEnd = `${targetYmd}T${endTime}`;
+        setMoveFeedback({ kind: 'checking', message: 'Herplanning controleren…' });
+        await onMoveAppointment(apptId, nextStart, nextEnd, nextTechs);
+        setMoveFeedback({
+          kind: 'success',
+          message: `Herplanning bevestigd: ${formatDateBE(targetYmd)} · ${formatTimeBE(nextStart)}–${formatTimeBE(nextEnd)} · ${nextTechs.map((id) => technicians.find((t) => t.id === id)?.name || 'Onbekend').join(', ') || 'geen technieker'}`,
+        });
       } else if (jobId) {
         const job = jobs.find((j) => j.id === jobId);
         if (!job) return;
@@ -150,7 +158,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         await onCreateAppointment(job, targetYmd, techIds);
       }
     } catch (err: any) {
-      setConflictError(err.message || 'Kon afspraak niet verplaatsen wegens planningsconflict.');
+      setMoveFeedback(null);
+      setConflictError(`OptiGrid heeft de wijziging geweigerd: ${err.message || 'de planningscontrole is mislukt.'}`);
     }
   };
 
@@ -317,10 +326,22 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         const orig = appointments.find((a) => a.id === apptId);
         const nextTechIds = mode === 'technieker' && item.group ? [String(item.group)] : orig?.technician_ids;
         setConflictError(null);
+        setMoveFeedback({ kind: 'checking', message: 'Herplanning controleren…' });
         onMoveAppointment(apptId, startIso, endIso, nextTechIds)
-          .then(() => callback(item))
+          .then(() => {
+            const dateLabel = formatDateBE(toYmd(new Date(startIso)));
+            const techNames = (nextTechIds || [])
+              .map((id) => technicians.find((t) => t.id === id)?.name || 'Onbekend')
+              .join(', ');
+            setMoveFeedback({
+              kind: 'success',
+              message: `Herplanning bevestigd: ${dateLabel} · ${formatTimeBE(startIso)}–${formatTimeBE(endIso)} · ${techNames || 'teamplanning'}`,
+            });
+            callback(item);
+          })
           .catch((err: any) => {
-            setConflictError(err?.message || 'Dubbele boeking geweigerd door planningsregels.');
+            setMoveFeedback(null);
+            setConflictError(`OptiGrid heeft de wijziging geweigerd: ${err?.message || 'de planningscontrole heeft een conflict gevonden.'}`);
             callback(null);
           });
       },
@@ -496,6 +517,20 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </button>
         </div>
       )}
+      {moveFeedback && (
+        <div
+          role={moveFeedback.kind === 'success' ? 'status' : 'status'}
+          aria-live="polite"
+          className={`px-4 py-2.5 border-b flex items-center gap-2 text-xs ${
+            moveFeedback.kind === 'checking'
+              ? 'bg-sky-50 dark:bg-sky-950/30 border-sky-200 dark:border-sky-900 text-sky-800 dark:text-sky-200'
+              : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          {moveFeedback.kind === 'checking' ? <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" /> : <Check className="w-4 h-4" />}
+          <span>{moveFeedback.message}</span>
+        </div>
+      )}
 
       {/* Main Content */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
@@ -546,7 +581,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             <div className="space-y-3 h-full flex flex-col">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <span>
-                  Interactieve <strong>Vis Timeline</strong> ({mode === 'technieker' ? 'per technieker' : 'per ploeg'}): versleep blokken om tijdstip of technieker te wijzigen, zoom met muiswiel.
+                  Sleep een afspraak naar een ander moment of een andere technieker; OptiGrid controleert conflicten. <strong>Vis Timeline</strong> ({mode === 'technieker' ? 'per technieker' : 'per ploeg'}), zoom met muiswiel.
                 </span>
                 <div className="flex items-center gap-3 text-[11px]">
                   <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-xs bg-[#36D9AE]/60 border border-[#36D9AE]" /> Bevestigd</span>
@@ -712,6 +747,21 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               <div className="text-xs text-slate-600 dark:text-slate-300">
                 <strong>Techniekers:</strong>{' '}
                 {selectedAppt.technician_ids.map((id) => technicians.find((t) => t.id === id)?.name || 'Onbekend').join(', ')}
+              </div>
+              <div className="text-xs text-slate-600 dark:text-slate-300">
+                <strong>Geplande duur:</strong>{' '}
+                {formatDuration(Math.max(0, Math.round((Date.parse(selectedAppt.end_iso) - Date.parse(selectedAppt.start_iso)) / 60000)))}
+              </div>
+              <div className="text-xs text-slate-600 dark:text-slate-300">
+                <strong>Ploeggrootte:</strong> {selectedAppt.technician_ids.length} technieker(s)
+              </div>
+              <div className="text-xs text-slate-600 dark:text-slate-300">
+                <strong>Type:</strong>{' '}
+                {selectedAppt.created_by === 'OptiGrid WhatsApp'
+                  ? `${selectedAppt.status === 'gereserveerd' ? 'WhatsApp-testreservering' : 'WhatsApp-testafspraak'} · geen klantafspraak`
+                  : selectedAppt.is_simulation
+                    ? 'Test-/simulatievoorstel · niet bevestigd'
+                    : 'Werkelijke afspraak'}
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-300">
                 <strong>Status:</strong> {selectedAppt.created_by === 'OptiGrid WhatsApp' ? `${selectedAppt.status === 'gereserveerd' ? 'Tijdelijke testreservering' : 'Bevestigde testafspraak'} · geen klantafspraak` : selectedAppt.is_simulation ? 'Voorlopige simulatie' : selectedAppt.status}
