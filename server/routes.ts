@@ -755,7 +755,7 @@ apiRouter.get('/whatsapp/test-jobs', async (req: Request, res: Response) => {
     FROM jobs j
     WHERE j.company_id = ? AND j.archived = 0 AND (j.reference_code LIKE 'SIM-%' OR j.id LIKE 'fc_scenario_quote_%')
       AND NOT EXISTS (SELECT 1 FROM appointments a WHERE a.job_id = j.id AND a.status = 'bevestigd')
-    ORDER BY j.created_at DESC LIMIT 100
+    ORDER BY j.created_at DESC LIMIT 500
   `).all(companyId) as any[];
   res.json(rows.map((row) => ({
     id: row.id,

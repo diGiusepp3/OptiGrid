@@ -144,7 +144,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
               <MessageCircle className="h-5 w-5 text-[#36D9AE]" />
               <h2 className="text-lg font-bold">WhatsApp Connect</h2>
             </div>
-            <p className="mt-1 max-w-3xl text-sm text-slate-500 dark:text-slate-400">Geïsoleerde conversatietest met een fictieve FavorCool-opdracht en uitsluitend de twee goedgekeurde nummers.</p>
+            <p className="mt-1 max-w-3xl text-sm text-slate-500 dark:text-slate-400">Geïsoleerde conversatietest met een FavorCool-testopdracht en uitsluitend de twee goedgekeurde nummers.</p>
           </div>
           {connection && <span className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold ${statusTone[connection.state]}`}>
             {connection.state === 'connecting' || connection.state === 'waiting_for_qr' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : connection.state === 'connected' ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Clock3 className="h-3.5 w-3.5" />}
@@ -221,7 +221,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
         <div className="grid min-h-[330px] lg:grid-cols-[minmax(0,1fr)_300px]">
           <div className="flex min-h-[330px] flex-col border-b border-slate-200 dark:border-slate-800 lg:border-b-0 lg:border-r">
             <div className="flex-1 space-y-3 overflow-y-auto bg-slate-50/60 p-4 dark:bg-[#0B1423]/50">
-              {!selectedJob ? <div className="grid h-full min-h-[250px] place-items-center text-sm text-slate-500">{jobs.length ? 'Kies een fictieve opdracht om de berichten te tonen.' : 'Geen SIM-testopdrachten gevonden in FavorCool.'}</div> : messages.length === 0 ? <div className="grid h-full min-h-[250px] place-items-center text-sm text-slate-500">Nog geen opgeslagen WhatsApp-berichten voor {selectedJob.reference_code}.</div> : messages.map((item) => <div key={item.id} className={`flex ${item.direction === 'uitgaand' ? 'justify-end' : 'justify-start'}`}>
+              {!selectedJob ? <div className="grid h-full min-h-[250px] place-items-center text-sm text-slate-500">{jobs.length ? 'Kies een testopdracht om de berichten te tonen.' : 'Geen SIM-testopdrachten gevonden in FavorCool.'}</div> : messages.length === 0 ? <div className="grid h-full min-h-[250px] place-items-center text-sm text-slate-500">Nog geen opgeslagen WhatsApp-berichten voor {selectedJob.reference_code}.</div> : messages.map((item) => <div key={item.id} className={`flex ${item.direction === 'uitgaand' ? 'justify-end' : 'justify-start'}`}>
                 <div className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm shadow-sm ${item.direction === 'uitgaand' ? 'bg-[#17283E] text-white' : 'border border-slate-200 bg-white dark:border-slate-700 dark:bg-[#132238]'}`}>
                   <div className="whitespace-pre-wrap break-words">{item.message}</div>
                   <div className={`mt-1.5 text-[10px] ${item.direction === 'uitgaand' ? 'text-slate-300' : 'text-slate-500'}`}>{item.direction === 'uitgaand' ? 'OptiGrid' : item.sender} · {new Intl.DateTimeFormat('nl-BE', { timeZone: 'Europe/Brussels', dateStyle: 'short', timeStyle: 'short' }).format(new Date(item.created_at))}</div>
