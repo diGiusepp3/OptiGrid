@@ -1,0 +1,298 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --og-navy: #0B1220;
+    --og-grid-blue: #17283E;
+    --og-mint: #36D9AE;
+    --og-cloud: #F0F5F9;
+  }
+
+  body {
+    font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact, theme-aware scrolling for the long primary navigation. */
+.og-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.62) transparent;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+.og-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.og-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.og-scrollbar::-webkit-scrollbar-thumb {
+  min-height: 36px;
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: rgba(100, 116, 139, 0.48);
+  background-clip: padding-box;
+}
+
+.og-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(54, 217, 174, 0.78);
+  background-clip: padding-box;
+}
+
+.dark .og-scrollbar {
+  scrollbar-color: rgba(148, 163, 184, 0.52) transparent;
+}
+
+.dark .og-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.42);
+  background-clip: padding-box;
+}
+
+.dark .og-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(54, 217, 174, 0.82);
+  background-clip: padding-box;
+}
+
+/* Subtle dot-grid canvas for OptiGrid Live workflow */
+.optigrid-canvas-bg {
+  background-image: radial-gradient(circle, rgba(23, 40, 62, 0.16) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.dark .optigrid-canvas-bg {
+  background-image: radial-gradient(circle, rgba(54, 217, 174, 0.14) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* React Flow theme integration */
+.react-flow__controls {
+  border-radius: 0.75rem;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  box-shadow: 0 8px 24px rgba(11, 18, 32, 0.12);
+}
+
+.dark .react-flow__controls-button {
+  background-color: #111C30;
+  border-bottom-color: rgba(148, 163, 184, 0.16);
+  color: #F0F5F9;
+  fill: #F0F5F9;
+}
+
+.dark .react-flow__controls-button:hover {
+  background-color: #17283E;
+}
+
+/* Vis Timeline theme integration */
+.optigrid-vis-timeline .vis-timeline {
+  border: 1px solid rgb(226 232 240);
+  border-radius: 0.75rem;
+  background-color: #ffffff;
+  font-family: 'DM Sans', system-ui, sans-serif;
+  font-size: 12px;
+}
+
+.dark .optigrid-vis-timeline .vis-timeline {
+  border-color: rgb(30 41 59);
+  background-color: #0E1728;
+  color: #F0F5F9;
+}
+
+.dark .optigrid-vis-timeline .vis-panel.vis-center,
+.dark .optigrid-vis-timeline .vis-panel.vis-left,
+.dark .optigrid-vis-timeline .vis-panel.vis-top,
+.dark .optigrid-vis-timeline .vis-labelset .vis-label,
+.dark .optigrid-vis-timeline .vis-foreground .vis-group {
+  border-color: rgb(30 41 59);
+  color: #E2E8F0;
+}
+
+.dark .optigrid-vis-timeline .vis-time-axis .vis-text {
+  color: #94A3B8;
+}
+
+.dark .optigrid-vis-timeline .vis-time-axis .vis-grid.vis-minor,
+.dark .optigrid-vis-timeline .vis-time-axis .vis-grid.vis-major {
+  border-color: rgba(148, 163, 184, 0.12);
+}
+
+.optigrid-vis-timeline .vis-item {
+  border-radius: 0.5rem;
+  border-width: 1px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: grab;
+}
+
+.optigrid-vis-timeline .vis-item.og-status-bevestigd {
+  background-color: rgba(54, 217, 174, 0.18);
+  border-color: #36D9AE;
+  color: #064E3B;
+}
+
+.dark .optigrid-vis-timeline .vis-item.og-status-bevestigd {
+  background-color: rgba(54, 217, 174, 0.22);
+  color: #F0F5F9;
+}
+
+.optigrid-vis-timeline .vis-item.og-status-gereserveerd {
+  background-color: rgba(56, 189, 248, 0.18);
+  border-color: #0284C7;
+  color: #0C4A6E;
+}
+
+.dark .optigrid-vis-timeline .vis-item.og-status-gereserveerd {
+  background-color: rgba(56, 189, 248, 0.22);
+  color: #F0F5F9;
+}
+
+.optigrid-vis-timeline .vis-item.og-status-voorstel {
+  background-color: rgba(245, 158, 11, 0.16);
+  border-color: #D97706;
+  color: #78350F;
+}
+
+.dark .optigrid-vis-timeline .vis-item.og-status-voorstel {
+  background-color: rgba(245, 158, 11, 0.2);
+  color: #FEF3C7;
+}
+
+.optigrid-vis-timeline .vis-item.og-status-simulatie {
+  background-color: rgba(245, 158, 11, 0.12);
+  border-style: dashed;
+  border-color: #F59E0B;
+  color: #92400E;
+}
+
+.dark .optigrid-vis-timeline .vis-item.og-status-simulatie {
+  color: #FDE68A;
+}
+
+.optigrid-vis-timeline .vis-item.vis-selected {
+  box-shadow: 0 0 0 2px #36D9AE;
+}
+
+/* Tabulator light/dark styling */
+.optigrid-tabulator .tabulator {
+  border: none;
+  background-color: transparent;
+  font-family: 'DM Sans', system-ui, sans-serif;
+  font-size: 12px;
+}
+
+.optigrid-tabulator .tabulator .tabulator-header {
+  background-color: rgba(248, 250, 252, 0.8);
+  border-bottom: 1px solid rgb(226 232 240);
+  color: #64748B;
+  font-weight: 600;
+}
+
+.dark .optigrid-tabulator .tabulator .tabulator-header {
+  background-color: #0E1728;
+  border-bottom-color: rgb(30 41 59);
+  color: #94A3B8;
+}
+
+.optigrid-tabulator .tabulator .tabulator-header .tabulator-col {
+  background-color: transparent;
+  border-right: none;
+}
+
+.optigrid-tabulator .tabulator-row {
+  background-color: transparent;
+  border-bottom: 1px solid rgb(241 245 249);
+  color: #0B1220;
+}
+
+.dark .optigrid-tabulator .tabulator-row {
+  background-color: #111C30;
+  border-bottom-color: rgb(30 41 59);
+  color: #F0F5F9;
+}
+
+.dark .optigrid-tabulator .tabulator .tabulator-tableholder,
+.dark .optigrid-tabulator .tabulator .tabulator-table,
+.dark .optigrid-tabulator .tabulator .tabulator-row,
+.dark .optigrid-tabulator .tabulator .tabulator-row.tabulator-row-even {
+  background-color: #111C30;
+}
+
+.optigrid-tabulator .tabulator-row.tabulator-row-even {
+  background-color: transparent;
+}
+
+.optigrid-tabulator .tabulator-row:hover {
+  background-color: rgba(241, 245, 249, 0.65);
+}
+
+.dark .optigrid-tabulator .tabulator-row:hover {
+  background-color: #17283E;
+}
+
+.dark .optigrid-tabulator .tabulator .tabulator-tableholder .tabulator-table .tabulator-row.tabulator-selectable:hover {
+  background-color: #17283E;
+}
+
+.optigrid-tabulator .tabulator-cell {
+  border-right: none;
+  padding: 10px 14px;
+}
+
+.optigrid-tabulator .tabulator-footer {
+  background-color: transparent;
+  border-top: 1px solid rgb(226 232 240);
+  color: #64748B;
+}
+
+.dark .optigrid-tabulator .tabulator-footer {
+  border-top-color: rgb(30 41 59);
+  color: #94A3B8;
+}
+
+.dark .optigrid-tabulator .tabulator-footer .tabulator-page {
+  color: #E2E8F0;
+  border-color: rgb(51 65 85);
+}
+
+.optigrid-tabulator .tabulator-footer .tabulator-page.active {
+  background-color: #36D9AE;
+  border-color: #36D9AE;
+  color: #0B1220;
+  font-weight: 700;
+}
+
+/* Smooth settling transitions */
+@keyframes flowDash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.animate-flow-edge {
+  stroke-dasharray: 6 6;
+  animation: flowDash 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-flow-edge {
+    animation: none;
+  }
+}

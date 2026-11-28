@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-11-27",
+  "brand_candidates": [
+    { "brand_as_listed": "Daikin", "source_class": "Nova-Air stated range; feed listings; FavorCool featured family", "nova_air_listing_count": 105 },
+    { "brand_as_listed": "LG", "source_class": "Nova-Air stated range; feed listings; FavorCool featured family", "nova_air_listing_count": 267 },
+    { "brand_as_listed": "Mitsubishi Electric", "source_class": "Nova-Air stated range; feed listings; FavorCool featured family", "nova_air_listing_count": 272 },
+    { "brand_as_listed": "Mitsubishi Heavy", "source_class": "Nova-Air stated range; feed listings", "canonical_manufacturer_name": "Mitsubishi Heavy Industries", "nova_air_listing_count": 254 },
+    { "brand_as_listed": "Tosot", "source_class": "Nova-Air stated range and category-page copy", "nova_air_listing_count": 0, "review_note": "Brand is advertised by Nova-Air but no matching device listing appeared in this feed snapshot." },
+    { "brand_as_listed": "Gree", "source_class": "Nova-Air stated range; feed listings", "nova_air_listing_count": 173 },
+    { "brand_as_listed": "General", "source_class": "Nova-Air stated range", "nova_air_listing_count": 0, "review_note": "No matching feed listing appeared; keep the source brand name until manufacturer identity/model range is confirmed." },
+    { "brand_as_listed": "AUX", "source_class": "Nova-Air category-page copy and feed listings", "nova_air_listing_count": 72 },
+    { "brand_as_listed": "Toshiba", "source_class": "Nova-Air category-page copy and feed listings", "nova_air_listing_count": 253 },
+    { "brand_as_listed": "Nuova", "source_class": "Nova-Air house range; FavorCool featured monoblock and past promotion", "nova_air_listing_count": 93 },
+    { "brand_as_listed": "Olimpia Splendid", "source_class": "Nova-Air feed listings", "nova_air_listing_count": 7 },
+    { "brand_as_listed": "Ariston", "source_class": "Nova-Air feed listings (heat-pump water heaters)", "nova_air_listing_count": 2 }
+  ],
+  "sources": [
+    { "url": "https://www.nova-air.be/over-ons/", "supports": "Nova-Air says it supplies LG, Daikin, Mitsubishi Electric, Mitsubishi Heavy, Tosot, Gree, and General." },
+    { "url": "https://www.nova-air.be/product-categorie/single-split-aircos/", "supports": "Nova-Air single-split category copy also lists AUX and Toshiba." },
+    { "url": "https://www.nova-air.be/product-categorie/multi-split-aircos/", "supports": "Nova-Air multi-split category copy also lists AUX and Toshiba." },
+    { "url": "https://www.favor-cool.be/airco-kopen/", "supports": "FavorCool's featured model families in the current page snapshot." },
+    { "url": "https://www.favor-cool.be/warmtepompen/", "supports": "FavorCool's promoted heat-pump solution categories." }
+  ],
+  "counts_note": "Counts are product-listing rows in the captured Nova-Air Store API equipment-category snapshot, not distinct model families, supplier stock, or an official brand roster."
+}

@@ -1,0 +1,288 @@
+import type {
+  ActivityLog,
+  AIQuestion,
+  Appointment,
+  BusinessRule,
+  Company,
+  DashboardSummary,
+  Device,
+  ImportHistoryEntry,
+  ImportProfile,
+  IntegrationConfig,
+  Job,
+  JobCommunication,
+  JobDocument,
+  JobPhoto,
+  KnowledgeItem,
+  PlanningException,
+  PlanningRun,
+  Team,
+  Technician,
+  ToolItem,
+  Vehicle,
+  Warehouse,
+} from '../types';
+
+export type AuthSession = {
+  user: null | {
+    id: string;
+    username: string;
+    display_name: string;
+    role: 'platform_admin' | 'tenant_user';
+    company_id: string | null;
+    must_change_password: boolean;
+  };
+  company: Company | null;
+};
+
+async function req<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
+    credentials: 'same-origin',
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (data.code === 'AUTH_REQUIRED') window.dispatchEvent(new Event('og-auth-required'));
+    throw new Error(data.error || `Serverfout (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  getAuthSession: () => req<AuthSession>('/api/auth/session'),
+  login: (username: string, password: string) => req<AuthSession>('/api/auth/login', {
+    method: 'POST', body: JSON.stringify({ username, password }),
+  }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST', body: JSON.stringify({}) }),
+  changePassword: (current_password: string, new_password: string) => req<AuthSession>('/api/auth/change-password', {
+    method: 'POST', body: JSON.stringify({ current_password, new_password }),
+  }),
+  getCompanies: () => req<Company[]>('/api/companies'),
+  getTenantsOverview: () =>
+    req<{
+      tenants: import('../types').TenantOverview[];
+      security: {
+        session_authentication_active: boolean;
+        https_active: boolean;
+        tenant_isolation_enforced: boolean;
+        simulations_locked: boolean;
+        codex_configured: boolean;
+        codex_auth_method: string;
+      };
+    }>('/api/admin/tenants'),
+  createCompany: (
+    body: {
+      name: string;
+      sector?: string;
+      max_indoor_units?: number;
+      contact_email?: string;
+      initial_warehouse_name?: string;
+      initial_warehouse_city?: string;
+    }
+  ) =>
+    req<Company & { tenant_login?: { username: string; initial_password: string } }>('/api/companies', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateCompany: (
+    id: string,
+    body: {
+      name?: string;
+      sector?: string;
+      max_indoor_units?: number;
+      onboarding_completed?: boolean;
+      onboarding_step?: number;
+      contact_email?: string;
+      status?: 'actief' | 'onboarding' | 'opgeschort';
+    }
+  ) => req<Company>(`/api/companies/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  resetTenantLogin: (id: string) =>
+    req<{ ok: boolean; username: string; initial_password: string }>(`/api/admin/tenants/${id}/reset-login`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  resetTenantBlank: (id: string, _adminKey?: string) =>
+    req<{ ok: boolean; company: Company }>(`/api/admin/tenants/${id}/reset-blank`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  getDashboard: (companyId: string) => req<DashboardSummary>(`/api/dashboard?companyId=${encodeURIComponent(companyId)}`),
+
+  getWarehouses: (companyId: string, archived = false) =>
+    req<Warehouse[]>(`/api/warehouses?companyId=${encodeURIComponent(companyId)}${archived ? '&archived=1' : ''}`),
+  createWarehouse: (body: Partial<Warehouse> & { company_id: string; name: string }) =>
+    req<Warehouse>('/api/warehouses', { method: 'POST', body: JSON.stringify(body) }),
+  updateWarehouse: (id: string, body: Partial<Warehouse>) =>
+    req<Warehouse>(`/api/warehouses/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  getTechnicians: (companyId: string, archived = false) =>
+    req<Technician[]>(`/api/technicians?companyId=${encodeURIComponent(companyId)}${archived ? '&archived=1' : ''}`),
+  createTechnician: (body: Partial<Technician> & { company_id: string; name: string }) =>
+    req<Technician>('/api/technicians', { method: 'POST', body: JSON.stringify(body) }),
+  updateTechnician: (id: string, body: Partial<Technician>) =>
+    req<Technician>(`/api/technicians/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  getTeams: (companyId: string, archived = false) =>
+    req<Team[]>(`/api/teams?companyId=${encodeURIComponent(companyId)}${archived ? '&archived=1' : ''}`),
+  createTeam: (body: Partial<Team> & { company_id: string; name: string }) =>
+    req<Team>('/api/teams', { method: 'POST', body: JSON.stringify(body) }),
+  updateTeam: (id: string, body: Partial<Team>) =>
+    req<Team>(`/api/teams/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  getDevices: (companyId: string, archived = false) =>
+    req<Device[]>(`/api/devices?companyId=${encodeURIComponent(companyId)}${archived ? '&archived=1' : ''}`),
+  createDevice: (body: Partial<Device> & { company_id: string; brand: string; model: string }) =>
+    req<Device>('/api/devices', { method: 'POST', body: JSON.stringify(body) }),
+  updateDevice: (id: string, body: Partial<Device>) =>
+    req<Device>(`/api/devices/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  extractDeviceSpecs: (body: { company_id: string; filename: string; mime_type?: string; text_content?: string; base64_data?: string }) =>
+    req<{ extracted: Record<string, any>; cached: boolean; sourceType: string }>('/api/devices/extract', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getVehicles: (companyId: string) => req<Vehicle[]>(`/api/vehicles?companyId=${encodeURIComponent(companyId)}`),
+  createVehicle: (body: Partial<Vehicle> & { company_id: string; name: string }) =>
+    req<Vehicle>('/api/vehicles', { method: 'POST', body: JSON.stringify(body) }),
+  updateVehicle: (id: string, body: Partial<Vehicle>) =>
+    req<Vehicle>(`/api/vehicles/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  getTools: (companyId: string) => req<ToolItem[]>(`/api/tools?companyId=${encodeURIComponent(companyId)}`),
+  createTool: (body: Partial<ToolItem> & { company_id: string; name: string }) =>
+    req<ToolItem>('/api/tools', { method: 'POST', body: JSON.stringify(body) }),
+  updateTool: (id: string, body: Partial<ToolItem>) =>
+    req<ToolItem>(`/api/tools/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  getKnowledge: (companyId: string) => req<KnowledgeItem[]>(`/api/knowledge?companyId=${encodeURIComponent(companyId)}`),
+  createKnowledge: (body: Partial<KnowledgeItem> & { company_id: string; title: string; answer_text: string }) =>
+    req<KnowledgeItem>('/api/knowledge', { method: 'POST', body: JSON.stringify(body) }),
+  updateKnowledge: (id: string, body: Partial<KnowledgeItem>) =>
+    req<KnowledgeItem>(`/api/knowledge/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  getJobs: (companyId: string, archived = false) =>
+    req<Job[]>(`/api/jobs?companyId=${encodeURIComponent(companyId)}${archived ? '&archived=1' : ''}`),
+  createJob: (body: Partial<Job> & { company_id: string; customer_name: string }) =>
+    req<Job>('/api/jobs', { method: 'POST', body: JSON.stringify(body) }),
+  updateJob: (id: string, body: Partial<Job>) =>
+    req<Job>(`/api/jobs/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  getJobDetails: (id: string) =>
+    req<{
+      job: Job;
+      photos: JobPhoto[];
+      documents: JobDocument[];
+      communications: JobCommunication[];
+      appointments: Appointment[];
+      questions: AIQuestion[];
+      runs: PlanningRun[];
+      history: ActivityLog[];
+    }>(`/api/jobs/${id}/details`),
+  uploadJobPhotos: (jobId: string, photos: { filename: string; mime_type: string; data_url: string }[]) =>
+    req<{ uploaded: JobPhoto[]; duplicates: number }>(`/api/jobs/${jobId}/photos`, {
+      method: 'POST',
+      body: JSON.stringify({ photos }),
+    }),
+  deleteJobPhoto: (jobId: string, photoId: string) =>
+    req<{ ok: boolean }>(`/api/jobs/${jobId}/photos/${photoId}`, { method: 'DELETE' }),
+  addJobDocument: (jobId: string, body: { filename: string; doc_type: string; content_text: string }) =>
+    req<JobDocument>(`/api/jobs/${jobId}/documents`, { method: 'POST', body: JSON.stringify(body) }),
+  addJobCommunication: (jobId: string, body: { channel: string; sender: string; message: string; direction: string }) =>
+    req<JobCommunication>(`/api/jobs/${jobId}/communications`, { method: 'POST', body: JSON.stringify(body) }),
+  analyzeJob: (jobId: string, forceRefresh = false) =>
+    req<{ analysis: any; cached: boolean; sourceType: string; createdQuestions: AIQuestion[] }>(`/api/jobs/${jobId}/analyze`, {
+      method: 'POST',
+      body: JSON.stringify({ forceRefresh }),
+    }),
+  validateJobAnalysis: (jobId: string, body: Record<string, any>) =>
+    req<{ job: Job }>(`/api/jobs/${jobId}/validate-analysis`, { method: 'POST', body: JSON.stringify(body) }),
+
+  runPlanner: (body: { company_id: string; job_id?: string; simulation_mode?: boolean; target_start_date?: string; trigger_source?: string }) =>
+    req<{ runs: PlanningRun[]; latestRun: PlanningRun; createdAppointments: Appointment[]; codexWarnings?: string[] }>('/api/planner/run', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getPlanningRuns: (companyId: string) => req<PlanningRun[]>(`/api/planner/runs?companyId=${encodeURIComponent(companyId)}`),
+
+  getAppointments: (companyId: string) => req<Appointment[]>(`/api/appointments?companyId=${encodeURIComponent(companyId)}`),
+  createAppointment: (body: Partial<Appointment> & { company_id: string; job_id: string; start_iso: string; end_iso: string }) =>
+    req<Appointment>('/api/appointments', { method: 'POST', body: JSON.stringify(body) }),
+  updateAppointment: (id: string, body: Partial<Appointment>) =>
+    req<Appointment>(`/api/appointments/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteAppointment: (id: string) => req<{ ok: boolean }>(`/api/appointments/${id}`, { method: 'DELETE' }),
+
+  getAIQuestions: (companyId: string, status?: string) =>
+    req<(AIQuestion & { job_reference?: string; job_customer?: string })[]>(
+      `/api/ai-questions?companyId=${encodeURIComponent(companyId)}${status ? `&status=${status}` : ''}`
+    ),
+  answerAIQuestion: (id: string, body: { answer: string; scope: string; apply_duration_minutes?: number; apply_team_size?: number; apply_indoor_units?: number }) =>
+    req<{ ok: boolean; knowledge_id: string }>(`/api/ai-questions/${id}/answer`, { method: 'POST', body: JSON.stringify(body) }),
+  archiveAIQuestion: (id: string) => req<{ ok: boolean }>(`/api/ai-questions/${id}/archive`, { method: 'POST' }),
+
+  getExceptions: (companyId: string) =>
+    req<(PlanningException & { reference_code?: string; customer_name?: string })[]>(`/api/exceptions?companyId=${encodeURIComponent(companyId)}`),
+  resolveException: (id: string, resolution_notes: string) =>
+    req<{ ok: boolean }>(`/api/exceptions/${id}/resolve`, { method: 'POST', body: JSON.stringify({ resolution_notes }) }),
+
+  getSelfLearningMetrics: (companyId: string) =>
+    req<any>(`/api/self-learning/metrics?companyId=${encodeURIComponent(companyId)}`),
+
+  parseImport: (body: {
+    company_id: string;
+    entity_type: string;
+    filename: string;
+    format: string;
+    text_content?: string;
+    base64_data?: string;
+    delimiter?: string;
+    sheet_name?: string;
+    header_row_index?: number;
+  }) =>
+    req<{
+      filename: string;
+      headers: string[];
+      rows: Record<string, any>[];
+      total_rows: number;
+      suggestedMapping: Record<string, string>;
+      sheet_names?: string[];
+      selected_sheet?: string | null;
+      detected_header_row?: number;
+      detected_delimiter?: string | null;
+      raw_preview_rows?: string[][];
+    }>('/api/import/parse', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  suggestImportMapping: (body: {
+    company_id: string;
+    entity_type: string;
+    headers: string[];
+    sample_rows: Record<string, any>[];
+  }) =>
+    req<{ mapping: Record<string, string> }>('/api/import/suggest-mapping', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  commitImport: (body: { company_id: string; entity_type: string; filename: string; rows: Record<string, any>[]; mapping: Record<string, string>; source_type?: string }) =>
+    req<{ imported: number; duplicates: number; skipped: number; warnings: string[] }>('/api/import/commit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getImportProfiles: (companyId: string) => req<ImportProfile[]>(`/api/import/profiles?companyId=${encodeURIComponent(companyId)}`),
+  saveImportProfile: (body: { company_id: string; name: string; entity_type: string; mapping: Record<string, string>; delimiter: string }) =>
+    req<ImportProfile>('/api/import/profiles', { method: 'POST', body: JSON.stringify(body) }),
+  getImportHistory: (companyId: string) => req<ImportHistoryEntry[]>(`/api/import/history?companyId=${encodeURIComponent(companyId)}`),
+
+  getBusinessRules: (companyId: string) => req<BusinessRule[]>(`/api/business-rules?companyId=${encodeURIComponent(companyId)}`),
+  updateBusinessRule: (id: string, body: { value?: unknown; enabled?: boolean }) =>
+    req<BusinessRule>(`/api/business-rules/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  getIntegrations: (companyId: string) => req<IntegrationConfig[]>(`/api/integrations?companyId=${encodeURIComponent(companyId)}`),
+  updateIntegration: (id: string, body: { mode?: string; config?: Record<string, unknown> }) =>
+    req<IntegrationConfig>(`/api/integrations/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  simulateIntegration: (id: string, body: { action: string; payload_summary: string }) =>
+    req<IntegrationConfig>(`/api/integrations/${id}/simulate`, { method: 'POST', body: JSON.stringify(body) }),
+
+  getActivityLogs: (companyId: string) => req<ActivityLog[]>(`/api/activity-logs?companyId=${encodeURIComponent(companyId)}`),
+  getAdaptersStatus: () => req<Record<string, any>>('/api/adapters/status'),
+};

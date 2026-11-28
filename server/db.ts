@@ -1,0 +1,254 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import mysql, { type ResultSetHeader } from 'mysql2/promise';
+import type { WorkingHoursMap } from '../src/types.ts';
+import { hashPassword, validatePassword } from './auth-crypto.ts';
+
+const pool = mysql.createPool({
+  host: process.env.MYSQL_HOST || '127.0.0.1',
+  port: Number(process.env.MYSQL_PORT || 3306),
+  user: process.env.MYSQL_USER || undefined,
+  password: process.env.MYSQL_PASSWORD || undefined,
+  database: process.env.MYSQL_DATABASE || undefined,
+  waitForConnections: true,
+  connectionLimit: Math.max(1, Number(process.env.MYSQL_CONNECTION_LIMIT || 10)),
+  queueLimit: 0,
+  charset: 'utf8mb4',
+  timezone: 'Z',
+  decimalNumbers: true,
+  enableKeepAlive: true,
+});
+
+type QueryParams = readonly (string | number | boolean | null | Buffer | Date)[];
+export type QueryRunner = {
+  prepare(sql: string): {
+    all<T = Record<string, unknown>>(...params: QueryParams): Promise<T[]>;
+    get<T = Record<string, unknown>>(...params: QueryParams): Promise<T | undefined>;
+    run(...params: QueryParams): Promise<{ changes: number; lastInsertRowid: number | null }>;
+  };
+  exec(sql: string): Promise<void>;
+};
+
+function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let start = 0;
+  let quote: "'" | '"' | '`' | null = null;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+  for (let i = 0; i < sql.length; i++) {
+    const char = sql[i];
+    if (lineComment) {
+      if (char === '\n') lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      if (char === '*' && sql[i + 1] === '/') {
+        blockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === quote) {
+        if (sql[i + 1] === quote) i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      continue;
+    }
+    if (char === '-' && sql[i + 1] === '-' && /\s/.test(sql[i + 2] || '')) {
+      lineComment = true;
+      i++;
+      continue;
+    }
+    if (char === '#') {
+      lineComment = true;
+      continue;
+    }
+    if (char === '/' && sql[i + 1] === '*') {
+      blockComment = true;
+      i++;
+      continue;
+    }
+    if (char === ';') {
+      const statement = sql.slice(start, i).trim();
+      if (statement) statements.push(statement);
+      start = i + 1;
+    }
+  }
+  const tail = sql.slice(start).trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+
+type DriverQuery = (sql: string, values?: QueryParams) => Promise<[unknown, unknown]>;
+
+export function createQueryRunner(execute: DriverQuery, query: DriverQuery = execute): QueryRunner {
+  return {
+    prepare(sql) {
+      return {
+        async all<T>(...params: QueryParams): Promise<T[]> {
+          const [rows] = await execute(sql, [...params]);
+          return rows as T[];
+        },
+        async get<T>(...params: QueryParams): Promise<T | undefined> {
+          const [rows] = await execute(sql, [...params]);
+          return (rows as T[])[0];
+        },
+        async run(...params: QueryParams) {
+          const [result] = await execute(sql, [...params]);
+          const header = result as ResultSetHeader;
+          return { changes: header.affectedRows, lastInsertRowid: header.insertId || null };
+        },
+      };
+    },
+    async exec(sql) {
+      for (const statement of splitSqlStatements(sql)) {
+        await query(statement);
+      }
+    },
+  };
+}
+
+export const db: QueryRunner & {
+  transaction<T>(work: (tx: QueryRunner) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+} = {
+  ...createQueryRunner(
+    pool.execute.bind(pool) as DriverQuery,
+    pool.query.bind(pool) as DriverQuery
+  ),
+  async transaction<T>(work: (tx: QueryRunner) => Promise<T>): Promise<T> {
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const result = await work(createQueryRunner(connection.execute.bind(connection) as (sql: string, values?: QueryParams) => Promise<[unknown, unknown]>));
+      await connection.commit();
+      return result;
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  },
+  close: () => pool.end(),
+};
+
+export const DEFAULT_WORKING_HOURS: WorkingHoursMap = {
+  ma: { enabled: true, start: '07:30', end: '16:30' },
+  di: { enabled: true, start: '07:30', end: '16:30' },
+  wo: { enabled: true, start: '07:30', end: '16:30' },
+  do: { enabled: true, start: '07:30', end: '16:30' },
+  vr: { enabled: true, start: '07:30', end: '15:30' },
+  za: { enabled: false, start: '08:00', end: '12:00' },
+  zo: { enabled: false, start: '08:00', end: '12:00' },
+};
+
+export function nowIso(): string {
+  return new Date().toISOString();
+}
+
+export function uid(prefix = 'id'): string {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export async function initDatabase(): Promise<void> {
+  if (!process.env.MYSQL_USER || !process.env.MYSQL_DATABASE) {
+    throw new Error('MySQL-configuratie ontbreekt: stel MYSQL_USER en MYSQL_DATABASE in.');
+  }
+  const schemaPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'schema.mysql.sql');
+  await db.exec(await fs.readFile(schemaPath, 'utf8'));
+  await ensureCompanyColumn('contact_email', "VARCHAR(320) NOT NULL DEFAULT ''");
+  await ensureCompanyColumn('tenant_slug', "VARCHAR(191) NOT NULL DEFAULT ''");
+  await ensureCompanyColumn('access_token_hash', "VARCHAR(128) NOT NULL DEFAULT ''");
+  await ensureCompanyColumn('status', "VARCHAR(64) NOT NULL DEFAULT 'actief'");
+  let favorCool = await db.prepare('SELECT id FROM companies WHERE id = ?').get<{ id: string }>('comp_favorcool');
+  if (!favorCool) {
+    const companyId = 'comp_favorcool';
+    await db.prepare(`
+      INSERT INTO companies (id, name, sector, max_indoor_units, is_demo, timezone, created_at)
+      VALUES (?, ?, ?, ?, 0, ?, ?)
+    `).run(companyId, 'FavorCool', 'HVAC en airco-installaties', 2, 'Europe/Brussels', nowIso());
+    favorCool = { id: companyId };
+  }
+  if (favorCool) {
+    const configured = await db.prepare('SELECT COUNT(*) AS count FROM business_rules WHERE company_id = ?').get<{ count: number }>(favorCool.id);
+    if (Number(configured?.count || 0) === 0) await seedDefaultCompanyConfig(favorCool.id, 2);
+  }
+  await ensureBootstrapUsers();
+}
+
+async function ensureBootstrapUsers(): Promise<void> {
+  const identities = [
+    { username: 'fourthgrid', displayName: 'Fourth Grid', role: 'platform_admin', companyId: null, envKey: 'FOURTHGRID_BOOTSTRAP_PASSWORD' },
+    { username: 'favorcool', displayName: 'FavorCool', role: 'tenant_user', companyId: 'comp_favorcool', envKey: 'FAVORCOOL_BOOTSTRAP_PASSWORD' },
+  ] as const;
+
+  for (const identity of identities) {
+    const existing = await db.prepare('SELECT id FROM auth_users WHERE username = ?').get<{ id: string }>(identity.username);
+    if (existing) continue;
+    const password = process.env[identity.envKey];
+    const passwordError = validatePassword(password);
+    if (passwordError) {
+      throw new Error(`${identity.envKey} ontbreekt of voldoet niet aan het wachtwoordbeleid (minstens 14 tekens).`);
+    }
+    const passwordHash = await hashPassword(password!);
+    await db.prepare(`
+      INSERT INTO auth_users (id, username, display_name, role, company_id, password_hash, must_change_password, is_active)
+      VALUES (?, ?, ?, ?, ?, ?, 1, 1)
+    `).run(uid('user'), identity.username, identity.displayName, identity.role, identity.companyId, passwordHash);
+  }
+}
+
+async function ensureCompanyColumn(name: string, definition: string): Promise<void> {
+  const column = await db.prepare(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'companies' AND COLUMN_NAME = ?`
+  ).get<{ COLUMN_NAME: string }>(name);
+  if (!column) await db.exec(`ALTER TABLE companies ADD COLUMN ${name} ${definition}`);
+}
+
+export async function seedDefaultCompanyConfig(companyId: string, maxIndoorUnits = 2): Promise<void> {
+  const ts = nowIso();
+  const defaultRules = [
+    ['Planning', 'max_indoor_units', 'Testscope: maximaal aantal binnenunits per opdracht', `Expliciete testscope van maximaal ${maxIndoorUnits} binnenunits; valideer deze waarde vóór operationeel gebruik.`, 'harde_beperking', maxIndoorUnits, true],
+    ['Planning', 'allow_preliminary_simulation', 'Voorlopige simulaties toestaan bij ontbrekende info', 'Configureerbare suggestie; nog niet gevalideerd voor dit bedrijf.', 'voorwaardelijk', false, false],
+    ['Personeel', 'require_driving_license', 'Rijbewijs B vereist voor zelfstandige verplaatsing', 'Configureerbare suggestie; bedrijfsbeleid nog niet bevestigd.', 'harde_beperking', true, false],
+    ['Personeel', 'prevent_double_booking', 'Dubbele boekingen strikt verbieden', 'Voorkomt overlappende afspraken voor dezelfde technieker.', 'harde_beperking', true, true],
+    ['Teams', 'allow_dynamic_teams', 'Dynamische teamsamenstelling toestaan', 'Configureerbare suggestie; teambeleid nog niet bevestigd.', 'voorwaardelijk', true, false],
+    ['Teams', 'max_team_size', 'Maximale teamgrootte', 'Configureerbare suggestie; bedrijfswaarde nog niet bevestigd.', 'numeriek', 4, false],
+    ['Capaciteit', 'default_daily_capacity_hours', 'Standaard dagcapaciteit (uren)', 'Configureerbare suggestie; bedrijfswaarde nog niet bevestigd.', 'numeriek', 8, false],
+    ['Technische vereisten', 'height_work_requires_certification', 'Hoogtewerk vereist hoogtewerkcertificaat', 'Configureerbare suggestie; certificeringsbeleid nog niet bevestigd.', 'harde_beperking', true, false],
+    ['Logistiek', 'prefer_same_warehouse', 'Voorkeur voor techniekers uit dichtstbijzijnde magazijn', 'Configureerbare suggestie; voorkeursmagazijnen zijn nog niet bevestigd.', 'zachte_voorkeur', 25, false],
+    ['Klantcommunicatie', 'require_confirmation_before_notify', 'Klantbericht enkel na goedkeuring verzenden', 'Externe klantberichten vereisen expliciete bevestiging.', 'goedkeuring', true, true],
+    ['AI-autonomie', 'ask_before_guessing_missing_data', 'Vraag ontbrekende info actief uit via AI Vragen', 'OptiGrid stelt gerichte vragen in plaats van metingen of werktijden te verzinnen.', 'harde_beperking', true, true],
+    ['Goedkeuringen', 'human_approval_required_for_confirm', 'Menselijke bevestiging vereist voor definitieve planning', 'AI-voorstellen blijven op status Voorstel tot een planner ze bevestigt.', 'goedkeuring', true, true],
+    ['Kwaliteit', 'safety_never_confirmed_by_photo_only', 'Veiligheidseisen nooit uitsluitend via foto bevestigen', 'Fotoanalyse markeert potentiële risico’s ter validatie door een expert.', 'harde_beperking', true, true],
+    ['Zelflerend systeem', 'reuse_cached_and_validated_knowledge', 'Bestaande kennis en cache eerst raadplegen', 'Configureerbare suggestie; nog niet gevalideerd voor dit bedrijf.', 'voorwaardelijk', true, false],
+    ['Integraties', 'external_integrations_simulation_only', 'Externe koppelingen in simulatiemodus houden', 'Externe koppelingen mogen geen echte wijzigingen uitvoeren.', 'harde_beperking', true, true],
+    ['Budgetten', 'monthly_ai_budget_eur', 'Maandelijks AI API-budget (EUR)', 'Configureerbare suggestie; budget nog niet bevestigd.', 'numeriek', 25, false],
+    ['Beveiliging', 'company_data_isolation', 'Strikte isolatie van bedrijfsgegevens', 'Kennis, opdrachten en regels worden strikt per bedrijf gescheiden bewaard.', 'harde_beperking', true, true],
+  ] as const;
+  await db.transaction(async (tx) => {
+    for (const [category, ruleKey, label, description, ruleType, value, enabled] of defaultRules) {
+      await tx.prepare(`
+        INSERT INTO business_rules (id, company_id, category, rule_key, label, description, rule_type, value_json, enabled, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(uid('rule'), companyId, category, ruleKey, label, description, ruleType, JSON.stringify(value), enabled ? 1 : 0, ts);
+    }
+    for (const provider of ['BLOX', 'Exact Online', 'Bullswap', 'WhatsApp', 'Clearvox']) {
+      await tx.prepare(`
+        INSERT INTO integrations (id, company_id, provider, mode, config_json, last_sync_at, simulation_logs_json)
+        VALUES (?, ?, ?, 'simulatie', ?, NULL, '[]')
+      `).run(uid('int'), companyId, provider, JSON.stringify({ environment: 'simulatie', auto_sync: false }));
+    }
+  });
+}

@@ -1,0 +1,39 @@
+# OptiGrid ontwikkellog
+
+## 2026-11-28 — FavorCool testomgeving
+
+### Bevindingen
+
+- De live omgeving gebruikt `DeterministicConstraintScheduler` in TypeScript. OR-Tools is niet aangesloten; resultaten worden daarom niet als OR-Tools-optimalisatie aangeduid.
+- De planner startte Codex CLI ook voor opdrachten zonder foto's of documenten als `ai_analysis` leeg was. Op de server wijst `CODEX_HOME` naar een ontbrekend, bewust uitgeschakeld pad. Dit veroorzaakte onnodige externe AI-pogingen en foutmeldingen.
+- Een vaste ploeg werd als haalbaar gezien zodra één lid geschikt was. De planner controleerde niet of de ploegleider expliciet geschikt was en alle ploegleden aan de vereiste competenties voldeden.
+- AI-antwoorden met bereik `toestelmodel` of `installatietype` werden opgeslagen, maar de kennisopzoeking kon ze niet betrouwbaar aan vergelijkbare opdrachten koppelen.
+- Binnenunit-aantallen uit boninstructies zoals `Single split - 1 - ...` werden niet uit de opdrachttekst afgeleid.
+- De bestaande magazijnrecords bevatten een lijst beschikbare materialen, maar de planner controleerde die lijst niet tegen de opdrachtmaterialen.
+- Technische gegevens uit Bonnen(2).csv noemen zowel `CINF…ODU`/`CINF…IDU` als `2P/3P/4P/5P-CINF-MS…`. De 2P-buitenunit ondersteunt twee binnenunits. CSV-modelcodes zijn als brongegevens bruikbaar; niet-bevestigde productspecificaties blijven ter controle gemarkeerd.
+
+### Oplossingen in de lokale broncode
+
+- Codex CLI wordt alleen gestart wanneer een opdracht foto's of documenten heeft. Opdrachten zonder media gebruiken de bestaande kennis en deterministische regels zonder AI-call.
+- Een vaste ploeg moet een expliciete geschikte ploegleider en geschikte leden hebben. Voorraad die als beschikbaarheidslijst is geregistreerd, wordt ook tegen de gevraagde materialen gecontroleerd.
+- Voorstellen koppelen de gekozen vaste ploeg aan de kalenderafspraak. Testorders met `SIM-` krijgen in de afspraak de markering `TESTVOORSTEL`.
+- De planner leidt het aantal binnenunits af uit split-instructies en IDU-regels.
+- Model- en installatietypekennis wordt aan de bijbehorende productcode of het installatietype gekoppeld. Hergebruik wordt als echte lokale-kennisgebeurtenis vastgelegd en het gebruiksaantal verhoogd.
+- Een gevalideerd antwoord op een model- of installatietypevraag wordt opgeslagen en op overeenkomstige open vragen met dezelfde sleutel toegepast.
+- Vier scheduler-tests dekken unit-aantallen uit instructies, kennishergebruik, teamcompetenties en voorraadbeschikbaarheid.
+
+### Grenzen en vervolg
+
+- Materiaalbeschikbaarheid is nu een lijst met namen/codes, zonder aantallen of automatische voorraadvermindering. Kwantitatieve voorraad vereist een afzonderlijk productbesluit en mogelijk databasewerk.
+- De reisduur is een deterministische schatting op basis van Belgische postcodezones; er is geen route-service aangesloten.
+- De huidige planner is de TypeScript constraint solver; OR-Tools is niet geïmplementeerd.
+- De Codex CLI-serverconfiguratie blijft bewust ongewijzigd. Voor media-analyse is een geldige, door FavorCool goedgekeurde AI-configuratie nodig.
+- **Productvereiste voor later:** iedere nieuw geregistreerde gebruiker krijgt toegang tot een eigen geïsoleerd demobedrijf met herkenbare fictieve gegevens. Dit is geen onderdeel van deze FavorCool-oplevering en blokkeert die niet.
+
+
+### Kalenderweekweergave en producthistoriek — 28 november 2026
+
+- De overgang van de Vis Timeline naar de weekweergave veroorzaakte een browserfout: `groupTemplate` kreeg tijdens het vernietigen van de timeline tijdelijk `null`. De renderer retourneert nu veilig een lege container. De weekgrid begrenst daarnaast de horizontale overflow en toont de weekperiode.
+- De twee nieuwe CSV-bronnen zijn tenant-gescheiden verwerkt voor FavorCool: 399 toestelprofielen toegevoegd; 22 bestaande profielen behouden. Catalogusprofielen blijven `te_controleren`; onbekende duur, capaciteit, competenties en technische vereisten zijn leeg gelaten.
+- De 764 waargenomen buitenunit/binnenunit-combinaties zijn opgenomen in 421 modelgebonden kennisregels, met expliciete status als historische, onbevestigde waarneming. Ze zijn geen bevestigde compatibiliteitsregels. Bij plannergebruik kunnen ze als lokale kennis worden hergebruikt en geteld.
+- Alleen `devices`, `knowledge_items`, importhistoriek en activiteitslog zijn gewijzigd. Geen opdrachten, afspraken, klantcontacten, bestellingen of AI-aanroepen.

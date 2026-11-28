@@ -1,0 +1,2804 @@
+import crypto from 'crypto';
+import express, { type Request, type Response } from 'express';
+import * as XLSX from 'xlsx';
+import type {
+  Appointment,
+  BusinessRule,
+  Device,
+  Job,
+  JobPhoto,
+  KnowledgeItem,
+  PlanningRun,
+  ResultSourceType,
+  Team,
+  Technician,
+  Warehouse,
+} from '../src/types.ts';
+import { db, DEFAULT_WORKING_HOURS, nowIso, seedDefaultCompanyConfig, uid } from './db.ts';
+import { getAdapterStatusSummary } from './adapters.ts';
+import {
+  analyzeJobWithCodexCLI,
+  extractDeviceSpecsWithCodexCLI,
+  getCodexServerAuthStatus,
+  suggestImportColumnMappingWithCodex,
+} from './codex.ts';
+import { defaultScheduler } from './scheduler.ts';
+import { authRoutes, requirePasswordChangeComplete, requireSameOrigin, requireSession } from './auth.ts';
+import { hashPassword } from './auth-crypto.ts';
+
+export const apiRouter = express.Router();
+
+// Express 4 does not forward rejected async route handlers automatically.
+// Wrap each registered handler so MySQL failures reach the existing API error middleware.
+for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+  const register = (apiRouter[method] as (...args: any[]) => unknown).bind(apiRouter);
+  (apiRouter as any)[method] = (...args: any[]) => register(...args.map((arg) =>
+    typeof arg === 'function'
+      ? (req: Request, res: Response, next: express.NextFunction) => Promise.resolve(arg(req, res, next)).catch(next)
+      : arg
+  ));
+}
+
+apiRouter.use('/auth', authRoutes);
+
+const tenantResourceTables: Record<string, string> = {
+  warehouses: 'warehouses', technicians: 'technicians', teams: 'teams', devices: 'devices',
+  vehicles: 'vehicles', tools: 'tools', knowledge: 'knowledge_items', jobs: 'jobs',
+  'ai-questions': 'ai_questions', appointments: 'appointments', exceptions: 'exceptions', 'job-photos': 'job_photos',
+  'business-rules': 'business_rules', integrations: 'integrations',
+};
+
+const tenantReferenceTables: Record<string, string> = {
+  job_id: 'jobs', team_id: 'teams', knowledge_id: 'knowledge_items', warehouse_id: 'warehouses', main_warehouse_id: 'warehouses',
+  base_warehouse_id: 'warehouses', home_warehouse_id: 'warehouses', assigned_technician_id: 'technicians',
+  lead_technician_id: 'technicians',
+};
+const tenantReferenceArrays: Record<string, string> = {
+  technician_ids: 'technicians', member_ids: 'technicians', alternative_warehouse_ids: 'warehouses',
+  photo_ids: 'job_photos',
+};
+
+async function belongsToTenant(table: string, id: unknown, companyId: string): Promise<boolean> {
+  if (id === null || id === undefined || id === '') return true;
+  if (typeof id !== 'string') return false;
+  const row = await db.prepare(`SELECT id FROM ${table} WHERE id = ? AND company_id = ?`).get(id, companyId);
+  return Boolean(row);
+}
+
+async function enforceTenantScope(req: Request, res: Response, next: express.NextFunction): Promise<void> {
+  const user = req.authUser;
+  if (!user) { res.status(401).json({ error: 'Meld je aan.', code: 'AUTH_REQUIRED' }); return; }
+  if (user.role === 'platform_admin') { next(); return; }
+  const companyId = user.companyId;
+  if (!companyId) { res.status(403).json({ error: 'Geen bedrijfsomgeving gekoppeld.' }); return; }
+  if (req.path === '/adapters/status' || req.path === '/admin' || req.path.startsWith('/admin/') || req.path === '/companies' || req.path.startsWith('/companies/')) {
+    res.status(403).json({ error: 'Alleen Fourth Grid-beheerders hebben toegang.' }); return;
+  }
+  const suppliedCompany = req.query.companyId ?? req.query.company_id ?? req.body?.company_id ?? req.body?.companyId;
+  if (suppliedCompany !== undefined && String(suppliedCompany) !== companyId) {
+    res.status(403).json({ error: 'Geen toegang tot deze bedrijfsomgeving.' }); return;
+  }
+  req.query.companyId = companyId;
+  req.body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (req.method !== 'GET' && req.method !== 'HEAD') req.body.company_id = companyId;
+
+  const [root, resourceId] = req.path.split('/').filter(Boolean);
+  const table = root ? tenantResourceTables[root] : undefined;
+  if (table && resourceId && !['extract'].includes(resourceId)) {
+    if (!(await belongsToTenant(table, resourceId, companyId))) {
+      res.status(404).json({ error: 'Gegeven niet gevonden.' }); return;
+    }
+  }
+  for (const [key, refTable] of Object.entries(tenantReferenceTables)) {
+    if (req.body[key] && !(await belongsToTenant(refTable, req.body[key], companyId))) {
+      res.status(403).json({ error: 'Een gekoppeld gegeven hoort bij een andere bedrijfsomgeving.' }); return;
+    }
+  }
+  for (const [key, refTable] of Object.entries(tenantReferenceArrays)) {
+    let ids = req.body[key];
+    if (typeof ids === 'string') {
+      try { ids = JSON.parse(ids); } catch { ids = []; }
+    }
+    if (ids !== undefined && !Array.isArray(ids)) {
+      res.status(400).json({ error: `Ongeldige lijst voor ${key}.` }); return;
+    }
+    for (const id of ids || []) {
+      if (!(await belongsToTenant(refTable, id, companyId))) {
+        res.status(403).json({ error: 'Een gekoppeld gegeven hoort bij een andere bedrijfsomgeving.' }); return;
+      }
+    }
+  }
+  next();
+}
+
+apiRouter.use(requireSession, requireSameOrigin, requirePasswordChangeComplete, (req, res, next) => {
+  enforceTenantScope(req, res, next).catch(next);
+});
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+async function logActivity(
+  companyId: string,
+  actor: string,
+  action: string,
+  entityType: string,
+  entityId: string,
+  details: string,
+  sourceType: ResultSourceType = 'handmatige_invoer'
+): Promise<void> {
+  await db.prepare(`
+    INSERT INTO activity_logs (id, company_id, actor, action, entity_type, entity_id, details, source_type, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(uid('act'), companyId, actor, action, entityType, entityId, details, sourceType, nowIso());
+}
+
+function mapWarehouse(r: any): Warehouse {
+  return {
+    ...r,
+    available_materials: safeJsonParse(r.available_materials_json, []),
+    archived: Boolean(r.archived),
+  };
+}
+
+function mapTechnician(r: any): Technician {
+  return {
+    id: r.id,
+    company_id: r.company_id,
+    name: r.name,
+    employment_type: r.employment_type,
+    main_warehouse_id: r.main_warehouse_id,
+    alternative_warehouse_ids: safeJsonParse(r.alternative_warehouse_ids_json, []),
+    start_location: r.start_location,
+    working_hours: safeJsonParse(r.working_hours_json, DEFAULT_WORKING_HOURS),
+    availability_notes: r.availability_notes,
+    unavailable_dates: safeJsonParse(r.unavailable_dates_json, []),
+    skills: safeJsonParse(r.skills_json, []),
+    supported_brands: safeJsonParse(r.supported_brands_json, []),
+    supported_install_types: safeJsonParse(r.supported_install_types_json, []),
+    has_driving_license: r.has_driving_license === null ? null : Boolean(r.has_driving_license),
+    can_work_independently: r.can_work_independently === null ? null : Boolean(r.can_work_independently),
+    can_work_at_height: r.can_work_at_height === null ? null : Boolean(r.can_work_at_height),
+    can_act_as_helper: r.can_act_as_helper === null ? null : Boolean(r.can_act_as_helper),
+    can_lead_team: r.can_lead_team === null ? null : Boolean(r.can_lead_team),
+    can_join_dynamic_teams: r.can_join_dynamic_teams === null ? null : Boolean(r.can_join_dynamic_teams),
+    daily_capacity_hours: r.daily_capacity_hours,
+    experience_years: r.experience_years,
+    operational_restrictions: r.operational_restrictions,
+    notes: r.notes,
+    validation_status: r.validation_status,
+    source: r.source,
+    archived: Boolean(r.archived),
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+function mapTeam(r: any): Team {
+  return {
+    ...r,
+    member_ids: safeJsonParse(r.member_ids_json, []),
+    archived: Boolean(r.archived),
+  };
+}
+
+function mapDevice(r: any): Device {
+  return {
+    ...r,
+    compatible_devices: safeJsonParse(r.compatible_devices_json, []),
+    installation_requirements: safeJsonParse(r.installation_requirements_json, []),
+    required_skills: safeJsonParse(r.required_skills_json, []),
+    technical_docs: safeJsonParse(r.technical_docs_json, []),
+    archived: Boolean(r.archived),
+  };
+}
+
+function mapJob(r: any): Job {
+  return {
+    ...r,
+    products: safeJsonParse(r.products_json, []),
+    technical_requirements: safeJsonParse(r.technical_requirements_json, []),
+    required_skills: safeJsonParse(r.required_skills_json, []),
+    required_resources: safeJsonParse(r.required_resources_json, []),
+    ai_analysis: safeJsonParse(r.ai_analysis_json, null),
+    ai_analysis_validated: Boolean(r.ai_analysis_validated),
+    archived: Boolean(r.archived),
+  };
+}
+
+function mapPhoto(r: any): JobPhoto {
+  return {
+    ...r,
+    analysis: safeJsonParse(r.analysis_json, null),
+    validated: Boolean(r.validated),
+  };
+}
+
+function mapAppointment(r: any): Appointment {
+  return {
+    ...r,
+    technician_ids: safeJsonParse(r.technician_ids_json, []),
+    is_simulation: Boolean(r.is_simulation),
+    assumptions: safeJsonParse(r.assumptions_json, []),
+  };
+}
+
+function mapKnowledge(r: any): KnowledgeItem {
+  return {
+    ...r,
+    structured_rule: safeJsonParse(r.structured_rule_json, {}),
+  };
+}
+
+function mapRule(r: any): BusinessRule {
+  return {
+    ...r,
+    value: safeJsonParse(r.value_json, null),
+    enabled: Boolean(r.enabled),
+  };
+}
+
+function mapRun(r: any): PlanningRun {
+  return {
+    id: r.id,
+    company_id: r.company_id,
+    job_id: r.job_id,
+    trigger_source: r.trigger_source,
+    status: r.status,
+    workflow_steps: safeJsonParse(r.workflow_steps_json, []),
+    candidates: safeJsonParse(r.candidates_json, []),
+    team_combinations: safeJsonParse(r.team_combinations_json, []),
+    events: safeJsonParse(r.events_json, []),
+    proposals: safeJsonParse(r.proposals_json, []),
+    summary_text: r.summary_text,
+    started_at: r.started_at,
+    completed_at: r.completed_at,
+  };
+}
+
+apiRouter.get('/health', async (_req: Request, res: Response) => {
+  res.json({ ok: true, service: 'OptiGrid API', timezone: 'Europe/Brussels' });
+});
+
+apiRouter.get('/adapters/status', async (_req: Request, res: Response) => {
+  res.json({
+    ...getAdapterStatusSummary(),
+    codex_cli: getCodexServerAuthStatus(),
+  });
+});
+
+// ---------------- FOURTH GRID TENANTS & SECURITY ----------------
+function mapCompanySafe(r: any) {
+  return {
+    id: r.id,
+    name: r.name,
+    sector: r.sector,
+    max_indoor_units: Number(r.max_indoor_units || 2),
+    is_demo: Boolean(r.is_demo),
+    timezone: r.timezone || 'Europe/Brussels',
+    onboarding_completed: Boolean(r.onboarding_completed),
+    onboarding_step: Number(r.onboarding_step || 0),
+    contact_email: r.contact_email || '',
+    tenant_slug: r.tenant_slug || '',
+    status: r.status || 'actief',
+    has_access_token: Boolean(r.access_token_hash),
+    created_at: r.created_at,
+  };
+}
+
+function slugifyTenant(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40) || 'klant';
+}
+
+apiRouter.get('/companies', async (_req: Request, res: Response) => {
+  const rows = await db.prepare(`SELECT * FROM companies ORDER BY is_demo ASC, created_at ASC`).all() as any[];
+  res.json(rows.map(mapCompanySafe));
+});
+
+apiRouter.get('/admin/tenants', async (req: Request, res: Response) => {
+  const rows = await db.prepare(`SELECT * FROM companies ORDER BY is_demo ASC, created_at ASC`).all() as any[];
+  const tenants = await Promise.all(rows.map(async (r) => ({
+    ...mapCompanySafe(r),
+    counts: {
+      jobs: Number((await db.prepare(`SELECT COUNT(*) as c FROM jobs WHERE company_id = ? AND archived = 0`).get(r.id) as any)?.c || 0),
+      technicians: Number((await db.prepare(`SELECT COUNT(*) as c FROM technicians WHERE company_id = ? AND archived = 0`).get(r.id) as any)?.c || 0),
+      warehouses: Number((await db.prepare(`SELECT COUNT(*) as c FROM warehouses WHERE company_id = ? AND archived = 0`).get(r.id) as any)?.c || 0),
+      devices: Number((await db.prepare(`SELECT COUNT(*) as c FROM devices WHERE company_id = ? AND archived = 0`).get(r.id) as any)?.c || 0),
+    },
+  })));
+
+  const codexStatus = getCodexServerAuthStatus();
+  const proto = String(req.header('x-forwarded-proto') || req.protocol || 'http');
+  res.json({
+    tenants,
+    security: {
+      session_authentication_active: true,
+      https_active: proto.includes('https') || req.secure,
+      tenant_isolation_enforced: true,
+      simulations_locked: true,
+      codex_configured: codexStatus.configured,
+      codex_auth_method: codexStatus.auth_method,
+    },
+  });
+});
+
+apiRouter.post('/companies', async (req: Request, res: Response) => {
+  const { name, sector, max_indoor_units, is_demo, contact_email, initial_warehouse_name, initial_warehouse_city } =
+    req.body || {};
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    return res.status(400).json({ error: 'Bedrijfsnaam is verplicht.' });
+  }
+
+  const cleanName = name.trim().slice(0, 120);
+  const id = uid('comp');
+  const ts = nowIso();
+  const maxBU = Math.max(1, Math.min(50, Number(max_indoor_units) || 2));
+  const slug = `${slugifyTenant(cleanName)}-${id.slice(-8)}`;
+  const tenantUsername = slug.slice(0, 64);
+  const initialPassword = crypto.randomBytes(24).toString('base64url');
+
+  await db.prepare(`
+    INSERT INTO companies (id, name, sector, max_indoor_units, is_demo, timezone, onboarding_completed, onboarding_step, contact_email, tenant_slug, status, created_at)
+    VALUES (?, ?, ?, ?, ?, 'Europe/Brussels', 0, 0, ?, ?, 'onboarding', ?)
+  `).run(
+    id,
+    cleanName,
+    String(sector || 'HVAC en airco-installaties').trim(),
+    maxBU,
+    is_demo ? 1 : 0,
+    String(contact_email || '').trim(),
+    slug,
+    ts
+  );
+
+  // Strictly blank workspace: only safety/planning default rules + simulation integrations (zero dummy jobs/technicians)
+  await seedDefaultCompanyConfig(id, maxBU);
+
+  await db.prepare(`
+    INSERT INTO auth_users (id, username, display_name, role, company_id, password_hash, must_change_password, is_active)
+    VALUES (?, ?, ?, 'tenant_user', ?, ?, 1, 1)
+  `).run(uid('user'), tenantUsername, cleanName, id, await hashPassword(initialPassword));
+
+  if (initial_warehouse_name && String(initial_warehouse_name).trim()) {
+    await db.prepare(`
+      INSERT INTO warehouses (id, company_id, name, address, postal_code, city, opening_hours, logistics_notes, available_materials_json, validation_status, source, archived, created_at, updated_at)
+      VALUES (?, ?, ?, '', '', ?, '07:00 - 17:30', 'Initieel aangemaakt bij klant-provisioning', '[]', 'gevalideerd', 'handmatige_invoer', 0, ?, ?)
+    `).run(uid('wh'), id, String(initial_warehouse_name).trim(), String(initial_warehouse_city || '').trim(), ts, ts);
+  }
+
+  await logActivity(
+    id,
+    'Fourth Grid Provisioning',
+    'Blanke klantwerkruimte aangemaakt',
+    'company',
+    id,
+    `${cleanName} (${slug}) geprovisioneerd zonder testdata.`
+  );
+
+  const row = await db.prepare(`SELECT * FROM companies WHERE id = ?`).get(id);
+  res.status(201).json({
+    ...mapCompanySafe(row),
+    tenant_login: { username: tenantUsername, initial_password: initialPassword },
+  });
+});
+
+apiRouter.put('/companies/:id', async (req: Request, res: Response) => {
+  const ex = await db.prepare(`SELECT * FROM companies WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Bedrijf niet gevonden.' });
+  const { name, sector, max_indoor_units, onboarding_completed, onboarding_step, contact_email, status } = req.body || {};
+  const nextMaxBU = max_indoor_units !== undefined ? Number(max_indoor_units) || ex.max_indoor_units : ex.max_indoor_units;
+  const nextCompleted = onboarding_completed !== undefined ? (onboarding_completed ? 1 : 0) : ex.onboarding_completed;
+  const nextStatus =
+    status && ['actief', 'onboarding', 'opgeschort'].includes(status)
+      ? status
+      : nextCompleted
+        ? 'actief'
+        : ex.status || 'onboarding';
+
+  await db.prepare(`
+    UPDATE companies SET name = ?, sector = ?, max_indoor_units = ?, onboarding_completed = ?, onboarding_step = ?, contact_email = ?, status = ?
+    WHERE id = ?
+  `).run(
+    name !== undefined ? String(name).trim() || ex.name : ex.name,
+    sector !== undefined ? String(sector).trim() || ex.sector : ex.sector,
+    nextMaxBU,
+    nextCompleted,
+    onboarding_step !== undefined ? Number(onboarding_step) : ex.onboarding_step,
+    contact_email !== undefined ? String(contact_email).trim() : ex.contact_email || '',
+    nextStatus,
+    req.params.id
+  );
+  if (max_indoor_units !== undefined) {
+    await db.prepare(`UPDATE business_rules SET value_json = ?, updated_at = ? WHERE company_id = ? AND rule_key = 'max_indoor_units'`)
+      .run(JSON.stringify(nextMaxBU), nowIso(), req.params.id);
+  }
+  const row = await db.prepare(`SELECT * FROM companies WHERE id = ?`).get(req.params.id) as any;
+  await logActivity(req.params.id, 'Beheerder', 'Bedrijfsprofiel bijgewerkt', 'company', req.params.id, `${row.name} (status: ${row.status})`);
+  res.json(mapCompanySafe(row));
+});
+
+apiRouter.post('/admin/tenants/:id/reset-login', async (req: Request, res: Response) => {
+  const ex = await db.prepare(`SELECT * FROM companies WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Klantwerkruimte niet gevonden.' });
+
+  const user = await db.prepare('SELECT id, username FROM auth_users WHERE company_id = ? AND role = \'tenant_user\' ORDER BY created_at LIMIT 1').get<{ id: string; username: string }>(req.params.id);
+  if (!user) return res.status(404).json({ error: 'Bedrijfslogin niet gevonden.' });
+  const initialPassword = crypto.randomBytes(24).toString('base64url');
+  await db.prepare('UPDATE auth_users SET password_hash = ?, must_change_password = 1, updated_at = UTC_TIMESTAMP(3) WHERE id = ?')
+    .run(await hashPassword(initialPassword), user.id);
+  await db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(user.id);
+  await logActivity(req.params.id, 'Fourth Grid Beveiliging', 'Bedrijfslogin opnieuw ingesteld', 'company', req.params.id, `Wachtwoord opnieuw ingesteld voor ${ex.name}.`);
+  res.json({ ok: true, username: user.username, initial_password: initialPassword });
+});
+
+apiRouter.post('/admin/tenants/:id/reset-blank', async (req: Request, res: Response) => {
+  const companyId = req.params.id;
+  const ex = await db.prepare(`SELECT * FROM companies WHERE id = ?`).get(companyId) as any;
+  if (!ex) return res.status(404).json({ error: 'Klantwerkruimte niet gevonden.' });
+  if (ex.is_demo && !req.body?.confirm_demo) {
+    return res.status(400).json({ error: 'Demo-werkruimte wordt standaard behouden. Geef expliciet bevestiging mee.' });
+  }
+
+  await db.transaction(async (tx) => {
+    const tables = [
+      'job_photos',
+      'job_documents',
+      'job_communications',
+      'appointments',
+      'exceptions',
+      'planning_runs',
+      'ai_questions',
+      'ai_usage_logs',
+      'ai_cache',
+      'jobs',
+      'teams',
+      'vehicles',
+      'tools',
+      'technicians',
+      'devices',
+      'warehouses',
+      'knowledge_items',
+      'import_profiles',
+      'import_history',
+      'activity_logs',
+    ];
+    for (const tbl of tables) {
+      await tx.prepare(`DELETE FROM ${tbl} WHERE company_id = ?`).run(companyId);
+    }
+    await tx.prepare(`UPDATE companies SET onboarding_completed = 0, onboarding_step = 0, status = 'onboarding' WHERE id = ?`).run(companyId);
+  });
+
+  await logActivity(companyId, 'Fourth Grid Provisioning', 'Werkruimte teruggezet naar blanco', 'company', companyId, `${ex.name} is volledig opgeschoond naar een blanke OptiGrid-installatie.`);
+  res.json({ ok: true, company: mapCompanySafe(await db.prepare(`SELECT * FROM companies WHERE id = ?`).get(companyId)) });
+});
+
+// ---------------- DASHBOARD ----------------
+apiRouter.get('/dashboard', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  if (!companyId) return res.status(400).json({ error: 'companyId ontbreekt.' });
+
+  const jobs = await db.prepare(`SELECT planning_status FROM jobs WHERE company_id = ? AND archived = 0`).all(companyId) as any[];
+  const unplanned = jobs.filter((j) => j.planning_status === 'ongepland').length;
+  const waitingInfo = jobs.filter((j) => j.planning_status === 'wacht_op_info').length;
+  const planned = jobs.filter((j) => ['voorstel', 'gereserveerd', 'bevestigd', 'voltooid'].includes(j.planning_status)).length;
+
+  const techs = await db.prepare(`SELECT daily_capacity_hours FROM technicians WHERE company_id = ? AND archived = 0`).all(companyId) as any[];
+  const totalCap = techs.reduce((s, t) => s + (Number(t.daily_capacity_hours) || 8), 0);
+
+  const openQ = (await db.prepare(`SELECT COUNT(*) as c FROM ai_questions WHERE company_id = ? AND status = 'open'`).get(companyId) as any).c;
+  const openExc = (await db.prepare(`SELECT COUNT(*) as c FROM exceptions WHERE company_id = ? AND status = 'open'`).get(companyId) as any).c;
+
+  const teamsCnt = (await db.prepare(`SELECT COUNT(*) as c FROM teams WHERE company_id = ? AND archived = 0`).get(companyId) as any).c;
+  const devCnt = (await db.prepare(`SELECT COUNT(*) as c FROM devices WHERE company_id = ? AND archived = 0`).get(companyId) as any).c;
+  const whCnt = (await db.prepare(`SELECT COUNT(*) as c FROM warehouses WHERE company_id = ? AND archived = 0`).get(companyId) as any).c;
+  const vehCnt = (await db.prepare(`SELECT COUNT(*) as c FROM vehicles WHERE company_id = ? AND archived = 0`).get(companyId) as any).c;
+  const toolCnt = (await db.prepare(`SELECT COUNT(*) as c FROM tools WHERE company_id = ? AND archived = 0`).get(companyId) as any).c;
+  const knowCnt = (await db.prepare(`SELECT COUNT(*) as c FROM knowledge_items WHERE company_id = ? AND status = 'actief'`).get(companyId) as any).c;
+
+  const latestRunRow = await db.prepare(`SELECT * FROM planning_runs WHERE company_id = ? ORDER BY started_at DESC LIMIT 1`).get(companyId) as any;
+  const latestRun = latestRunRow ? mapRun(latestRunRow) : null;
+
+  let aiStatus: 'gereed' | 'bezig' | 'wacht_op_info' | 'uitzondering' = 'gereed';
+  if (latestRun?.status === 'bezig') aiStatus = 'bezig';
+  else if (openQ > 0 || waitingInfo > 0) aiStatus = 'wacht_op_info';
+  else if (openExc > 0) aiStatus = 'uitzondering';
+
+  const usageRows = await db.prepare(`SELECT estimated_cost_eur, cached, source_type, created_at FROM ai_usage_logs WHERE company_id = ?`).all(companyId) as any[];
+  const monthPrefix = new Date().toISOString().slice(0, 7);
+  const totalEur = usageRows.reduce((s, u) => s + Number(u.estimated_cost_eur || 0), 0);
+  const monthEur = usageRows.filter((u) => String(u.created_at).startsWith(monthPrefix)).reduce((s, u) => s + Number(u.estimated_cost_eur || 0), 0);
+  const codexCalls = usageRows.filter((u) => (u.source_type === 'codex_cli' || u.source_type === 'gemini_api') && !u.cached).length;
+  const localHits = usageRows.filter((u) => u.cached || (u.source_type !== 'codex_cli' && u.source_type !== 'gemini_api')).length;
+
+  const budgetRule = await db.prepare(`SELECT value_json FROM business_rules WHERE company_id = ? AND rule_key = 'monthly_ai_budget_eur' AND enabled = 1`).get(companyId) as any;
+  const monthlyBudgetEur = budgetRule ? Number(safeJsonParse(budgetRule.value_json, 0)) : 0;
+
+  const recentActivity = await db.prepare(`SELECT * FROM activity_logs WHERE company_id = ? ORDER BY created_at DESC LIMIT 12`).all(companyId);
+
+  res.json({
+    unplanned_jobs: unplanned,
+    planned_jobs: planned,
+    waiting_info_jobs: waitingInfo,
+    available_technicians: techs.length,
+    total_daily_capacity_hours: totalCap,
+    open_ai_questions: openQ,
+    open_exceptions: openExc,
+    knowledge_stats: {
+      technicians: techs.length,
+      teams: teamsCnt,
+      devices: devCnt,
+      warehouses: whCnt,
+      vehicles: vehCnt,
+      tools: toolCnt,
+      knowledge_items: knowCnt,
+    },
+    ai_status: aiStatus,
+    latest_run: latestRun,
+    ai_costs: {
+      total_eur: Number(totalEur.toFixed(4)),
+      month_eur: Number(monthEur.toFixed(4)),
+      monthly_budget_eur: monthlyBudgetEur,
+      codex_calls: codexCalls,
+      local_hits: localHits,
+      avg_cost_per_job_eur: jobs.length > 0 ? Number((totalEur / jobs.length).toFixed(4)) : 0,
+    },
+    recent_activity: recentActivity,
+  });
+});
+
+// ---------------- WAREHOUSES ----------------
+apiRouter.get('/warehouses', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const includeArchived = req.query.archived === '1';
+  const rows = await db
+    .prepare(`SELECT * FROM warehouses WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY name ASC`)
+    .all(companyId) as any[];
+  res.json(rows.map(mapWarehouse));
+});
+
+apiRouter.post('/warehouses', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.name) return res.status(400).json({ error: 'company_id en naam zijn verplicht.' });
+  const id = uid('wh');
+  const ts = nowIso();
+  await db.prepare(`
+    INSERT INTO warehouses (id, company_id, name, address, postal_code, city, opening_hours, logistics_notes, available_materials_json, validation_status, source, archived, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+  `).run(
+    id,
+    b.company_id,
+    b.name.trim(),
+    b.address || '',
+    b.postal_code || '',
+    b.city || '',
+    b.opening_hours || '07:00 - 17:30',
+    b.logistics_notes || '',
+    JSON.stringify(Array.isArray(b.available_materials) ? b.available_materials : []),
+    b.validation_status || 'gevalideerd',
+    b.source || 'handmatige_invoer',
+    ts,
+    ts
+  );
+  await logActivity(b.company_id, 'Gebruiker', 'Magazijn toegevoegd', 'warehouse', id, b.name.trim());
+  const row = await db.prepare(`SELECT * FROM warehouses WHERE id = ?`).get(id);
+  res.status(201).json(mapWarehouse(row));
+});
+
+apiRouter.put('/warehouses/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const existing = await db.prepare(`SELECT * FROM warehouses WHERE id = ?`).get(req.params.id) as any;
+  if (!existing) return res.status(404).json({ error: 'Magazijn niet gevonden.' });
+  const ts = nowIso();
+  await db.prepare(`
+    UPDATE warehouses SET name=?, address=?, postal_code=?, city=?, opening_hours=?, logistics_notes=?, available_materials_json=?, validation_status=?, archived=?, updated_at=?
+    WHERE id=?
+  `).run(
+    b.name ?? existing.name,
+    b.address ?? existing.address,
+    b.postal_code ?? existing.postal_code,
+    b.city ?? existing.city,
+    b.opening_hours ?? existing.opening_hours,
+    b.logistics_notes ?? existing.logistics_notes,
+    b.available_materials ? JSON.stringify(b.available_materials) : existing.available_materials_json,
+    b.validation_status ?? existing.validation_status,
+    b.archived !== undefined ? (b.archived ? 1 : 0) : existing.archived,
+    ts,
+    req.params.id
+  );
+  const row = await db.prepare(`SELECT * FROM warehouses WHERE id = ?`).get(req.params.id);
+  res.json(mapWarehouse(row));
+});
+
+// ---------------- TECHNICIANS ----------------
+apiRouter.get('/technicians', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const includeArchived = req.query.archived === '1';
+  const rows = await db
+    .prepare(`SELECT * FROM technicians WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY name ASC`)
+    .all(companyId) as any[];
+  res.json(rows.map(mapTechnician));
+});
+
+apiRouter.post('/technicians', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.name) return res.status(400).json({ error: 'Naam van technieker is verplicht.' });
+  const id = uid('tech');
+  const ts = nowIso();
+  const boolOrNull = (v: unknown) => (v === true ? 1 : v === false ? 0 : null);
+
+  await db.prepare(`
+    INSERT INTO technicians (
+      id, company_id, name, employment_type, main_warehouse_id, alternative_warehouse_ids_json,
+      start_location, working_hours_json, availability_notes, unavailable_dates_json,
+      skills_json, supported_brands_json, supported_install_types_json,
+      has_driving_license, can_work_independently, can_work_at_height, can_act_as_helper,
+      can_lead_team, can_join_dynamic_teams, daily_capacity_hours, experience_years,
+      operational_restrictions, notes, validation_status, source, archived, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+  `).run(
+    id,
+    b.company_id,
+    b.name.trim(),
+    b.employment_type || 'werknemer',
+    b.main_warehouse_id || null,
+    JSON.stringify(b.alternative_warehouse_ids || []),
+    b.start_location || '',
+    JSON.stringify(b.working_hours || DEFAULT_WORKING_HOURS),
+    b.availability_notes || '',
+    JSON.stringify(b.unavailable_dates || []),
+    JSON.stringify(b.skills || []),
+    JSON.stringify(b.supported_brands || []),
+    JSON.stringify(b.supported_install_types || []),
+    boolOrNull(b.has_driving_license),
+    boolOrNull(b.can_work_independently),
+    boolOrNull(b.can_work_at_height),
+    boolOrNull(b.can_act_as_helper),
+    boolOrNull(b.can_lead_team),
+    boolOrNull(b.can_join_dynamic_teams),
+    b.daily_capacity_hours !== undefined && b.daily_capacity_hours !== '' ? Number(b.daily_capacity_hours) : null,
+    b.experience_years !== undefined && b.experience_years !== '' ? Number(b.experience_years) : null,
+    b.operational_restrictions || '',
+    b.notes || '',
+    b.validation_status || 'gevalideerd',
+    b.source || 'handmatige_invoer',
+    ts,
+    ts
+  );
+
+  await logActivity(b.company_id, 'Gebruiker', 'Technieker toegevoegd', 'technician', id, b.name.trim(), b.source || 'handmatige_invoer');
+  const row = await db.prepare(`SELECT * FROM technicians WHERE id = ?`).get(id);
+  res.status(201).json(mapTechnician(row));
+});
+
+apiRouter.put('/technicians/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM technicians WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Technieker niet gevonden.' });
+  const ts = nowIso();
+  const boolField = (val: unknown, prev: number | null) =>
+    val === undefined ? prev : val === null ? null : val ? 1 : 0;
+
+  await db.prepare(`
+    UPDATE technicians SET
+      name=?, employment_type=?, main_warehouse_id=?, alternative_warehouse_ids_json=?,
+      start_location=?, working_hours_json=?, availability_notes=?, unavailable_dates_json=?,
+      skills_json=?, supported_brands_json=?, supported_install_types_json=?,
+      has_driving_license=?, can_work_independently=?, can_work_at_height=?, can_act_as_helper=?,
+      can_lead_team=?, can_join_dynamic_teams=?, daily_capacity_hours=?, experience_years=?,
+      operational_restrictions=?, notes=?, validation_status=?, archived=?, updated_at=?
+    WHERE id=?
+  `).run(
+    b.name ?? ex.name,
+    b.employment_type ?? ex.employment_type,
+    b.main_warehouse_id !== undefined ? b.main_warehouse_id : ex.main_warehouse_id,
+    b.alternative_warehouse_ids ? JSON.stringify(b.alternative_warehouse_ids) : ex.alternative_warehouse_ids_json,
+    b.start_location ?? ex.start_location,
+    b.working_hours ? JSON.stringify(b.working_hours) : ex.working_hours_json,
+    b.availability_notes ?? ex.availability_notes,
+    b.unavailable_dates ? JSON.stringify(b.unavailable_dates) : ex.unavailable_dates_json,
+    b.skills ? JSON.stringify(b.skills) : ex.skills_json,
+    b.supported_brands ? JSON.stringify(b.supported_brands) : ex.supported_brands_json,
+    b.supported_install_types ? JSON.stringify(b.supported_install_types) : ex.supported_install_types_json,
+    boolField(b.has_driving_license, ex.has_driving_license),
+    boolField(b.can_work_independently, ex.can_work_independently),
+    boolField(b.can_work_at_height, ex.can_work_at_height),
+    boolField(b.can_act_as_helper, ex.can_act_as_helper),
+    boolField(b.can_lead_team, ex.can_lead_team),
+    boolField(b.can_join_dynamic_teams, ex.can_join_dynamic_teams),
+    b.daily_capacity_hours !== undefined ? (b.daily_capacity_hours === null || b.daily_capacity_hours === '' ? null : Number(b.daily_capacity_hours)) : ex.daily_capacity_hours,
+    b.experience_years !== undefined ? (b.experience_years === null || b.experience_years === '' ? null : Number(b.experience_years)) : ex.experience_years,
+    b.operational_restrictions ?? ex.operational_restrictions,
+    b.notes ?? ex.notes,
+    b.validation_status ?? ex.validation_status,
+    b.archived !== undefined ? (b.archived ? 1 : 0) : ex.archived,
+    ts,
+    req.params.id
+  );
+  const row = await db.prepare(`SELECT * FROM technicians WHERE id = ?`).get(req.params.id);
+  res.json(mapTechnician(row));
+});
+
+// ---------------- TEAMS ----------------
+apiRouter.get('/teams', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const includeArchived = req.query.archived === '1';
+  const rows = await db
+    .prepare(`SELECT * FROM teams WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY name ASC`)
+    .all(companyId) as any[];
+  res.json(rows.map(mapTeam));
+});
+
+apiRouter.post('/teams', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.name) return res.status(400).json({ error: 'Teamnaam is verplicht.' });
+  const id = uid('team');
+  const ts = nowIso();
+  await db.prepare(`
+    INSERT INTO teams (id, company_id, name, team_type, member_ids_json, lead_technician_id, base_warehouse_id, notes, validation_status, source, archived, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `).run(
+    id,
+    b.company_id,
+    b.name.trim(),
+    b.team_type || 'vast',
+    JSON.stringify(b.member_ids || []),
+    b.lead_technician_id || null,
+    b.base_warehouse_id || null,
+    b.notes || '',
+    b.validation_status || 'gevalideerd',
+    b.source || 'handmatige_invoer',
+    ts
+  );
+  await logActivity(b.company_id, 'Gebruiker', 'Team aangemaakt', 'team', id, b.name.trim());
+  res.status(201).json(mapTeam(await db.prepare(`SELECT * FROM teams WHERE id = ?`).get(id)));
+});
+
+apiRouter.put('/teams/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM teams WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Team niet gevonden.' });
+  await db.prepare(`
+    UPDATE teams SET name=?, team_type=?, member_ids_json=?, lead_technician_id=?, base_warehouse_id=?, notes=?, validation_status=?, archived=?
+    WHERE id=?
+  `).run(
+    b.name ?? ex.name,
+    b.team_type ?? ex.team_type,
+    b.member_ids ? JSON.stringify(b.member_ids) : ex.member_ids_json,
+    b.lead_technician_id !== undefined ? b.lead_technician_id : ex.lead_technician_id,
+    b.base_warehouse_id !== undefined ? b.base_warehouse_id : ex.base_warehouse_id,
+    b.notes ?? ex.notes,
+    b.validation_status ?? ex.validation_status,
+    b.archived !== undefined ? (b.archived ? 1 : 0) : ex.archived,
+    req.params.id
+  );
+  res.json(mapTeam(await db.prepare(`SELECT * FROM teams WHERE id = ?`).get(req.params.id)));
+});
+
+// ---------------- DEVICES ----------------
+apiRouter.get('/devices', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const includeArchived = req.query.archived === '1';
+  const rows = await db
+    .prepare(`SELECT * FROM devices WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY brand ASC, model ASC`)
+    .all(companyId) as any[];
+  res.json(rows.map(mapDevice));
+});
+
+apiRouter.post('/devices', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.brand || !b.model) return res.status(400).json({ error: 'Merk en model zijn verplicht.' });
+  const id = uid('dev');
+  const ts = nowIso();
+  await db.prepare(`
+    INSERT INTO devices (
+      id, company_id, brand, model, product_category, unit_type, split_type, capacity_kw,
+      dimensions, weight_kg, compatible_devices_json, installation_requirements_json,
+      required_skills_json, technical_docs_json, installation_complexity, historical_duration_minutes,
+      validation_status, source, archived, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+  `).run(
+    id,
+    b.company_id,
+    b.brand.trim(),
+    b.model.trim(),
+    b.product_category || 'Airco',
+    b.unit_type || 'binnenunit',
+    b.split_type || 'onbekend',
+    b.capacity_kw ? Number(b.capacity_kw) : null,
+    b.dimensions || '',
+    b.weight_kg ? Number(b.weight_kg) : null,
+    JSON.stringify(b.compatible_devices || []),
+    JSON.stringify(b.installation_requirements || []),
+    JSON.stringify(b.required_skills || []),
+    JSON.stringify(b.technical_docs || []),
+    b.installation_complexity || 'onbekend',
+    b.historical_duration_minutes ? Number(b.historical_duration_minutes) : null,
+    b.validation_status || 'gevalideerd',
+    b.source || 'handmatige_invoer',
+    ts,
+    ts
+  );
+  await logActivity(b.company_id, 'Gebruiker', 'Toestel toegevoegd', 'device', id, `${b.brand} ${b.model}`, b.source || 'handmatige_invoer');
+  res.status(201).json(mapDevice(await db.prepare(`SELECT * FROM devices WHERE id = ?`).get(id)));
+});
+
+apiRouter.put('/devices/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM devices WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Toestel niet gevonden.' });
+  const ts = nowIso();
+  await db.prepare(`
+    UPDATE devices SET
+      brand=?, model=?, product_category=?, unit_type=?, split_type=?, capacity_kw=?,
+      dimensions=?, weight_kg=?, compatible_devices_json=?, installation_requirements_json=?,
+      required_skills_json=?, technical_docs_json=?, installation_complexity=?, historical_duration_minutes=?,
+      validation_status=?, archived=?, updated_at=?
+    WHERE id=?
+  `).run(
+    b.brand ?? ex.brand,
+    b.model ?? ex.model,
+    b.product_category ?? ex.product_category,
+    b.unit_type ?? ex.unit_type,
+    b.split_type ?? ex.split_type,
+    b.capacity_kw !== undefined ? (b.capacity_kw ? Number(b.capacity_kw) : null) : ex.capacity_kw,
+    b.dimensions ?? ex.dimensions,
+    b.weight_kg !== undefined ? (b.weight_kg ? Number(b.weight_kg) : null) : ex.weight_kg,
+    b.compatible_devices ? JSON.stringify(b.compatible_devices) : ex.compatible_devices_json,
+    b.installation_requirements ? JSON.stringify(b.installation_requirements) : ex.installation_requirements_json,
+    b.required_skills ? JSON.stringify(b.required_skills) : ex.required_skills_json,
+    b.technical_docs ? JSON.stringify(b.technical_docs) : ex.technical_docs_json,
+    b.installation_complexity ?? ex.installation_complexity,
+    b.historical_duration_minutes !== undefined ? (b.historical_duration_minutes ? Number(b.historical_duration_minutes) : null) : ex.historical_duration_minutes,
+    b.validation_status ?? ex.validation_status,
+    b.archived !== undefined ? (b.archived ? 1 : 0) : ex.archived,
+    ts,
+    req.params.id
+  );
+  res.json(mapDevice(await db.prepare(`SELECT * FROM devices WHERE id = ?`).get(req.params.id)));
+});
+
+apiRouter.post('/devices/extract', async (req: Request, res: Response) => {
+  try {
+    const { company_id, filename, mime_type, text_content, base64_data } = req.body || {};
+    if (!company_id || !filename) {
+      return res.status(400).json({ error: 'company_id en bestandsnaam zijn verplicht.' });
+    }
+    const result = await extractDeviceSpecsWithCodexCLI({
+      companyId: company_id,
+      filename,
+      mimeType: mime_type || 'application/pdf',
+      textContent: text_content,
+      base64Data: base64_data,
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Fout bij extractie van technische documentatie via Codex CLI.' });
+  }
+});
+
+// ---------------- VEHICLES & TOOLS ----------------
+apiRouter.get('/vehicles', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const includeArchived = req.query.archived === '1';
+  const rows = await db.prepare(`SELECT * FROM vehicles WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY name ASC`).all(companyId) as any[];
+  res.json(rows.map((r) => ({ ...r, has_ladder_rack: Boolean(r.has_ladder_rack), archived: Boolean(r.archived) })));
+});
+
+apiRouter.post('/vehicles', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.name) return res.status(400).json({ error: 'Voertuignaam is verplicht.' });
+  const id = uid('veh');
+  await db.prepare(`
+    INSERT INTO vehicles (id, company_id, name, license_plate, vehicle_type, home_warehouse_id, assigned_technician_id, has_ladder_rack, payload_kg, status, notes, validation_status, source, archived, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gevalideerd', 'handmatige_invoer', 0, ?)
+  `).run(id, b.company_id, b.name, b.license_plate || '', b.vehicle_type || 'Bestelwagen', b.home_warehouse_id || null, b.assigned_technician_id || null, b.has_ladder_rack ? 1 : 0, b.payload_kg ? Number(b.payload_kg) : null, b.status || 'beschikbaar', b.notes || '', nowIso());
+  res.status(201).json(await db.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(id));
+});
+
+apiRouter.put('/vehicles/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Voertuig niet gevonden.' });
+  await db.prepare(`UPDATE vehicles SET name=?, license_plate=?, vehicle_type=?, home_warehouse_id=?, assigned_technician_id=?, has_ladder_rack=?, payload_kg=?, status=?, notes=?, archived=? WHERE id=?`)
+    .run(b.name ?? ex.name, b.license_plate ?? ex.license_plate, b.vehicle_type ?? ex.vehicle_type, b.home_warehouse_id !== undefined ? b.home_warehouse_id : ex.home_warehouse_id, b.assigned_technician_id !== undefined ? b.assigned_technician_id : ex.assigned_technician_id, b.has_ladder_rack !== undefined ? (b.has_ladder_rack ? 1 : 0) : ex.has_ladder_rack, b.payload_kg !== undefined ? b.payload_kg : ex.payload_kg, b.status ?? ex.status, b.notes ?? ex.notes, b.archived !== undefined ? (b.archived ? 1 : 0) : ex.archived, req.params.id);
+  res.json(await db.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(req.params.id));
+});
+
+apiRouter.get('/tools', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const includeArchived = req.query.archived === '1';
+  const rows = await db.prepare(`SELECT * FROM tools WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY name ASC`).all(companyId) as any[];
+  res.json(rows.map((r) => ({ ...r, requires_certification: Boolean(r.requires_certification), archived: Boolean(r.archived) })));
+});
+
+apiRouter.post('/tools', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.name) return res.status(400).json({ error: 'Gereedschapsnaam is verplicht.' });
+  const id = uid('tool');
+  await db.prepare(`
+    INSERT INTO tools (id, company_id, name, category, serial_number, warehouse_id, requires_certification, status, notes, validation_status, source, archived, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'gevalideerd', 'handmatige_invoer', 0, ?)
+  `).run(id, b.company_id, b.name, b.category || 'Algemeen', b.serial_number || '', b.warehouse_id || null, b.requires_certification ? 1 : 0, b.status || 'beschikbaar', b.notes || '', nowIso());
+  res.status(201).json(await db.prepare(`SELECT * FROM tools WHERE id = ?`).get(id));
+});
+
+apiRouter.put('/tools/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM tools WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Gereedschap niet gevonden.' });
+  await db.prepare(`UPDATE tools SET name=?, category=?, serial_number=?, warehouse_id=?, requires_certification=?, status=?, notes=?, archived=? WHERE id=?`)
+    .run(b.name ?? ex.name, b.category ?? ex.category, b.serial_number ?? ex.serial_number, b.warehouse_id !== undefined ? b.warehouse_id : ex.warehouse_id, b.requires_certification !== undefined ? (b.requires_certification ? 1 : 0) : ex.requires_certification, b.status ?? ex.status, b.notes ?? ex.notes, b.archived !== undefined ? (b.archived ? 1 : 0) : ex.archived, req.params.id);
+  res.json(await db.prepare(`SELECT * FROM tools WHERE id = ?`).get(req.params.id));
+});
+
+// ---------------- KNOWLEDGE ----------------
+apiRouter.get('/knowledge', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM knowledge_items WHERE company_id = ? ORDER BY updated_at DESC`).all(companyId) as any[];
+  res.json(rows.map(mapKnowledge));
+});
+
+apiRouter.post('/knowledge', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.title || !b.answer_text) return res.status(400).json({ error: 'Titel en kennisinhoud zijn verplicht.' });
+  const id = uid('know');
+  const ts = nowIso();
+  await db.prepare(`
+    INSERT INTO knowledge_items (id, company_id, scope, category, title, structured_rule_json, answer_text, source, source_ref, status, usage_count, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'actief', 0, ?, ?)
+  `).run(id, b.company_id, b.scope || 'bedrijf', b.category || 'Algemeen', b.title, JSON.stringify(b.structured_rule || {}), b.answer_text, b.source || 'handmatige_invoer', b.source_ref || '', ts, ts);
+  await logActivity(b.company_id, 'Gebruiker', 'Kennisregel toegevoegd', 'knowledge', id, b.title);
+  res.status(201).json(mapKnowledge(await db.prepare(`SELECT * FROM knowledge_items WHERE id = ?`).get(id)));
+});
+
+apiRouter.put('/knowledge/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM knowledge_items WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Kennisitem niet gevonden.' });
+  await db.prepare(`UPDATE knowledge_items SET scope=?, category=?, title=?, structured_rule_json=?, answer_text=?, status=?, updated_at=? WHERE id=?`)
+    .run(b.scope ?? ex.scope, b.category ?? ex.category, b.title ?? ex.title, b.structured_rule ? JSON.stringify(b.structured_rule) : ex.structured_rule_json, b.answer_text ?? ex.answer_text, b.status ?? ex.status, nowIso(), req.params.id);
+  res.json(mapKnowledge(await db.prepare(`SELECT * FROM knowledge_items WHERE id = ?`).get(req.params.id)));
+});
+
+// ---------------- JOBS & DOSSIER ----------------
+apiRouter.get('/jobs', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const includeArchived = req.query.archived === '1';
+  const rows = await db
+    .prepare(`SELECT * FROM jobs WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY created_at DESC`)
+    .all(companyId) as any[];
+  res.json(rows.map(mapJob));
+});
+
+apiRouter.post('/jobs', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.customer_name) return res.status(400).json({ error: 'Klantnaam is verplicht.' });
+  const id = uid('job');
+  const ts = nowIso();
+  const ref = b.reference_code || `OPD-${new Date().getFullYear()}-${String(Math.floor(100 + Math.random() * 900))}`;
+  await db.prepare(`
+    INSERT INTO jobs (
+      id, company_id, reference_code, customer_name, customer_email, customer_phone,
+      installation_address, postal_code, city, description, products_json,
+      indoor_unit_count, outdoor_unit_count, technical_requirements_json,
+      required_skills_json, required_resources_json, estimated_duration_minutes,
+      suggested_team_size, customer_preferences, planning_status, ai_analysis_json,
+      ai_analysis_validated, priority, source, archived, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, 0, ?, ?)
+  `).run(
+    id,
+    b.company_id,
+    ref,
+    b.customer_name.trim(),
+    b.customer_email || '',
+    b.customer_phone || '',
+    b.installation_address || '',
+    b.postal_code || '',
+    b.city || '',
+    b.description || '',
+    JSON.stringify(b.products || []),
+    b.indoor_unit_count !== undefined && b.indoor_unit_count !== '' && b.indoor_unit_count !== null ? Number(b.indoor_unit_count) : null,
+    b.outdoor_unit_count !== undefined && b.outdoor_unit_count !== '' && b.outdoor_unit_count !== null ? Number(b.outdoor_unit_count) : null,
+    JSON.stringify(b.technical_requirements || []),
+    JSON.stringify(b.required_skills || []),
+    JSON.stringify(b.required_resources || []),
+    b.estimated_duration_minutes ? Number(b.estimated_duration_minutes) : null,
+    b.suggested_team_size ? Number(b.suggested_team_size) : null,
+    b.customer_preferences || '',
+    b.planning_status || 'ongepland',
+    b.priority || 'normaal',
+    b.source || 'handmatige_invoer',
+    ts,
+    ts
+  );
+  await logActivity(b.company_id, 'Gebruiker', 'Opdracht aangemaakt', 'job', id, `${ref} · ${b.customer_name.trim()}`, b.source || 'handmatige_invoer');
+  res.status(201).json(mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id)));
+});
+
+apiRouter.put('/jobs/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
+  const ts = nowIso();
+  await db.prepare(`
+    UPDATE jobs SET
+      customer_name=?, customer_email=?, customer_phone=?, installation_address=?, postal_code=?, city=?,
+      description=?, products_json=?, indoor_unit_count=?, outdoor_unit_count=?,
+      technical_requirements_json=?, required_skills_json=?, required_resources_json=?,
+      estimated_duration_minutes=?, suggested_team_size=?, customer_preferences=?,
+      planning_status=?, priority=?, archived=?, updated_at=?
+    WHERE id=?
+  `).run(
+    b.customer_name ?? ex.customer_name,
+    b.customer_email ?? ex.customer_email,
+    b.customer_phone ?? ex.customer_phone,
+    b.installation_address ?? ex.installation_address,
+    b.postal_code ?? ex.postal_code,
+    b.city ?? ex.city,
+    b.description ?? ex.description,
+    b.products ? JSON.stringify(b.products) : ex.products_json,
+    b.indoor_unit_count !== undefined ? (b.indoor_unit_count === null || b.indoor_unit_count === '' ? null : Number(b.indoor_unit_count)) : ex.indoor_unit_count,
+    b.outdoor_unit_count !== undefined ? (b.outdoor_unit_count === null || b.outdoor_unit_count === '' ? null : Number(b.outdoor_unit_count)) : ex.outdoor_unit_count,
+    b.technical_requirements ? JSON.stringify(b.technical_requirements) : ex.technical_requirements_json,
+    b.required_skills ? JSON.stringify(b.required_skills) : ex.required_skills_json,
+    b.required_resources ? JSON.stringify(b.required_resources) : ex.required_resources_json,
+    b.estimated_duration_minutes !== undefined ? (b.estimated_duration_minutes === null || b.estimated_duration_minutes === '' ? null : Number(b.estimated_duration_minutes)) : ex.estimated_duration_minutes,
+    b.suggested_team_size !== undefined ? (b.suggested_team_size === null || b.suggested_team_size === '' ? null : Number(b.suggested_team_size)) : ex.suggested_team_size,
+    b.customer_preferences ?? ex.customer_preferences,
+    b.planning_status ?? ex.planning_status,
+    b.priority ?? ex.priority,
+    b.archived !== undefined ? (b.archived ? 1 : 0) : ex.archived,
+    ts,
+    req.params.id
+  );
+  res.json(mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id)));
+});
+
+apiRouter.get('/jobs/:id/details', async (req: Request, res: Response) => {
+  const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
+  if (!jobRow) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
+  const photos = (await db.prepare(`SELECT * FROM job_photos WHERE job_id = ? ORDER BY created_at DESC`).all(req.params.id) as any[]).map(mapPhoto);
+  const documents = (await db.prepare(`SELECT * FROM job_documents WHERE job_id = ? ORDER BY created_at DESC`).all(req.params.id) as any[]).map((d) => ({
+    ...d,
+    extracted: safeJsonParse(d.extracted_json, null),
+  }));
+  const communications = await db.prepare(`SELECT * FROM job_communications WHERE job_id = ? ORDER BY created_at DESC`).all(req.params.id);
+  const appointments = (await db.prepare(`SELECT * FROM appointments WHERE job_id = ? ORDER BY start_iso ASC`).all(req.params.id) as any[]).map(mapAppointment);
+  const questions = (await db.prepare(`SELECT * FROM ai_questions WHERE job_id = ? ORDER BY created_at DESC`).all(req.params.id) as any[]).map((q) => ({
+    ...q,
+    photo_ids: safeJsonParse(q.photo_ids_json, []),
+  }));
+  const runs = (await db.prepare(`SELECT * FROM planning_runs WHERE job_id = ? ORDER BY started_at DESC`).all(req.params.id) as any[]).map(mapRun);
+  const history = await db.prepare(`SELECT * FROM activity_logs WHERE entity_id = ? OR details LIKE ? ORDER BY created_at DESC LIMIT 30`).all(req.params.id, `%${jobRow.reference_code}%`);
+
+  res.json({
+    job: mapJob(jobRow),
+    photos,
+    documents,
+    communications,
+    appointments,
+    questions,
+    runs,
+    history,
+  });
+});
+
+apiRouter.post('/jobs/:id/photos', async (req: Request, res: Response) => {
+  const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
+  if (!jobRow) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
+
+  const items: { filename: string; mime_type: string; data_url: string }[] = Array.isArray(req.body?.photos)
+    ? req.body.photos
+    : req.body?.data_url
+      ? [req.body]
+      : [];
+
+  if (items.length === 0) return res.status(400).json({ error: 'Geen foto-inhoud ontvangen.' });
+
+  const inserted: JobPhoto[] = [];
+  let duplicates = 0;
+
+  for (const item of items) {
+    const hash = crypto.createHash('sha256').update(String(item.data_url || '')).digest('hex');
+    const existing = await db.prepare(`SELECT id FROM job_photos WHERE job_id = ? AND file_hash = ?`).get(req.params.id, hash);
+    if (existing) {
+      duplicates++;
+      continue;
+    }
+    const id = uid('pho');
+    const ts = nowIso();
+    await db.prepare(`
+      INSERT INTO job_photos (id, company_id, job_id, filename, mime_type, file_hash, data_url, analysis_json, analysis_source, validated, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?)
+    `).run(id, jobRow.company_id, req.params.id, item.filename || 'foto.jpg', item.mime_type || 'image/jpeg', hash, item.data_url, ts);
+    inserted.push(mapPhoto(await db.prepare(`SELECT * FROM job_photos WHERE id = ?`).get(id)));
+  }
+
+  await logActivity(jobRow.company_id, 'Gebruiker', "Foto's geüpload", 'job', req.params.id, `${inserted.length} nieuwe foto('s) toegevoegd aan ${jobRow.reference_code} (${duplicates} dubbels overgeslagen).`);
+  res.status(201).json({ uploaded: inserted, duplicates });
+});
+
+apiRouter.delete('/jobs/:id/photos/:photoId', async (req: Request, res: Response) => {
+  await db.prepare(`DELETE FROM job_photos WHERE id = ? AND job_id = ?`).run(req.params.photoId, req.params.id);
+  res.json({ ok: true });
+});
+
+apiRouter.post('/jobs/:id/documents', async (req: Request, res: Response) => {
+  const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
+  if (!jobRow) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
+  const { filename, doc_type, content_text } = req.body || {};
+  if (!filename) return res.status(400).json({ error: 'Bestandsnaam ontbreekt.' });
+  const id = uid('doc');
+  const hash = crypto.createHash('sha256').update(String(content_text || filename)).digest('hex');
+  await db.prepare(`
+    INSERT INTO job_documents (id, company_id, job_id, filename, doc_type, file_hash, content_text, extracted_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+  `).run(id, jobRow.company_id, req.params.id, filename, doc_type || 'overig', hash, content_text || '', nowIso());
+  await logActivity(jobRow.company_id, 'Gebruiker', 'Document toegevoegd', 'job', req.params.id, `${filename} bij ${jobRow.reference_code}`);
+  res.status(201).json(await db.prepare(`SELECT * FROM job_documents WHERE id = ?`).get(id));
+});
+
+apiRouter.post('/jobs/:id/communications', async (req: Request, res: Response) => {
+  const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
+  if (!jobRow) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
+  const { channel, sender, message, direction } = req.body || {};
+  if (!message) return res.status(400).json({ error: 'Bericht is leeg.' });
+  const id = uid('comm');
+  const ts = nowIso();
+  await db.prepare(`
+    INSERT INTO job_communications (id, company_id, job_id, channel, sender, message, direction, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, jobRow.company_id, req.params.id, channel || 'intern', sender || 'Planner', message, direction || 'notitie', ts);
+  res.status(201).json(await db.prepare(`SELECT * FROM job_communications WHERE id = ?`).get(id));
+});
+
+// ---------------- CODEX CLI MULTIMODAL JOB ANALYSIS ----------------
+async function persistJobCodexAnalysis(jobId: string, forceRefresh = false) {
+  const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(jobId) as any;
+  if (!jobRow) throw new Error('Opdracht niet gevonden.');
+
+  const { analysis, cached, sourceType } = await analyzeJobWithCodexCLI({
+    companyId: jobRow.company_id,
+    jobId,
+    forceRefresh,
+  });
+
+  const ts = nowIso();
+  const existingSkills = safeJsonParse<string[]>(jobRow.required_skills_json, []);
+  const mergedSkills = Array.from(new Set([...existingSkills, ...(analysis.proposed_skills || [])]));
+  const existingReqs = safeJsonParse<string[]>(jobRow.technical_requirements_json, []);
+  const mergedReqs = Array.from(new Set([...existingReqs, ...(analysis.additional_work || [])]));
+
+  await db.prepare(`
+    UPDATE jobs SET
+      ai_analysis_json = ?,
+      ai_analysis_validated = 0,
+      estimated_duration_minutes = COALESCE(estimated_duration_minutes, ?),
+      suggested_team_size = COALESCE(suggested_team_size, ?),
+      required_skills_json = ?,
+      technical_requirements_json = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    JSON.stringify(analysis),
+    analysis.proposed_duration_minutes,
+    analysis.proposed_team_size,
+    JSON.stringify(mergedSkills),
+    JSON.stringify(mergedReqs),
+    ts,
+    jobId
+  );
+
+  const photos = await db.prepare(`SELECT id FROM job_photos WHERE job_id = ?`).all(jobId) as any[];
+  const photoIds = photos.map((p) => p.id);
+  const createdQuestions: any[] = [];
+
+  const upsertQuestion = async (q: { question: string; reason: string; suggested_answer: string; recommended_scope: string }) => {
+    if (!q.question) return;
+    const dup = await db
+      .prepare(`SELECT id FROM ai_questions WHERE job_id = ? AND question = ? AND status = 'open'`)
+      .get(jobId, q.question);
+    if (!dup) {
+      const qId = uid('aiq');
+      await db.prepare(`
+        INSERT INTO ai_questions (id, company_id, job_id, question, reason, suggested_answer, answer, scope, target_ref, status, photo_ids_json, created_at, answered_at)
+        VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 'open', ?, ?, NULL)
+      `).run(
+        qId,
+        jobRow.company_id,
+        jobId,
+        q.question,
+        q.reason || '',
+        q.suggested_answer || '',
+        q.recommended_scope || 'opdracht',
+        jobId,
+        JSON.stringify(photoIds),
+        ts
+      );
+      createdQuestions.push(await db.prepare(`SELECT * FROM ai_questions WHERE id = ?`).get(qId));
+    }
+  };
+
+  for (const q of analysis.questions_for_user || []) {
+    await upsertQuestion(q);
+  }
+
+  // Also surface missing_information items if Codex didn't already create a question for them
+  if ((analysis.questions_for_user || []).length === 0 && (analysis.missing_information || []).length > 0) {
+    for (const missing of analysis.missing_information.slice(0, 3)) {
+      await upsertQuestion({
+        question: `Gelieve te verduidelijken: ${missing}`,
+        reason: 'Gedetecteerd als ontbrekende technische randvoorwaarde tijdens multimodale Codex-analyse.',
+        suggested_answer: '',
+        recommended_scope: 'opdracht',
+      });
+    }
+  }
+
+  await logActivity(
+    jobRow.company_id,
+    'OptiGrid Codex CLI',
+    cached ? 'Bestaande Codex-analyse hergebruikt' : "Foto's en specs geanalyseerd via Codex CLI",
+    'job',
+    jobId,
+    `${jobRow.reference_code}: ${analysis.visible_complexity} complexiteit, ${createdQuestions.length} nieuwe AI-vraag/-vragen.`,
+    sourceType
+  );
+
+  return { analysis, cached, sourceType, createdQuestions };
+}
+
+apiRouter.post('/jobs/:id/analyze', async (req: Request, res: Response) => {
+  try {
+    const resData = await persistJobCodexAnalysis(req.params.id, Boolean(req.body?.forceRefresh));
+    res.json(resData);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Codex CLI-analyse mislukt.' });
+  }
+});
+
+apiRouter.post('/jobs/:id/validate-analysis', async (req: Request, res: Response) => {
+  const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
+  if (!jobRow) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
+  const { analysis, estimated_duration_minutes, suggested_team_size, required_skills, technical_requirements, save_as_knowledge } = req.body || {};
+  const ts = nowIso();
+
+  const updatedAnalysis = analysis ? { ...analysis, source_type: 'gevalideerde_analyse' } : safeJsonParse(jobRow.ai_analysis_json, null);
+
+  await db.prepare(`
+    UPDATE jobs SET
+      ai_analysis_json = ?,
+      ai_analysis_validated = 1,
+      estimated_duration_minutes = COALESCE(?, estimated_duration_minutes),
+      suggested_team_size = COALESCE(?, suggested_team_size),
+      required_skills_json = COALESCE(?, required_skills_json),
+      technical_requirements_json = COALESCE(?, technical_requirements_json),
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    updatedAnalysis ? JSON.stringify(updatedAnalysis) : jobRow.ai_analysis_json,
+    estimated_duration_minutes !== undefined ? Number(estimated_duration_minutes) : null,
+    suggested_team_size !== undefined ? Number(suggested_team_size) : null,
+    required_skills ? JSON.stringify(required_skills) : null,
+    technical_requirements ? JSON.stringify(technical_requirements) : null,
+    ts,
+    req.params.id
+  );
+
+  await db.prepare(`UPDATE job_photos SET validated = 1 WHERE job_id = ?`).run(req.params.id);
+
+  if (save_as_knowledge && updatedAnalysis) {
+    await db.prepare(`
+      INSERT INTO knowledge_items (id, company_id, scope, category, title, structured_rule_json, answer_text, source, source_ref, status, usage_count, created_at, updated_at)
+      VALUES (?, ?, 'opdracht', 'Gevalideerde werfanalyse', ?, ?, ?, 'gevalideerde_analyse', ?, 'actief', 1, ?, ?)
+    `).run(
+      uid('know'),
+      jobRow.company_id,
+      `Analyse ${jobRow.reference_code} (${jobRow.city || jobRow.customer_name})`,
+      JSON.stringify({
+        duration_minutes: estimated_duration_minutes ?? updatedAnalysis.proposed_duration_minutes,
+        team_size: suggested_team_size ?? updatedAnalysis.proposed_team_size,
+        complexity: updatedAnalysis.visible_complexity,
+      }),
+      `Gevalideerde werfkennis: ${updatedAnalysis.visible_location}. Duur: ${estimated_duration_minutes ?? updatedAnalysis.proposed_duration_minutes ?? 'onbekend'} min.`,
+      req.params.id,
+      ts,
+      ts
+    );
+  }
+
+  await logActivity(jobRow.company_id, 'Expert', 'AI-analyse gevalideerd', 'job', req.params.id, `Opdracht ${jobRow.reference_code} gevalideerd.`, 'gevalideerde_analyse');
+  res.json({ job: mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id)) });
+});
+
+// ---------------- AI QUESTIONS & SELF-LEARNING ----------------
+apiRouter.get('/ai-questions', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const statusFilter = req.query.status ? String(req.query.status) : null;
+  const rows = await db
+    .prepare(
+      `SELECT q.*, j.reference_code as job_reference, j.customer_name as job_customer
+       FROM ai_questions q
+       LEFT JOIN jobs j ON q.job_id = j.id
+       WHERE q.company_id = ? ${statusFilter ? 'AND q.status = ?' : ''}
+       ORDER BY CASE WHEN q.status = 'open' THEN 0 ELSE 1 END, q.created_at DESC`
+    )
+    .all(...(statusFilter ? [companyId, statusFilter] : [companyId])) as any[];
+
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      photo_ids: safeJsonParse(r.photo_ids_json, []),
+    }))
+  );
+});
+
+apiRouter.post('/ai-questions/:id/answer', async (req: Request, res: Response) => {
+  const qRow = await db.prepare(`SELECT * FROM ai_questions WHERE id = ?`).get(req.params.id) as any;
+  if (!qRow) return res.status(404).json({ error: 'Vraag niet gevonden.' });
+
+  const { answer, scope, apply_duration_minutes, apply_team_size, apply_indoor_units } = req.body || {};
+  if (!answer || !String(answer).trim()) {
+    return res.status(400).json({ error: 'Antwoord mag niet leeg zijn.' });
+  }
+
+  const ts = nowIso();
+  const chosenScope = ['opdracht', 'toestelmodel', 'installatietype', 'bedrijf'].includes(scope) ? scope : qRow.scope;
+
+  await db.prepare(`UPDATE ai_questions SET answer = ?, scope = ?, status = 'beantwoord', answered_at = ? WHERE id = ?`)
+    .run(String(answer).trim(), chosenScope, ts, req.params.id);
+
+  // Extract numeric duration if user typed e.g. "240" or "4 uur" on a duration question
+  let parsedDuration: number | null = apply_duration_minutes ? Number(apply_duration_minutes) : null;
+  if (!parsedDuration && /tijd|duur|minuten|uren/i.test(qRow.question)) {
+    const numMatch = String(answer).match(/(\d+(?:[.,]\d+)?)/);
+    if (numMatch) {
+      const n = Number(numMatch[1].replace(',', '.'));
+      parsedDuration = /uur|u\b/i.test(String(answer)) && n <= 24 ? Math.round(n * 60) : Math.round(n);
+    }
+  }
+
+  let parsedBU: number | null = apply_indoor_units ? Number(apply_indoor_units) : null;
+  if (!parsedBU && /binnenunit|BU\b/i.test(qRow.question)) {
+    const numMatch = String(answer).match(/(\d+)/);
+    if (numMatch) parsedBU = Number(numMatch[1]);
+  }
+  const parsedTeamSize: number | null = apply_team_size ? Number(apply_team_size) : null;
+
+  if (qRow.job_id) {
+    const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(qRow.job_id) as any;
+    if (jobRow) {
+      await db.prepare(`
+        UPDATE jobs SET
+          estimated_duration_minutes = COALESCE(?, estimated_duration_minutes),
+          suggested_team_size = COALESCE(?, suggested_team_size),
+          indoor_unit_count = COALESCE(?, indoor_unit_count),
+          planning_status = CASE WHEN planning_status = 'wacht_op_info' THEN 'ongepland' ELSE planning_status END,
+          updated_at = ?
+        WHERE id = ?
+      `).run(parsedDuration, parsedTeamSize, parsedBU, ts, qRow.job_id);
+    }
+  }
+
+  // Persist structured knowledge (explicitly respecting scope — never turning specific observation into universal company rule unless user chose 'bedrijf')
+  const knowId = uid('know');
+  await db.prepare(`
+    INSERT INTO knowledge_items (id, company_id, scope, category, title, structured_rule_json, answer_text, source, source_ref, status, usage_count, created_at, updated_at)
+    VALUES (?, ?, ?, 'Gevalideerd expert-antwoord', ?, ?, ?, 'handmatige_invoer', ?, 'actief', 0, ?, ?)
+  `).run(
+    knowId,
+    qRow.company_id,
+    chosenScope,
+    qRow.question,
+    JSON.stringify({
+      duration_minutes: parsedDuration,
+      team_size: apply_team_size ? Number(apply_team_size) : null,
+      indoor_unit_count: parsedBU,
+    }),
+    String(answer).trim(),
+    chosenScope === 'opdracht'
+      ? (qRow.job_id || req.params.id)
+      : chosenScope === 'toestelmodel' || chosenScope === 'installatietype'
+        ? (qRow.target_ref || '')
+        : '',
+    ts,
+    ts
+  );
+
+  await logActivity(qRow.company_id, 'Gebruiker', 'AI-vraag beantwoord en opgeslagen als kennis', 'knowledge', knowId, `Bereik: ${chosenScope} · Antwoord: ${String(answer).trim()}`);
+  if ((chosenScope === 'toestelmodel' || chosenScope === 'installatietype') && qRow.target_ref) {
+    const relatedQuestions = await db.prepare(`
+      SELECT id, job_id, question FROM ai_questions
+      WHERE company_id = ? AND id <> ? AND scope = ? AND target_ref = ? AND status = 'open'
+    `).all(qRow.company_id, req.params.id, chosenScope, qRow.target_ref) as any[];
+    for (const related of relatedQuestions) {
+      const appliesDuration = parsedDuration !== null && /tijd|duur|minuten|uren/i.test(related.question);
+      const appliesUnits = parsedBU !== null && /binnenunit|BU\b/i.test(related.question);
+      const appliesTeamSize = parsedTeamSize !== null && /ploeg|team/i.test(related.question);
+      if (!appliesDuration && !appliesUnits && !appliesTeamSize) continue;
+      const inheritedAnswer = `Hergebruikt uit de gevalideerde kennisregel: ${String(answer).trim()}`;
+      await db.prepare(`UPDATE ai_questions SET answer = ?, status = 'beantwoord', answered_at = ? WHERE id = ?`)
+        .run(inheritedAnswer, ts, related.id);
+      if (related.job_id) {
+        await db.prepare(`
+          UPDATE jobs SET
+            estimated_duration_minutes = COALESCE(?, estimated_duration_minutes),
+            suggested_team_size = COALESCE(?, suggested_team_size),
+            indoor_unit_count = COALESCE(?, indoor_unit_count),
+            planning_status = CASE WHEN planning_status = 'wacht_op_info' THEN 'ongepland' ELSE planning_status END,
+            updated_at = ?
+          WHERE id = ? AND company_id = ?
+        `).run(
+          appliesDuration ? parsedDuration : null,
+          appliesTeamSize ? parsedTeamSize : null,
+          appliesUnits ? parsedBU : null,
+          ts,
+          related.job_id,
+          qRow.company_id
+        );
+      }
+      await logActivity(
+        qRow.company_id,
+        'OptiGrid Kennisbank',
+        'Vergelijkbaar antwoord hergebruikt',
+        'ai_question',
+        related.id,
+        `Kennisbereik ${chosenScope}: ${qRow.target_ref}`,
+        'lokale_kennis'
+      );
+    }
+  }
+
+  res.json({ ok: true, knowledge_id: knowId });
+});
+
+apiRouter.post('/ai-questions/:id/archive', async (req: Request, res: Response) => {
+  await db.prepare(`UPDATE ai_questions SET status = 'gearchiveerd' WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ---------------- SCHEDULER & OPTIGRID LIVE ----------------
+apiRouter.post('/planner/run', async (req: Request, res: Response) => {
+  const { company_id, job_id, simulation_mode, target_start_date, trigger_source } = req.body || {};
+  if (!company_id) return res.status(400).json({ error: 'company_id ontbreekt.' });
+
+  const jobsToPlan: Job[] = job_id
+    ? ([await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(job_id, company_id)].filter(Boolean).map(mapJob))
+    : (await db.prepare(`SELECT * FROM jobs WHERE company_id = ? AND archived = 0 AND planning_status IN ('ongepland', 'wacht_op_info', 'uitzondering') ORDER BY CASE priority WHEN 'dringend' THEN 0 WHEN 'hoog' THEN 1 ELSE 2 END, created_at ASC`).all(company_id) as any[]).map(mapJob);
+
+  if (jobsToPlan.length === 0) {
+    return res.status(400).json({ error: 'Geen ongeplande opdrachten gevonden om te verwerken.' });
+  }
+
+  const technicians = (await db.prepare(`SELECT * FROM technicians WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapTechnician);
+  const teams = (await db.prepare(`SELECT * FROM teams WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapTeam);
+  const devices = (await db.prepare(`SELECT * FROM devices WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapDevice);
+  const warehouses = (await db.prepare(`SELECT * FROM warehouses WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapWarehouse);
+  const knowledgeItems = (await db.prepare(`SELECT * FROM knowledge_items WHERE company_id = ? AND status = 'actief'`).all(company_id) as any[]).map(mapKnowledge);
+  const rules = (await db.prepare(`SELECT * FROM business_rules WHERE company_id = ?`).all(company_id) as any[]).map(mapRule);
+
+  const runs: PlanningRun[] = [];
+  const allAppointments: Appointment[] = [];
+  const codexWarnings: string[] = [];
+
+  for (let job of jobsToPlan) {
+    let photos = (await db.prepare(`SELECT * FROM job_photos WHERE job_id = ?`).all(job.id) as any[]).map(mapPhoto);
+    const docs = await db.prepare(`SELECT id FROM job_documents WHERE job_id = ?`).all(job.id) as any[];
+    let codexNote: string | null = null;
+
+    // Trigger multimodal Codex CLI request (1 request -> 1 response) when job has unanalyzed photos/specs or missing analysis
+    if (!job.ai_analysis_validated && (photos.length > 0 || docs.length > 0)) {
+      try {
+        const analysisRes = await persistJobCodexAnalysis(job.id, false);
+        job = mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(job.id));
+        codexNote = analysisRes.cached
+          ? 'Bestaande Codex CLI-analyse uit cache hergebruikt.'
+          : `Codex CLI multimodale analyse voltooid (${analysisRes.createdQuestions.length} nieuwe vraag/vragen voor AI Vragen).`;
+      } catch (err: any) {
+        const warnMsg = String(err?.message || 'Codex CLI-analyse overgeslagen.');
+        codexNote = warnMsg;
+        codexWarnings.push(`${job.reference_code}: ${warnMsg}`);
+        await logActivity(
+          company_id,
+          'OptiGrid Codex CLI',
+          'Codex CLI waarschuwing',
+          'job',
+          job.id,
+          warnMsg,
+          'codex_cli'
+        );
+      }
+    }
+
+    const existingAppointments = (await db.prepare(`SELECT * FROM appointments WHERE company_id = ?`).all(company_id) as any[]).map(mapAppointment);
+    const openQuestionsCount = (await db.prepare(`SELECT COUNT(*) as c FROM ai_questions WHERE job_id = ? AND status = 'open'`).get(job.id) as any).c;
+
+    const result = defaultScheduler.solveJobPlanning({
+      companyId: company_id,
+      job,
+      photos,
+      technicians,
+      teams,
+      devices,
+      warehouses,
+      existingAppointments,
+      knowledgeItems,
+      rules,
+      openQuestionsCount,
+      simulationMode: Boolean(simulation_mode),
+      triggerSource: trigger_source || 'OptiGrid Planner',
+      targetStartDate: target_start_date,
+    });
+
+    const usedKnowledgeIds = result.run.events.flatMap((event) => event.knowledge_item_id ? [event.knowledge_item_id] : []);
+    for (const knowledgeId of new Set(usedKnowledgeIds)) {
+      await db.prepare(`UPDATE knowledge_items SET usage_count = usage_count + 1, updated_at = ? WHERE id = ? AND company_id = ?`)
+        .run(nowIso(), knowledgeId, company_id);
+    }
+
+    if (codexNote) {
+      const photoStep = result.run.workflow_steps.find((s) => s.id === 'fotos_analyseren');
+      if (photoStep) {
+        photoStep.detail = `${codexNote} ${photoStep.detail}`.trim();
+      }
+      result.run.events.unshift({
+        id: uid('evt'),
+        timestamp: nowIso(),
+        step_id: 'fotos_analyseren',
+        status: codexWarnings.length > 0 ? 'geblokkeerd' : 'voltooid',
+        message: codexNote,
+        source_type: 'codex_cli',
+      });
+    }
+
+    // Persist run
+    await db.prepare(`
+      INSERT INTO planning_runs (id, company_id, job_id, trigger_source, status, workflow_steps_json, candidates_json, team_combinations_json, events_json, proposals_json, summary_text, started_at, completed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      result.run.id,
+      company_id,
+      job.id,
+      result.run.trigger_source,
+      result.run.status,
+      JSON.stringify(result.run.workflow_steps),
+      JSON.stringify(result.run.candidates),
+      JSON.stringify(result.run.team_combinations),
+      JSON.stringify(result.run.events),
+      JSON.stringify(result.run.proposals),
+      result.run.summary_text,
+      result.run.started_at,
+      result.run.completed_at
+    );
+
+    const ts = nowIso();
+    if (result.createdAppointments.length > 0) {
+      await db.prepare(`DELETE FROM appointments WHERE job_id = ? AND status = 'voorstel'`).run(job.id);
+      for (const a of result.createdAppointments) {
+        await db.prepare(`
+          INSERT INTO appointments (id, company_id, job_id, title, start_iso, end_iso, technician_ids_json, team_id, warehouse_id, status, is_simulation, assumptions_json, notes, created_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          a.id, a.company_id, a.job_id, a.title, a.start_iso, a.end_iso, JSON.stringify(a.technician_ids), a.team_id, a.warehouse_id,
+          a.status, a.is_simulation ? 1 : 0, JSON.stringify(a.assumptions), a.notes, a.created_by, a.created_at, a.updated_at
+        );
+        allAppointments.push(a);
+      }
+      await db.prepare(`UPDATE jobs SET planning_status = 'voorstel', updated_at = ? WHERE id = ?`).run(ts, job.id);
+    } else if (result.run.status === 'wacht_op_info') {
+      await db.prepare(`UPDATE jobs SET planning_status = 'wacht_op_info', updated_at = ? WHERE id = ?`).run(ts, job.id);
+      for (const q of result.createdQuestions) {
+        const dup = await db.prepare(`SELECT id FROM ai_questions WHERE job_id = ? AND question = ? AND status = 'open'`).get(job.id, q.question);
+        if (!dup) {
+          await db.prepare(`
+            INSERT INTO ai_questions (id, company_id, job_id, question, reason, suggested_answer, answer, scope, target_ref, status, photo_ids_json, created_at, answered_at)
+            VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 'open', '[]', ?, NULL)
+          `).run(uid('aiq'), company_id, job.id, q.question, q.reason, q.suggested_answer, q.scope, q.target_ref || job.id, ts);
+        }
+      }
+    } else if (result.run.status === 'uitzondering') {
+      await db.prepare(`UPDATE jobs SET planning_status = 'uitzondering', updated_at = ? WHERE id = ?`).run(ts, job.id);
+      await db.prepare(`
+        INSERT INTO exceptions (id, company_id, job_id, title, reasons_json, severity, status, resolution_notes, created_at, resolved_at)
+        VALUES (?, ?, ?, ?, ?, 'hoog', 'open', '', ?, NULL)
+      `).run(uid('exc'), company_id, job.id, `Geen haalbare planning voor ${job.reference_code}`, JSON.stringify(result.exceptionReasons), ts);
+    }
+
+    await db.prepare(`
+      INSERT INTO ai_usage_logs (id, company_id, job_id, operation, model, source_type, input_tokens, output_tokens, estimated_cost_eur, cached, duration_ms, created_at)
+      VALUES (?, ?, ?, ?, 'Deterministische Solver', 'deterministische_regels', 0, 0, 0, 1, 18, ?)
+    `).run(uid('usage'), company_id, job.id, `Planningsberekening (${job.reference_code})`, ts);
+
+    await logActivity(company_id, 'OptiGrid Planner', `Planning uitgevoerd (${result.run.status})`, 'planning_run', result.run.id, result.run.summary_text, 'deterministische_regels');
+    runs.push(result.run);
+  }
+
+  res.json({ runs, latestRun: runs[0], createdAppointments: allAppointments, codexWarnings });
+});
+
+apiRouter.get('/planner/runs', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM planning_runs WHERE company_id = ? ORDER BY started_at DESC LIMIT 25`).all(companyId) as any[];
+  res.json(rows.map(mapRun));
+});
+
+// ---------------- APPOINTMENTS / CALENDAR ----------------
+apiRouter.get('/appointments', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM appointments WHERE company_id = ? ORDER BY start_iso ASC`).all(companyId) as any[];
+  res.json(rows.map(mapAppointment));
+});
+
+apiRouter.post('/appointments', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  if (!b.company_id || !b.job_id || !b.start_iso || !b.end_iso) {
+    return res.status(400).json({ error: 'Verplichte afspraakgegevens ontbreken.' });
+  }
+  const techIds: string[] = Array.isArray(b.technician_ids) ? b.technician_ids : [];
+  // Check conflict
+  const existing = (await db.prepare(`SELECT * FROM appointments WHERE company_id = ?`).all(b.company_id) as any[]).map(mapAppointment);
+  for (const ex of existing) {
+    if (b.start_iso < ex.end_iso && b.end_iso > ex.start_iso) {
+      const overlap = techIds.filter((tid) => ex.technician_ids.includes(tid));
+      if (overlap.length > 0) {
+        return res.status(409).json({ error: `Conflict: technieker is op dit tijdstip al ingepland voor "${ex.title}".` });
+      }
+    }
+  }
+  const id = uid('appt');
+  const ts = nowIso();
+  await db.prepare(`
+    INSERT INTO appointments (id, company_id, job_id, title, start_iso, end_iso, technician_ids_json, team_id, warehouse_id, status, is_simulation, assumptions_json, notes, created_by, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, b.company_id, b.job_id, b.title || 'Installatie', b.start_iso, b.end_iso, JSON.stringify(techIds), b.team_id || null, b.warehouse_id || null, b.status || 'gereserveerd', b.is_simulation ? 1 : 0, JSON.stringify(b.assumptions || []), b.notes || '', 'Planner', ts, ts);
+  await db.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ?`).run(b.status || 'gereserveerd', ts, b.job_id);
+  res.status(201).json(mapAppointment(await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(id)));
+});
+
+apiRouter.put('/appointments/:id', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Afspraak niet gevonden.' });
+
+  const startIso = b.start_iso ?? ex.start_iso;
+  const endIso = b.end_iso ?? ex.end_iso;
+  const techIds: string[] = b.technician_ids ?? safeJsonParse(ex.technician_ids_json, []);
+
+  // Conflict check against other appointments
+  const others = (await db.prepare(`SELECT * FROM appointments WHERE company_id = ? AND id != ?`).all(ex.company_id, req.params.id) as any[]).map(mapAppointment);
+  for (const other of others) {
+    if (startIso < other.end_iso && endIso > other.start_iso) {
+      const overlap = techIds.filter((tid) => other.technician_ids.includes(tid));
+      if (overlap.length > 0) {
+        return res.status(409).json({
+          error: `Dubbele boeking geweigerd: geselecteerde technieker werkt al aan "${other.title}" (${other.start_iso.slice(11, 16)}–${other.end_iso.slice(11, 16)}).`,
+        });
+      }
+    }
+  }
+
+  const nextStatus = b.status ?? ex.status;
+  const ts = nowIso();
+  await db.prepare(`
+    UPDATE appointments SET start_iso=?, end_iso=?, technician_ids_json=?, warehouse_id=?, status=?, is_simulation=?, notes=?, updated_at=? WHERE id=?
+  `).run(startIso, endIso, JSON.stringify(techIds), b.warehouse_id !== undefined ? b.warehouse_id : ex.warehouse_id, nextStatus, b.is_simulation !== undefined ? (b.is_simulation ? 1 : 0) : ex.is_simulation, b.notes ?? ex.notes, ts, req.params.id);
+
+  if (nextStatus === 'bevestigd' || nextStatus === 'gereserveerd' || nextStatus === 'voorstel') {
+    await db.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ?`).run(nextStatus, ts, ex.job_id);
+  }
+  await logActivity(ex.company_id, 'Planner', `Afspraak bijgewerkt (${nextStatus})`, 'appointment', req.params.id, `${ex.title} → ${startIso.slice(0, 16)}`);
+  res.json(mapAppointment(await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(req.params.id)));
+});
+
+apiRouter.delete('/appointments/:id', async (req: Request, res: Response) => {
+  const ex = await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(req.params.id) as any;
+  if (ex) {
+    await db.prepare(`DELETE FROM appointments WHERE id = ?`).run(req.params.id);
+    await db.prepare(`UPDATE jobs SET planning_status = 'ongepland', updated_at = ? WHERE id = ?`).run(nowIso(), ex.job_id);
+  }
+  res.json({ ok: true });
+});
+
+// ---------------- EXCEPTIONS ----------------
+apiRouter.get('/exceptions', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT e.*, j.reference_code, j.customer_name FROM exceptions e LEFT JOIN jobs j ON e.job_id = j.id WHERE e.company_id = ? ORDER BY e.created_at DESC`).all(companyId) as any[];
+  res.json(rows.map((r) => ({ ...r, reasons: safeJsonParse(r.reasons_json, []) })));
+});
+
+apiRouter.post('/exceptions/:id/resolve', async (req: Request, res: Response) => {
+  const { resolution_notes } = req.body || {};
+  const ts = nowIso();
+  const ex = await db.prepare(`SELECT * FROM exceptions WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Uitzondering niet gevonden.' });
+  await db.prepare(`UPDATE exceptions SET status = 'opgelost', resolution_notes = ?, resolved_at = ? WHERE id = ?`).run(resolution_notes || 'Opgelost door planner', ts, req.params.id);
+  await db.prepare(`UPDATE jobs SET planning_status = 'ongepland', updated_at = ? WHERE id = ? AND planning_status = 'uitzondering'`).run(ts, ex.job_id);
+  res.json({ ok: true });
+});
+
+// ---------------- SELF-LEARNING METRICS ----------------
+apiRouter.get('/self-learning/metrics', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const usage = await db.prepare(`SELECT * FROM ai_usage_logs WHERE company_id = ? ORDER BY created_at DESC LIMIT 100`).all(companyId) as any[];
+  const cacheRows = await db.prepare(`SELECT cache_type, model, hit_count, created_at FROM ai_cache WHERE company_id = ?`).all(companyId) as any[];
+  const knowledge = (await db.prepare(`SELECT * FROM knowledge_items WHERE company_id = ? ORDER BY updated_at DESC`).all(companyId) as any[]).map(mapKnowledge);
+
+  const bySource = {
+    lokale_kennis: usage.filter((u) => u.source_type === 'lokale_kennis').length,
+    gevalideerde_analyse: usage.filter((u) => u.source_type === 'gevalideerde_analyse').length,
+    deterministische_regels: usage.filter((u) => u.source_type === 'deterministische_regels').length,
+    codex_cli: usage.filter((u) => u.source_type === 'codex_cli' || u.source_type === 'gemini_api').length,
+    handmatige_invoer: usage.filter((u) => u.source_type === 'handmatige_invoer').length,
+  };
+
+  res.json({
+    usage,
+    cache_entries: cacheRows.length,
+    total_cache_hits: cacheRows.reduce((s, c) => s + Number(c.hit_count || 0), 0),
+    knowledge_count: knowledge.length,
+    by_source: bySource,
+    total_cost_eur: Number(usage.reduce((s, u) => s + Number(u.estimated_cost_eur || 0), 0).toFixed(4)),
+  });
+});
+
+// ---------------- IMPORT CENTER (UNIVERSELE TABEL-IMPORTER) ----------------
+const IMPORT_TARGET_FIELDS: Record<string, { value: string; label: string; required?: boolean }[]> = {
+  jobs: [
+    { value: 'reference_code', label: 'Referentiecode' },
+    { value: 'customer_name', label: 'Klantnaam *', required: true },
+    { value: 'customer_email', label: 'E-mail' },
+    { value: 'customer_phone', label: 'Telefoon' },
+    { value: 'installation_address', label: 'Installatieadres' },
+    { value: 'postal_code', label: 'Postcode' },
+    { value: 'city', label: 'Gemeente' },
+    { value: 'description', label: 'Omschrijving' },
+    { value: 'product_name', label: 'Toestel / Productnaam' },
+    { value: 'indoor_unit_count', label: 'Aantal binnenunits (BU)' },
+    { value: 'outdoor_unit_count', label: 'Aantal buitenunits' },
+    { value: 'estimated_duration_minutes', label: 'Geschatte duur (min / uren)' },
+    { value: 'suggested_team_size', label: 'Ploegsterkte (pers.)' },
+    { value: 'required_skills', label: 'Vereiste competenties (komma)' },
+    { value: 'customer_preferences', label: 'Klantvoorkeuren' },
+    { value: 'priority', label: 'Prioriteit (normaal/hoog/dringend)' },
+    { value: '__extra__', label: '+ Extra kolom in omschrijving bewaren' },
+  ],
+  technicians: [
+    { value: 'name', label: 'Naam *', required: true },
+    { value: 'employment_type', label: 'Statuut (werknemer/onderaannemer)' },
+    { value: 'main_warehouse', label: 'Hoofdmagazijn (naam)' },
+    { value: 'start_location', label: 'Startlocatie' },
+    { value: 'skills', label: 'Competenties (komma)' },
+    { value: 'supported_brands', label: 'Ondersteunde merken' },
+    { value: 'daily_capacity_hours', label: 'Dagcapaciteit (u)' },
+    { value: 'experience_years', label: 'Ervaring (jaren)' },
+    { value: 'notes', label: 'Notities' },
+    { value: '__extra__', label: '+ Extra kolom in notities bewaren' },
+  ],
+  teams: [
+    { value: 'name', label: 'Teamnaam *', required: true },
+    { value: 'team_type', label: 'Teamtype (vast/dynamisch)' },
+    { value: 'lead_technician', label: 'Teamleider (naam)' },
+    { value: 'member_names', label: 'Leden (namen, komma)' },
+    { value: 'base_warehouse', label: 'Basismagazijn (naam)' },
+    { value: 'notes', label: 'Notities' },
+    { value: '__extra__', label: '+ Extra kolom in notities bewaren' },
+  ],
+  devices: [
+    { value: 'brand', label: 'Merk *', required: true },
+    { value: 'model', label: 'Model *', required: true },
+    { value: 'product_category', label: 'Productcategorie' },
+    { value: 'unit_type', label: 'Unittype (binnenunit/buitenunit/set)' },
+    { value: 'split_type', label: 'Split-type (single-split/multi-split)' },
+    { value: 'capacity_kw', label: 'Vermogen (kW)' },
+    { value: 'dimensions', label: 'Afmetingen' },
+    { value: 'weight_kg', label: 'Gewicht (kg)' },
+    { value: 'historical_duration_minutes', label: 'Installatieduur (min / uren)' },
+    { value: 'required_skills', label: 'Vereiste competenties' },
+    { value: '__extra__', label: '+ Extra kolom negeren/bijhouden' },
+  ],
+  warehouses: [
+    { value: 'name', label: 'Magazijnnaam *', required: true },
+    { value: 'address', label: 'Adres' },
+    { value: 'postal_code', label: 'Postcode' },
+    { value: 'city', label: 'Gemeente' },
+    { value: 'opening_hours', label: 'Openingsuren' },
+    { value: 'logistics_notes', label: 'Logistieke info' },
+    { value: '__extra__', label: '+ Extra kolom in logistieke info bewaren' },
+  ],
+  vehicles: [
+    { value: 'name', label: 'Voertuignaam *', required: true },
+    { value: 'license_plate', label: 'Nummerplaat' },
+    { value: 'vehicle_type', label: 'Voertuigtype' },
+    { value: 'home_warehouse', label: 'Magazijn (naam)' },
+    { value: 'assigned_technician', label: 'Toegewezen technieker (naam)' },
+    { value: 'has_ladder_rack', label: 'Ladderrek (ja/nee)' },
+    { value: 'payload_kg', label: 'Laadvermogen (kg)' },
+    { value: 'status', label: 'Status' },
+    { value: 'notes', label: 'Notities' },
+    { value: '__extra__', label: '+ Extra kolom in notities bewaren' },
+  ],
+  tools: [
+    { value: 'name', label: 'Gereedschapsnaam *', required: true },
+    { value: 'category', label: 'Categorie' },
+    { value: 'serial_number', label: 'Serienummer' },
+    { value: 'warehouse', label: 'Magazijn (naam)' },
+    { value: 'requires_certification', label: 'Attest vereist (ja/nee)' },
+    { value: 'status', label: 'Status' },
+    { value: 'notes', label: 'Notities' },
+    { value: '__extra__', label: '+ Extra kolom in notities bewaren' },
+  ],
+};
+
+const IMPORT_SYNONYMS: Record<string, string[]> = {
+  name: ['naam', 'name', 'technieker', 'magazijn', 'volledige naam', 'voornaam', 'achternaam', 'familienaam', 'teamnaam', 'voertuig', 'gereedschap', 'artikelnaam', 'benaming', 'omschrijving_kort'],
+  employment_type: ['type', 'statuut', 'dienstverband', 'employment_type', 'contract', 'rol'],
+  main_warehouse: ['hoofdmagazijn', 'magazijn', 'vestiging', 'depot', 'main_warehouse', 'standplaats'],
+  base_warehouse: ['basismagazijn', 'magazijn', 'vestiging', 'depot', 'base_warehouse'],
+  home_warehouse: ['magazijn', 'vestiging', 'depot', 'standplaats', 'home_warehouse'],
+  warehouse: ['magazijn', 'vestiging', 'depot', 'warehouse', 'locatie'],
+  start_location: ['startlocatie', 'vertreklocatie', 'woonplaats', 'stad', 'postcode', 'start_location'],
+  skills: ['competenties', 'vaardigheden', 'skills', 'certificaten', 'diploma', 'kwalificaties'],
+  supported_brands: ['merken', 'supported_brands', 'brands', 'fabrikanten'],
+  daily_capacity_hours: ['dagcapaciteit', 'uren', 'capaciteit', 'daily_capacity_hours', 'werkuren'],
+  experience_years: ['ervaring', 'jaren', 'experience_years', 'anciënniteit', 'ancienniteit'],
+  brand: ['merk', 'brand', 'fabrikant', 'manufacturer'],
+  model: ['model', 'type', 'referentie', 'artikelcode', 'serie'],
+  product_category: ['categorie', 'product_category', 'productgroep', 'groep'],
+  unit_type: ['unittype', 'unit_type', 'binnen_buiten', 'uitvoering'],
+  split_type: ['splittype', 'split_type', 'split', 'systeem'],
+  capacity_kw: ['vermogen', 'kw', 'capacity_kw', 'koelvermogen'],
+  dimensions: ['afmetingen', 'dimensions', 'formaat', 'maten'],
+  weight_kg: ['gewicht', 'weight_kg', 'kg', 'massa'],
+  historical_duration_minutes: ['duur', 'installatieduur', 'minuten', 'historical_duration_minutes', 'normtijd', 'uren'],
+  reference_code: ['referentie', 'ref', 'nummer', 'ordernummer', 'order', 'werkbon', 'bon', 'dossier', 'dossiernummer', 'offerte', 'factuur', 'reference_code', 'projectcode', 'job_id'],
+  customer_name: ['klant', 'klantnaam', 'opdrachtgever', 'bedrijf', 'firma', 'customer_name', 'customer', 'client', 'naam', 'voornaam', 'achternaam', 'contactpersoon', 'werfnaam'],
+  customer_email: ['email', 'e-mail', 'mail', 'customer_email'],
+  customer_phone: ['telefoon', 'gsm', 'mobiel', 'telefoonnummer', 'tel.', 'phone', 'mobile', 'customer_phone'],
+  installation_address: ['adres', 'straat', 'straatnaam', 'huisnummer', 'werfadres', 'installatieadres', 'installation_address', 'address', 'street', 'rue'],
+  postal_code: ['postcode', 'postal_code', 'zip', 'postnr'],
+  city: ['gemeente', 'stad', 'plaats', 'woonplaats', 'city', 'ville', 'localiteit'],
+  description: ['omschrijving', 'beschrijving', 'description', 'opmerking', 'toelichting', 'werkzaamheden', 'taak', 'opdracht'],
+  indoor_unit_count: ['binnenunits', 'bu', 'aantal_bu', 'aantal bu', 'indoor_unit_count', 'aantal binnenunits'],
+  outdoor_unit_count: ['buitenunits', 'aantal buitenunits', 'outdoor_unit_count'],
+  estimated_duration_minutes: ['duur', 'minuten', 'geschatte duur', 'uren', 'aantal uren', 'werkduur', 'tijd', 'estimated_duration_minutes', 'duration'],
+  required_skills: ['competenties', 'vaardigheden', 'skills', 'vereiste_competenties', 'required_skills', 'certificaat'],
+  suggested_team_size: ['ploeg', 'ploegsterkte', 'team_size', 'personen', 'aantal personen', 'suggested_team_size', 'techniekers'],
+  customer_preferences: ['voorkeur', 'voorkeuren', 'preferences', 'tijdslot', 'afspraak', 'customer_preferences', 'datum', 'planningdatum', 'gewenste datum'],
+  priority: ['prioriteit', 'priority', 'urgentie', 'spoed'],
+  product_name: ['toestel', 'product', 'model', 'airco', 'warmtepomp', 'artikel', 'product_name', 'type toestel'],
+  address: ['adres', 'straat', 'address', 'straatnaam'],
+  opening_hours: ['openingsuren', 'uren', 'opening_hours'],
+  logistics_notes: ['logistiek', 'notities', 'logistics_notes', 'opmerkingen'],
+  notes: ['opmerkingen', 'notities', 'notes', 'extra', 'opmerking'],
+  team_type: ['teamtype', 'team_type', 'type'],
+  lead_technician: ['teamleider', 'leider', 'chef', 'lead', 'hoofdtechnieker', 'lead_technician'],
+  member_names: ['leden', 'techniekers', 'members', 'ploegleden', 'member_names'],
+  license_plate: ['nummerplaat', 'kenteken', 'plaat', 'license_plate'],
+  vehicle_type: ['voertuigtype', 'type', 'vehicle_type', 'categorie'],
+  assigned_technician: ['technieker', 'bestuurder', 'chauffeur', 'assigned_technician'],
+  has_ladder_rack: ['ladderrek', 'dakdrager', 'ladder', 'has_ladder_rack'],
+  payload_kg: ['laadvermogen', 'kg', 'payload', 'payload_kg'],
+  status: ['status', 'staat', 'beschikbaarheid'],
+  category: ['categorie', 'category', 'groep', 'type'],
+  serial_number: ['serienummer', 'serial', 'serial_number', 'code', 'inventarisnummer'],
+  requires_certification: ['attest', 'certificaat', 'keuring', 'requires_certification'],
+};
+
+function normalizeHeaderToken(h: string): string {
+  return h
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[_\-./()+]+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function detectColumnMapping(headers: string[], entityType: string): Record<string, string> {
+  const allowed = (IMPORT_TARGET_FIELDS[entityType] || []).map((f) => f.value).filter((v) => v !== '__extra__');
+  const mapping: Record<string, string> = {};
+  const multiAllowed = new Set(['name', 'customer_name', 'installation_address', 'description', 'notes', 'logistics_notes']);
+
+  for (const h of headers) {
+    const clean = normalizeHeaderToken(h);
+    if (!clean) continue;
+
+    let bestField = '';
+    let bestScore = 0;
+
+    for (const field of allowed) {
+      const syns = IMPORT_SYNONYMS[field] || [field];
+      for (const s of syns) {
+        const sNorm = normalizeHeaderToken(s);
+        let score = 0;
+        if (clean === sNorm) {
+          score = 100;
+        } else if (sNorm.length > 3 && clean.includes(sNorm)) {
+          score = 70 + sNorm.length;
+        } else if (clean.length > 3 && sNorm.includes(clean)) {
+          score = 50 + clean.length;
+        }
+        if (score > bestScore) {
+          if (!Object.values(mapping).includes(field) || multiAllowed.has(field)) {
+            bestScore = score;
+            bestField = field;
+          }
+        }
+      }
+    }
+
+    if (bestField && bestScore >= 50) {
+      mapping[h] = bestField;
+    }
+  }
+  return mapping;
+}
+
+function deduplicateHeaders(rawHeaders: string[]): string[] {
+  const counts = new Map<string, number>();
+  return rawHeaders.map((raw, idx) => {
+    const base = String(raw ?? '').replace(/\s+/g, ' ').trim() || `Kolom ${idx + 1}`;
+    const prev = counts.get(base) || 0;
+    counts.set(base, prev + 1);
+    return prev === 0 ? base : `${base} (${prev + 1})`;
+  });
+}
+
+function detectBestHeaderRowIndex(matrix: string[][], entityType: string): number {
+  const maxScan = Math.min(matrix.length, 15);
+  let bestIdx = 0;
+  let bestScore = -1;
+  const allSyns = new Set<string>();
+  for (const f of IMPORT_TARGET_FIELDS[entityType] || []) {
+    for (const s of IMPORT_SYNONYMS[f.value] || [f.value]) {
+      allSyns.add(normalizeHeaderToken(s));
+    }
+  }
+
+  for (let i = 0; i < maxScan; i++) {
+    const row = (matrix[i] || []).map((c) => String(c ?? '').trim());
+    const nonEmpty = row.filter(Boolean);
+    if (nonEmpty.length === 0) continue;
+
+    // Penalize pure numeric/date rows or single-cell title rows
+    const textCells = nonEmpty.filter((c) => /[a-zA-ZÀ-ÿ]/.test(c) && c.length <= 45);
+    const uniqueRatio = new Set(nonEmpty.map((c) => c.toLowerCase())).size / nonEmpty.length;
+    let synHits = 0;
+    for (const cell of nonEmpty) {
+      const norm = normalizeHeaderToken(cell);
+      for (const s of allSyns) {
+        if (norm === s || (s.length > 3 && norm.includes(s))) {
+          synHits++;
+          break;
+        }
+      }
+    }
+
+    const score = nonEmpty.length * 3 + textCells.length * 2 + synHits * 12 + (uniqueRatio === 1 ? 4 : 0) - (nonEmpty.length === 1 ? 15 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function matrixToTable(matrix: string[][], headerRowIdx: number): { headers: string[]; rows: Record<string, string>[] } {
+  if (matrix.length === 0) return { headers: [], rows: [] };
+  const safeIdx = Math.max(0, Math.min(headerRowIdx, matrix.length - 1));
+  const rawHeaderRow = matrix[safeIdx] || [];
+  const maxCols = Math.max(
+    rawHeaderRow.length,
+    ...matrix.slice(safeIdx + 1, safeIdx + 30).map((r) => r.length)
+  );
+  const paddedHeaderRow = Array.from({ length: maxCols }, (_, i) => String(rawHeaderRow[i] ?? '').trim());
+  // Trim trailing completely empty columns across header + sample rows
+  let lastUsedCol = paddedHeaderRow.length - 1;
+  while (lastUsedCol > 0) {
+    const hasAny =
+      paddedHeaderRow[lastUsedCol] ||
+      matrix.slice(safeIdx + 1, safeIdx + 30).some((r) => String(r[lastUsedCol] ?? '').trim() !== '');
+    if (hasAny) break;
+    lastUsedCol--;
+  }
+  const headers = deduplicateHeaders(paddedHeaderRow.slice(0, lastUsedCol + 1));
+  const rows: Record<string, string>[] = [];
+  for (let rIdx = safeIdx + 1; rIdx < matrix.length; rIdx++) {
+    const r = matrix[rIdx] || [];
+    const obj: Record<string, string> = {};
+    let hasValue = false;
+    headers.forEach((h, cIdx) => {
+      const val = String(r[cIdx] ?? '').trim();
+      if (val) hasValue = true;
+      obj[h] = val;
+    });
+    if (hasValue) rows.push(obj);
+  }
+  return { headers, rows };
+}
+
+function parseDelimitedMatrix(rawText: string, requestedDelimiter?: string): { matrix: string[][]; delimiter: string } {
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return { matrix: [], delimiter: ';' };
+
+  // Support HTML <table> copy-pasted from Excel/Web
+  if (/<table[\s>]/i.test(cleaned) && /<t[dh][\s>]/i.test(cleaned)) {
+    const rowMatches = cleaned.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+    const matrix: string[][] = rowMatches
+      .map((tr) => {
+        const cellMatches = tr.match(/<t[dh][^>]*>[\s\S]*?<\/t[dh]>/gi) || [];
+        return cellMatches.map((cell) =>
+          cell
+            .replace(/<br\s*\/?>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/\s+/g, ' ')
+            .trim()
+        );
+      })
+      .filter((r) => r.some(Boolean));
+    return { matrix, delimiter: 'html' };
+  }
+
+  // Support Markdown pipe tables
+  const rawLines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (rawLines.length >= 2 && rawLines[0].trim().startsWith('|') && /^\|?[\s:|-]+\|/.test(rawLines[1].trim())) {
+    const matrix = rawLines
+      .filter((_, idx) => idx !== 1)
+      .map((line) =>
+        line
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim())
+      );
+    return { matrix, delimiter: '|' };
+  }
+
+  // Auto-detect delimiter across first 5 lines (\t, ;, ,, |)
+  let actualDelimiter = (requestedDelimiter || '').trim();
+  if (requestedDelimiter === '\t' || requestedDelimiter === '\\t') actualDelimiter = '\t';
+  if (!actualDelimiter) {
+    const sample = rawLines.slice(0, 8);
+    const candidates = ['\t', ';', ',', '|'];
+    let bestDelim = ';';
+    let bestScore = -1;
+    for (const d of candidates) {
+      const counts = sample.map((l) => l.split(d).length - 1);
+      const total = counts.reduce((a, b) => a + b, 0);
+      const nonZero = counts.filter((c) => c > 0).length;
+      if (total > 0) {
+        const score = total + nonZero * 3;
+        if (score > bestScore) {
+          bestScore = score;
+          bestDelim = d;
+        }
+      }
+    }
+    actualDelimiter = bestDelim;
+  }
+
+  // RFC-compliant multi-line CSV/TSV parser
+  const matrix: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    const next = cleaned[i + 1];
+
+    if (ch === '"') {
+      if (inQuotes && next === '"') {
+        cell += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === actualDelimiter && !inQuotes) {
+      row.push(cell.trim());
+      cell = '';
+    } else if ((ch === '\r' || ch === '\n') && !inQuotes) {
+      if (ch === '\r' && next === '\n') i++;
+      row.push(cell.trim());
+      if (row.some((c) => c !== '')) matrix.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  row.push(cell.trim());
+  if (row.some((c) => c !== '')) matrix.push(row);
+
+  return { matrix, delimiter: actualDelimiter };
+}
+
+function splitBelgianPostalCity(rawPostal: string, rawCity: string, rawAddress: string): {
+  postal_code: string;
+  city: string;
+} {
+  let postal = rawPostal.trim();
+  let city = rawCity.trim();
+  if (!postal && city) {
+    const m = city.match(/^(\d{4})\s+(.+)$/);
+    if (m) {
+      postal = m[1];
+      city = m[2].trim();
+    }
+  }
+  if (!postal && rawAddress) {
+    const m = rawAddress.match(/\b(\d{4})\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s-]{1,30})$/);
+    if (m) {
+      postal = m[1];
+      if (!city) city = m[2].trim();
+    }
+  }
+  return { postal_code: postal, city };
+}
+
+function parseFlexibleNumber(raw: string): number | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const cleaned = s.replace(/[^\d,.-]/g, '').replace(',', '.');
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseDurationMinutes(raw: string, sourceHeaderHint = ''): number | null {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return null;
+  // Formats like "4u30", "4u", "4:30", "4h30"
+  const hm = s.match(/^(\d{1,2})\s*[uh:]\s*(\d{1,2})?$/);
+  if (hm) {
+    const h = Number(hm[1]);
+    const m = hm[2] ? Number(hm[2]) : 0;
+    return h * 60 + m;
+  }
+  const num = parseFlexibleNumber(s);
+  if (num === null) return null;
+  const looksLikeHours =
+    /\b(uur|uren|hour|hours|u|h)\b/i.test(sourceHeaderHint) || /\b(uur|uren|u|h)\b/i.test(s);
+  if (looksLikeHours && num > 0 && num <= 24) {
+    return Math.round(num * 60);
+  }
+  return Math.round(num);
+}
+
+function parseFlexibleBoolean(raw: string): boolean {
+  return /^(1|ja|yes|true|waar|x|v|ok|vereist)$/i.test(String(raw || '').trim());
+}
+
+apiRouter.post('/import/parse', async (req: Request, res: Response) => {
+  try {
+    const {
+      company_id,
+      entity_type,
+      filename,
+      format,
+      text_content,
+      base64_data,
+      delimiter,
+      sheet_name,
+      header_row_index,
+    } = req.body || {};
+    if (!company_id || !entity_type) return res.status(400).json({ error: 'company_id en entity_type zijn verplicht.' });
+
+    let headers: string[] = [];
+    let rows: Record<string, any>[] = [];
+    let sheetNames: string[] = [];
+    let selectedSheet = '';
+    let detectedHeaderRow = 0;
+    let detectedDelimiter: string | null = null;
+    let rawPreviewRows: string[][] = [];
+
+    if ((format === 'excel' || /\.(xlsx|xls|xlsm|xlsb|ods)$/i.test(String(filename || ''))) && base64_data) {
+      const buf = Buffer.from(base64_data, 'base64');
+      const wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
+      sheetNames = wb.SheetNames || [];
+      if (sheetNames.length === 0) {
+        return res.status(400).json({ error: 'Het Excel-/ODS-bestand bevat geen werkbladen.' });
+      }
+      // Choose requested sheet, or sheet matching entity_type, or sheet with most rows
+      selectedSheet =
+        (sheet_name && sheetNames.includes(sheet_name) ? sheet_name : '') ||
+        sheetNames.find((s) => s.toLowerCase().includes(entity_type === 'jobs' ? 'opdracht' : entity_type)) ||
+        sheetNames.reduce((best, cur) => {
+          const curRows = XLSX.utils.sheet_to_json(wb.Sheets[cur], { header: 1 }).length;
+          const bestRows = XLSX.utils.sheet_to_json(wb.Sheets[best], { header: 1 }).length;
+          return curRows > bestRows ? cur : best;
+        }, sheetNames[0]);
+
+      const ws = wb.Sheets[selectedSheet];
+      const matrix = (XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: false }) as any[][]).map((r) =>
+        (Array.isArray(r) ? r : []).map((cell) => String(cell ?? '').trim())
+      );
+      rawPreviewRows = matrix.slice(0, 12);
+      detectedHeaderRow =
+        typeof header_row_index === 'number' && header_row_index >= 0
+          ? header_row_index
+          : detectBestHeaderRowIndex(matrix, entity_type);
+      const table = matrixToTable(matrix, detectedHeaderRow);
+      headers = table.headers;
+      rows = table.rows;
+    } else if (format === 'json' && text_content) {
+      const parsed = JSON.parse(text_content);
+      if (Array.isArray(parsed)) {
+        rows = parsed;
+      } else if (parsed && typeof parsed === 'object') {
+        const arrayVal =
+          parsed[entity_type] ||
+          parsed.items ||
+          parsed.data ||
+          parsed.rows ||
+          Object.values(parsed).find((v) => Array.isArray(v));
+        rows = Array.isArray(arrayVal) ? arrayVal : [parsed];
+      }
+      rows = rows.map((r) => {
+        if (!r || typeof r !== 'object') return { waarde: String(r ?? '') };
+        const flat: Record<string, any> = {};
+        for (const [k, v] of Object.entries(r)) {
+          flat[k] = v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v ?? '');
+        }
+        return flat;
+      });
+      headers = Array.from(new Set(rows.flatMap((r) => Object.keys(r))));
+    } else {
+      const { matrix, delimiter: detDelim } = parseDelimitedMatrix(String(text_content || ''), delimiter);
+      detectedDelimiter = detDelim;
+      rawPreviewRows = matrix.slice(0, 12);
+      detectedHeaderRow =
+        typeof header_row_index === 'number' && header_row_index >= 0
+          ? header_row_index
+          : detectBestHeaderRowIndex(matrix, entity_type);
+      const table = matrixToTable(matrix, detectedHeaderRow);
+      headers = table.headers;
+      rows = table.rows;
+    }
+
+    const suggestedMapping = detectColumnMapping(headers, entity_type);
+    res.json({
+      filename,
+      headers,
+      rows: rows.slice(0, 1500),
+      total_rows: rows.length,
+      suggestedMapping,
+      sheet_names: sheetNames,
+      selected_sheet: selectedSheet || null,
+      detected_header_row: detectedHeaderRow,
+      detected_delimiter: detectedDelimiter,
+      raw_preview_rows: rawPreviewRows,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Bestand of tabel kon niet geparseerd worden.' });
+  }
+});
+
+apiRouter.post('/import/suggest-mapping', async (req: Request, res: Response) => {
+  try {
+    const { company_id, entity_type, headers, sample_rows } = req.body || {};
+    if (!company_id || !entity_type || !Array.isArray(headers)) {
+      return res.status(400).json({ error: 'Onvolledige gegevens voor AI-kolomherkenning.' });
+    }
+    const allowedFields = IMPORT_TARGET_FIELDS[entity_type] || [];
+    const aiMapping = await suggestImportColumnMappingWithCodex({
+      companyId: company_id,
+      entityType: entity_type,
+      headers,
+      sampleRows: Array.isArray(sample_rows) ? sample_rows : [],
+      allowedFields,
+    });
+    res.json({ mapping: aiMapping });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Codex AI-kolomherkenning niet beschikbaar.' });
+  }
+});
+
+apiRouter.post('/import/commit', async (req: Request, res: Response) => {
+  const { company_id, entity_type, filename, rows, mapping, source_type } = req.body || {};
+  if (!company_id || !entity_type || !Array.isArray(rows) || !mapping) {
+    return res.status(400).json({ error: 'Onvolledige importgegevens.' });
+  }
+
+  const ts = nowIso();
+  const warnings: string[] = [];
+  let imported = 0;
+  let duplicates = 0;
+  let skipped = 0;
+  const src: ResultSourceType = source_type || 'csv_import';
+
+  // Supports mapping multiple source columns into the same target field (e.g. Voornaam + Achternaam)
+  const getMapped = (row: Record<string, any>, targetField: string): string => {
+    const parts: string[] = [];
+    for (const [col, target] of Object.entries(mapping)) {
+      if (target === targetField) {
+        const val = String(row[col] ?? '').trim();
+        if (val) parts.push(val);
+      }
+    }
+    return parts.join(' ');
+  };
+
+  const getMappedSourceHeader = (targetField: string): string => {
+    for (const [col, target] of Object.entries(mapping)) {
+      if (target === targetField) return col;
+    }
+    return '';
+  };
+
+  const getExtraNotes = (row: Record<string, any>): string => {
+    const extraParts: string[] = [];
+    for (const [col, target] of Object.entries(mapping)) {
+      if (target === '__extra__') {
+        const val = String(row[col] ?? '').trim();
+        if (val) extraParts.push(`${col}: ${val}`);
+      }
+    }
+    return extraParts.join(' | ');
+  };
+
+  for (let idx = 0; idx < rows.length; idx++) {
+    const r = rows[idx];
+    const extraInfo = getExtraNotes(r);
+
+    if (entity_type === 'technicians') {
+      const name = getMapped(r, 'name');
+      if (!name) {
+        skipped++;
+        warnings.push(`Rij ${idx + 1}: overgeslagen (naam ontbreekt).`);
+        continue;
+      }
+      const dup = await db
+        .prepare(`SELECT id FROM technicians WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`)
+        .get(company_id, name);
+      if (dup) {
+        duplicates++;
+        warnings.push(`Rij ${idx + 1}: "${name}" bestaat al (duplicaat overgeslagen).`);
+        continue;
+      }
+      const skillsStr = getMapped(r, 'skills');
+      const brandsStr = getMapped(r, 'supported_brands');
+      const capNum = parseFlexibleNumber(getMapped(r, 'daily_capacity_hours'));
+      const expNum = parseFlexibleNumber(getMapped(r, 'experience_years'));
+      const mainWhName = getMapped(r, 'main_warehouse');
+      let mainWhId: string | null = null;
+      if (mainWhName) {
+        const whRow = await db
+          .prepare(`SELECT id FROM warehouses WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`)
+          .get(company_id, mainWhName) as { id: string } | undefined;
+        mainWhId = whRow?.id || null;
+      }
+      const combinedNotes = [getMapped(r, 'notes'), extraInfo].filter(Boolean).join('\n');
+      await db.prepare(`
+        INSERT INTO technicians (id, company_id, name, employment_type, main_warehouse_id, start_location, working_hours_json, skills_json, supported_brands_json, daily_capacity_hours, experience_years, notes, validation_status, source, archived, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?, ?)
+      `).run(
+        uid('tech'),
+        company_id,
+        name,
+        /onderaan/i.test(getMapped(r, 'employment_type')) ? 'onderaannemer' : 'werknemer',
+        mainWhId,
+        getMapped(r, 'start_location'),
+        JSON.stringify(DEFAULT_WORKING_HOURS),
+        JSON.stringify(skillsStr ? skillsStr.split(/[,;/]/).map((s) => s.trim()).filter(Boolean) : []),
+        JSON.stringify(brandsStr ? brandsStr.split(/[,;/]/).map((s) => s.trim()).filter(Boolean) : []),
+        capNum,
+        expNum,
+        combinedNotes,
+        src,
+        ts,
+        ts
+      );
+      imported++;
+    } else if (entity_type === 'teams') {
+      const name = getMapped(r, 'name');
+      if (!name) {
+        skipped++;
+        warnings.push(`Rij ${idx + 1}: overgeslagen (teamnaam ontbreekt).`);
+        continue;
+      }
+      const dup = await db
+        .prepare(`SELECT id FROM teams WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`)
+        .get(company_id, name);
+      if (dup) {
+        duplicates++;
+        continue;
+      }
+      const whName = getMapped(r, 'base_warehouse');
+      const whRow = whName
+        ? (await db.prepare(`SELECT id FROM warehouses WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`).get(company_id, whName) as any)
+        : null;
+      const leadName = getMapped(r, 'lead_technician');
+      const leadRow = leadName
+        ? (await db.prepare(`SELECT id FROM technicians WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`).get(company_id, leadName) as any)
+        : null;
+      const memberNames = getMapped(r, 'member_names')
+        .split(/[,;/]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const memberIds: string[] = [];
+      for (const mn of memberNames) {
+        const tRow = await db
+          .prepare(`SELECT id FROM technicians WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`)
+          .get(company_id, mn) as any;
+        if (tRow?.id) memberIds.push(tRow.id);
+      }
+      const combinedNotes = [getMapped(r, 'notes'), extraInfo].filter(Boolean).join('\n');
+      await db.prepare(`
+        INSERT INTO teams (id, company_id, name, team_type, member_ids_json, lead_technician_id, base_warehouse_id, notes, validation_status, source, archived, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?)
+      `).run(
+        uid('team'),
+        company_id,
+        name,
+        /dynam/i.test(getMapped(r, 'team_type')) ? 'dynamisch' : 'vast',
+        JSON.stringify(memberIds),
+        leadRow?.id || null,
+        whRow?.id || null,
+        combinedNotes,
+        src,
+        ts
+      );
+      imported++;
+    } else if (entity_type === 'devices') {
+      let brand = getMapped(r, 'brand');
+      let model = getMapped(r, 'model');
+      if (brand && !model) {
+        model = brand;
+        brand = 'Onbekend';
+      } else if (!brand && model) {
+        const parts = model.split(/\s+/);
+        brand = parts.length > 1 ? parts[0] : 'Onbekend';
+      }
+      if (!brand || !model) {
+        skipped++;
+        warnings.push(`Rij ${idx + 1}: overgeslagen (merk en model ontbreken).`);
+        continue;
+      }
+      const dup = await db
+        .prepare(`SELECT id FROM devices WHERE company_id = ? AND LOWER(brand) = LOWER(?) AND LOWER(model) = LOWER(?) AND archived = 0`)
+        .get(company_id, brand, model);
+      if (dup) {
+        duplicates++;
+        continue;
+      }
+      const durMin = parseDurationMinutes(
+        getMapped(r, 'historical_duration_minutes'),
+        getMappedSourceHeader('historical_duration_minutes')
+      );
+      const reqSkills = getMapped(r, 'required_skills')
+        .split(/[,;/]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await db.prepare(`
+        INSERT INTO devices (id, company_id, brand, model, product_category, unit_type, split_type, capacity_kw, dimensions, weight_kg, required_skills_json, historical_duration_minutes, validation_status, source, archived, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?, ?)
+      `).run(
+        uid('dev'),
+        company_id,
+        brand,
+        model,
+        getMapped(r, 'product_category') || 'Airco',
+        /buiten/i.test(getMapped(r, 'unit_type'))
+          ? 'buitenunit'
+          : /set/i.test(getMapped(r, 'unit_type'))
+            ? 'set'
+            : 'binnenunit',
+        /multi/i.test(getMapped(r, 'split_type'))
+          ? 'multi-split'
+          : /single/i.test(getMapped(r, 'split_type'))
+            ? 'single-split'
+            : 'onbekend',
+        parseFlexibleNumber(getMapped(r, 'capacity_kw')),
+        getMapped(r, 'dimensions'),
+        parseFlexibleNumber(getMapped(r, 'weight_kg')),
+        JSON.stringify(reqSkills),
+        durMin,
+        src,
+        ts,
+        ts
+      );
+      imported++;
+    } else if (entity_type === 'jobs') {
+      const rawAddress = getMapped(r, 'installation_address');
+      const rawRef = getMapped(r, 'reference_code');
+      const rawDesc = getMapped(r, 'description');
+      let customer = getMapped(r, 'customer_name');
+      if (!customer) {
+        if (rawAddress) customer = `Werf ${rawAddress}`;
+        else if (rawRef) customer = `Klant ${rawRef}`;
+        else if (rawDesc) customer = rawDesc.slice(0, 48);
+      }
+      if (!customer) {
+        skipped++;
+        warnings.push(`Rij ${idx + 1}: overgeslagen (lege rij zonder klant, adres of referentie).`);
+        continue;
+      }
+      const ref = rawRef || `IMP-${Date.now().toString().slice(-4)}-${idx + 1}`;
+      const dup = await db.prepare(`SELECT id FROM jobs WHERE company_id = ? AND reference_code = ?`).get(company_id, ref);
+      if (dup) {
+        duplicates++;
+        warnings.push(`Rij ${idx + 1}: referentie "${ref}" bestaat al (duplicaat overgeslagen).`);
+        continue;
+      }
+      const { postal_code, city } = splitBelgianPostalCity(getMapped(r, 'postal_code'), getMapped(r, 'city'), rawAddress);
+      const reqSkillsRaw = getMapped(r, 'required_skills');
+      const reqSkills = reqSkillsRaw ? reqSkillsRaw.split(/[,;/]/).map((s) => s.trim()).filter(Boolean) : [];
+      const teamSize = parseFlexibleNumber(getMapped(r, 'suggested_team_size'));
+      const prioRaw = getMapped(r, 'priority').toLowerCase();
+      const priority = /dring|spoed|urg/i.test(prioRaw) ? 'dringend' : /hoog|high/i.test(prioRaw) ? 'hoog' : 'normaal';
+      const productName = getMapped(r, 'product_name');
+      const indoorCount = parseFlexibleNumber(getMapped(r, 'indoor_unit_count'));
+      const outdoorCount = parseFlexibleNumber(getMapped(r, 'outdoor_unit_count'));
+      const durMin = parseDurationMinutes(
+        getMapped(r, 'estimated_duration_minutes'),
+        getMappedSourceHeader('estimated_duration_minutes')
+      );
+      const products = productName
+        ? [{ name: productName, quantity: indoorCount ? Math.round(indoorCount) : 1, unit_type: 'binnenunit' }]
+        : [];
+      const combinedDescription = [rawDesc, extraInfo].filter(Boolean).join('\n');
+
+      await db.prepare(`
+        INSERT INTO jobs (id, company_id, reference_code, customer_name, customer_email, customer_phone, installation_address, postal_code, city, description, products_json, indoor_unit_count, outdoor_unit_count, required_skills_json, estimated_duration_minutes, suggested_team_size, customer_preferences, planning_status, priority, source, archived, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ongepland', ?, ?, 0, ?, ?)
+      `).run(
+        uid('job'),
+        company_id,
+        ref,
+        customer,
+        getMapped(r, 'customer_email'),
+        getMapped(r, 'customer_phone'),
+        rawAddress,
+        postal_code,
+        city,
+        combinedDescription,
+        JSON.stringify(products),
+        indoorCount !== null ? Math.round(indoorCount) : null,
+        outdoorCount !== null ? Math.round(outdoorCount) : null,
+        JSON.stringify(reqSkills),
+        durMin,
+        teamSize !== null ? Math.round(teamSize) : null,
+        getMapped(r, 'customer_preferences'),
+        priority,
+        src,
+        ts,
+        ts
+      );
+      imported++;
+    } else if (entity_type === 'warehouses') {
+      const name = getMapped(r, 'name');
+      if (!name) {
+        skipped++;
+        warnings.push(`Rij ${idx + 1}: overgeslagen (magazijnnaam ontbreekt).`);
+        continue;
+      }
+      const dup = await db
+        .prepare(`SELECT id FROM warehouses WHERE company_id = ? AND LOWER(name) = LOWER(?)`)
+        .get(company_id, name);
+      if (dup) {
+        duplicates++;
+        continue;
+      }
+      const rawAddress = getMapped(r, 'address');
+      const { postal_code, city } = splitBelgianPostalCity(getMapped(r, 'postal_code'), getMapped(r, 'city'), rawAddress);
+      const combinedNotes = [getMapped(r, 'logistics_notes'), extraInfo].filter(Boolean).join('\n');
+      await db.prepare(`
+        INSERT INTO warehouses (id, company_id, name, address, postal_code, city, opening_hours, logistics_notes, validation_status, source, archived, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'gevalideerd', ?, 0, ?, ?)
+      `).run(
+        uid('wh'),
+        company_id,
+        name,
+        rawAddress,
+        postal_code,
+        city,
+        getMapped(r, 'opening_hours') || '07:00 - 17:30',
+        combinedNotes,
+        src,
+        ts,
+        ts
+      );
+      imported++;
+    } else if (entity_type === 'vehicles') {
+      const name = getMapped(r, 'name');
+      if (!name) {
+        skipped++;
+        warnings.push(`Rij ${idx + 1}: overgeslagen (voertuignaam ontbreekt).`);
+        continue;
+      }
+      const dup = await db
+        .prepare(`SELECT id FROM vehicles WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`)
+        .get(company_id, name);
+      if (dup) {
+        duplicates++;
+        continue;
+      }
+      const whName = getMapped(r, 'home_warehouse');
+      const whRow = whName
+        ? (await db.prepare(`SELECT id FROM warehouses WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`).get(company_id, whName) as any)
+        : null;
+      const techName = getMapped(r, 'assigned_technician');
+      const techRow = techName
+        ? (await db.prepare(`SELECT id FROM technicians WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`).get(company_id, techName) as any)
+        : null;
+      const combinedNotes = [getMapped(r, 'notes'), extraInfo].filter(Boolean).join('\n');
+      await db.prepare(`
+        INSERT INTO vehicles (id, company_id, name, license_plate, vehicle_type, home_warehouse_id, assigned_technician_id, has_ladder_rack, payload_kg, status, notes, validation_status, source, archived, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?)
+      `).run(
+        uid('veh'),
+        company_id,
+        name,
+        getMapped(r, 'license_plate'),
+        getMapped(r, 'vehicle_type') || 'Bestelwagen',
+        whRow?.id || null,
+        techRow?.id || null,
+        parseFlexibleBoolean(getMapped(r, 'has_ladder_rack')) ? 1 : 0,
+        parseFlexibleNumber(getMapped(r, 'payload_kg')),
+        getMapped(r, 'status') || 'beschikbaar',
+        combinedNotes,
+        src,
+        ts
+      );
+      imported++;
+    } else if (entity_type === 'tools') {
+      const name = getMapped(r, 'name');
+      if (!name) {
+        skipped++;
+        warnings.push(`Rij ${idx + 1}: overgeslagen (gereedschapsnaam ontbreekt).`);
+        continue;
+      }
+      const dup = await db
+        .prepare(`SELECT id FROM tools WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`)
+        .get(company_id, name);
+      if (dup) {
+        duplicates++;
+        continue;
+      }
+      const whName = getMapped(r, 'warehouse');
+      const whRow = whName
+        ? (await db.prepare(`SELECT id FROM warehouses WHERE company_id = ? AND LOWER(name) = LOWER(?) AND archived = 0`).get(company_id, whName) as any)
+        : null;
+      const combinedNotes = [getMapped(r, 'notes'), extraInfo].filter(Boolean).join('\n');
+      await db.prepare(`
+        INSERT INTO tools (id, company_id, name, category, serial_number, warehouse_id, requires_certification, status, notes, validation_status, source, archived, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?)
+      `).run(
+        uid('tool'),
+        company_id,
+        name,
+        getMapped(r, 'category') || 'Algemeen',
+        getMapped(r, 'serial_number'),
+        whRow?.id || null,
+        parseFlexibleBoolean(getMapped(r, 'requires_certification')) ? 1 : 0,
+        getMapped(r, 'status') || 'beschikbaar',
+        combinedNotes,
+        src,
+        ts
+      );
+      imported++;
+    }
+  }
+
+  const histId = uid('imp');
+  await db.prepare(`
+    INSERT INTO import_history (id, company_id, entity_type, filename, total_rows, imported_rows, skipped_rows, duplicate_rows, status, warnings_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    histId,
+    company_id,
+    entity_type,
+    filename || 'import.csv',
+    rows.length,
+    imported,
+    skipped,
+    duplicates,
+    warnings.length > 0 ? 'met_waarschuwingen' : 'voltooid',
+    JSON.stringify(warnings),
+    ts
+  );
+
+  await logActivity(
+    company_id,
+    'Importcentrum',
+    `Import ${entity_type} voltooid`,
+    'import',
+    histId,
+    `${imported} geïmporteerd, ${duplicates} dubbels, ${skipped} overgeslagen.`,
+    src
+  );
+  res.json({ imported, duplicates, skipped, warnings });
+});
+
+apiRouter.get('/import/profiles', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM import_profiles WHERE company_id = ? ORDER BY created_at DESC`).all(companyId) as any[];
+  res.json(rows.map((r) => ({ ...r, mapping: safeJsonParse(r.mapping_json, {}) })));
+});
+
+apiRouter.post('/import/profiles', async (req: Request, res: Response) => {
+  const { company_id, name, entity_type, mapping, delimiter } = req.body || {};
+  if (!company_id || !name) return res.status(400).json({ error: 'Profielnaam is verplicht.' });
+  const id = uid('prof');
+  await db.prepare(
+    `INSERT INTO import_profiles (id, company_id, name, entity_type, mapping_json, delimiter, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, company_id, name, entity_type || 'jobs', JSON.stringify(mapping || {}), delimiter || ';', nowIso());
+  res.status(201).json({ id, company_id, name, entity_type, mapping, delimiter });
+});
+
+apiRouter.get('/import/history', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM import_history WHERE company_id = ? ORDER BY created_at DESC LIMIT 50`).all(companyId) as any[];
+  res.json(rows.map((r) => ({ ...r, warnings: safeJsonParse(r.warnings_json, []) })));
+});
+
+// ---------------- BUSINESS RULES, INTEGRATIONS, ACTIVITY ----------------
+apiRouter.get('/business-rules', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM business_rules WHERE company_id = ? ORDER BY category ASC, label ASC`).all(companyId) as any[];
+  res.json(rows.map(mapRule));
+});
+
+apiRouter.put('/business-rules/:id', async (req: Request, res: Response) => {
+  const { value, enabled } = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM business_rules WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Regel niet gevonden.' });
+  await db.prepare(`UPDATE business_rules SET value_json = ?, enabled = ?, updated_at = ? WHERE id = ?`)
+    .run(value !== undefined ? JSON.stringify(value) : ex.value_json, enabled !== undefined ? (enabled ? 1 : 0) : ex.enabled, nowIso(), req.params.id);
+  await logActivity(ex.company_id, 'Beheerder', 'Bedrijfsregel bijgewerkt', 'business_rule', req.params.id, ex.label);
+  res.json(mapRule(await db.prepare(`SELECT * FROM business_rules WHERE id = ?`).get(req.params.id)));
+});
+
+apiRouter.get('/integrations', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM integrations WHERE company_id = ?`).all(companyId) as any[];
+  res.json(rows.map((r) => ({ ...r, config: safeJsonParse(r.config_json, {}), simulation_logs: safeJsonParse(r.simulation_logs_json, []) })));
+});
+
+apiRouter.post('/integrations/:id/simulate', async (req: Request, res: Response) => {
+  const ex = await db.prepare(`SELECT * FROM integrations WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Integratie niet gevonden.' });
+  const logs = safeJsonParse<any[]>(ex.simulation_logs_json, []);
+  const ts = nowIso();
+  const entry = {
+    id: uid('sim'),
+    action: req.body?.action || `Simulatie-synchronisatie (${ex.provider})`,
+    payload_summary: req.body?.payload_summary || 'Geen externe gegevens gewijzigd — testbericht vastgelegd in simulatiestatus.',
+    timestamp: ts,
+  };
+  const updatedLogs = [entry, ...logs].slice(0, 20);
+  await db.prepare(`UPDATE integrations SET last_sync_at = ?, simulation_logs_json = ? WHERE id = ?`).run(ts, JSON.stringify(updatedLogs), req.params.id);
+  await logActivity(ex.company_id, 'Integratie-adapter', `${ex.provider} simulatie uitgevoerd`, 'integration', req.params.id, entry.action);
+  const row = await db.prepare(`SELECT * FROM integrations WHERE id = ?`).get(req.params.id) as any;
+  res.json({ ...row, config: safeJsonParse(row.config_json, {}), simulation_logs: safeJsonParse(row.simulation_logs_json, []) });
+});
+
+apiRouter.put('/integrations/:id', async (req: Request, res: Response) => {
+  const { mode, config } = req.body || {};
+  const ex = await db.prepare(`SELECT * FROM integrations WHERE id = ?`).get(req.params.id) as any;
+  if (!ex) return res.status(404).json({ error: 'Integratie niet gevonden.' });
+  await db.prepare(`UPDATE integrations SET mode = ?, config_json = ? WHERE id = ?`)
+    .run(mode ?? ex.mode, config ? JSON.stringify(config) : ex.config_json, req.params.id);
+  const row = await db.prepare(`SELECT * FROM integrations WHERE id = ?`).get(req.params.id) as any;
+  res.json({ ...row, config: safeJsonParse(row.config_json, {}), simulation_logs: safeJsonParse(row.simulation_logs_json, []) });
+});
+
+apiRouter.get('/activity-logs', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`SELECT * FROM activity_logs WHERE company_id = ? ORDER BY created_at DESC LIMIT 100`).all(companyId);
+  res.json(rows);
+});

@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DeterministicConstraintScheduler, type SchedulingInput } from './scheduler.ts';
+
+const weekdays = {
+  zo: { enabled: false, start: '08:00', end: '12:00' },
+  ma: { enabled: true, start: '07:30', end: '16:30' },
+  di: { enabled: true, start: '07:30', end: '16:30' },
+  wo: { enabled: true, start: '07:30', end: '16:30' },
+  do: { enabled: true, start: '07:30', end: '16:30' },
+  vr: { enabled: true, start: '07:30', end: '16:30' },
+  za: { enabled: false, start: '08:00', end: '12:00' },
+};
+
+function makeInput(overrides: Partial<SchedulingInput> = {}): SchedulingInput {
+  const companyId = 'comp_scheduler_test';
+  const tech = (id: string, lead: boolean, skills: string[]) => ({
+    id,
+    company_id: companyId,
+    name: id,
+    employment_type: 'werknemer' as const,
+    main_warehouse_id: 'wh_test',
+    alternative_warehouse_ids: [],
+    start_location: '9000',
+    working_hours: weekdays,
+    availability_notes: 'testrooster',
+    unavailable_dates: [],
+    skills,
+    supported_brands: ['Nuova'],
+    supported_install_types: ['single-split'],
+    has_driving_license: true,
+    can_work_independently: lead,
+    can_work_at_height: true,
+    can_act_as_helper: !lead,
+    can_lead_team: lead,
+    can_join_dynamic_teams: true,
+    daily_capacity_hours: 8,
+    experience_years: lead ? 5 : 2,
+    operational_restrictions: '',
+    notes: 'test',
+    validation_status: 'gevalideerd' as const,
+    source: 'handmatige_invoer' as const,
+    archived: false,
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+  });
+  const job = {
+    id: 'job_test',
+    company_id: companyId,
+    reference_code: 'SIM-TEST-001',
+    customer_name: 'Testklant',
+    customer_email: '',
+    customer_phone: '',
+    installation_address: 'Teststraat 1',
+    postal_code: '9000',
+    city: 'Gent',
+    description: 'Single split - 1 - CINF25O.ODU\n1 CINF25WI.IDU - Woonkamer',
+    products: [
+      { device_id: 'dev_odu', name: 'Nuova CINF25O.ODU', quantity: 1, unit_type: 'buitenunit' },
+      { device_id: 'dev_idu', name: 'Nuova CINF25WI.IDU', quantity: 1, unit_type: 'binnenunit' },
+    ],
+    indoor_unit_count: null,
+    outdoor_unit_count: 1,
+    technical_requirements: [],
+    required_skills: ['Airco-installatie', 'Single-split montage'],
+    required_resources: [],
+    estimated_duration_minutes: null,
+    suggested_team_size: 2,
+    customer_preferences: 'TESTDATA',
+    planning_status: 'ongepland' as const,
+    ai_analysis: null,
+    ai_analysis_validated: false,
+    priority: 'normaal' as const,
+    source: 'csv_import' as const,
+    archived: false,
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+  };
+  const devices = [
+    {
+      id: 'dev_odu', company_id: companyId, brand: 'Nuova', model: 'CINF25O.ODU', product_category: 'Airco',
+      unit_type: 'buitenunit' as const, split_type: 'single-split' as const, capacity_kw: 2.5, dimensions: '', weight_kg: null,
+      compatible_devices: [], installation_requirements: [], required_skills: ['Airco-installatie', 'Single-split montage'],
+      technical_docs: [], installation_complexity: 'onbekend' as const, historical_duration_minutes: null,
+      validation_status: 'te_controleren' as const, source: 'csv_import' as const, archived: false,
+      created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'dev_idu', company_id: companyId, brand: 'Nuova', model: 'CINF25WI.IDU', product_category: 'Airco',
+      unit_type: 'binnenunit' as const, split_type: 'onbekend' as const, capacity_kw: 2.5, dimensions: '', weight_kg: null,
+      compatible_devices: [], installation_requirements: [], required_skills: ['Airco-installatie', 'Montage binnenunit'],
+      technical_docs: [], installation_complexity: 'onbekend' as const, historical_duration_minutes: null,
+      validation_status: 'te_controleren' as const, source: 'csv_import' as const, archived: false,
+      created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+  const knowledge = {
+    id: 'know_model_test', company_id: companyId, scope: 'toestelmodel' as const, category: 'test',
+    title: 'Testduur CINF25O.ODU', structured_rule: { duration_minutes: 240, team_size: 2 },
+    answer_text: '240 minuten testduur', source: 'handmatige_invoer' as const, source_ref: 'CINF25O.ODU',
+    status: 'actief' as const, usage_count: 0, created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
+  };
+  return {
+    companyId,
+    job,
+    photos: [],
+    technicians: [
+      tech('lead_test', true, ['Airco-installatie', 'Single-split montage', 'Montage binnenunit']),
+      tech('helper_test', false, ['Airco-installatie', 'Single-split montage', 'Montage binnenunit']),
+    ],
+    teams: [{
+      id: 'team_test', company_id: companyId, name: 'Testploeg', team_type: 'vast',
+      member_ids: ['lead_test', 'helper_test'], lead_technician_id: 'lead_test', base_warehouse_id: 'wh_test',
+      notes: 'test', validation_status: 'gevalideerd', source: 'handmatige_invoer', archived: false,
+      created_at: '2026-01-01T00:00:00.000Z',
+    }],
+    devices,
+    warehouses: [{
+      id: 'wh_test', company_id: companyId, name: 'Testmagazijn', address: '', postal_code: '9000', city: 'Gent',
+      opening_hours: '07:00-17:00', logistics_notes: 'test', available_materials: ['NP-MBALK-600'],
+      validation_status: 'te_controleren', source: 'csv_import', archived: false,
+      created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
+    }],
+    existingAppointments: [],
+    knowledgeItems: [knowledge],
+    rules: [],
+    openQuestionsCount: 0,
+    simulationMode: false,
+    triggerSource: 'scheduler.test.ts',
+    targetStartDate: '2030-01-02',
+    ...overrides,
+  };
+}
+
+test('infers indoor unit count from Bonnen instruction lines', () => {
+  const result = new DeterministicConstraintScheduler().solveJobPlanning(makeInput());
+  assert.equal(result.createdQuestions.some((q) => /binnenunits/i.test(q.question)), false);
+  assert.equal(result.createdQuestions.length, 0);
+  assert.equal(result.run.status, 'voltooid');
+  assert.equal(result.createdAppointments[0]?.title.startsWith('TESTVOORSTEL'), true);
+  assert.equal(result.createdAppointments[0]?.team_id, 'team_test');
+});
+
+test('reuses device model knowledge and records a real knowledge event', () => {
+  const result = new DeterministicConstraintScheduler().solveJobPlanning(makeInput());
+  const knowledgeEvent = result.run.events.find((event) => event.knowledge_item_id === 'know_model_test');
+  assert.equal(knowledgeEvent?.source_type, 'lokale_kennis');
+  assert.match(knowledgeEvent?.message || '', /hergebruikt/i);
+});
+
+test('rejects a fixed team when one member lacks a required skill', () => {
+  const input = makeInput({
+    technicians: [
+      { ...makeInput().technicians[0], skills: ['Airco-installatie', 'Single-split montage', 'Montage binnenunit'] },
+      { ...makeInput().technicians[1], skills: ['Airco-installatie', 'Montage binnenunit'] },
+    ],
+  });
+  const result = new DeterministicConstraintScheduler().solveJobPlanning(input);
+  assert.equal(result.run.status, 'uitzondering');
+  assert.equal(result.run.team_combinations[0].feasible, false);
+  assert.match(result.run.team_combinations[0].reasons.join(' '), /Mist vereiste competenties/);
+});
+
+test('rejects a team whose warehouse lacks a required material', () => {
+  const input = makeInput({
+    job: { ...makeInput().job, required_resources: ['NP-MBALK-600'] },
+    warehouses: [{ ...makeInput().warehouses[0], available_materials: [] }],
+  });
+  const result = new DeterministicConstraintScheduler().solveJobPlanning(input);
+  assert.equal(result.run.status, 'uitzondering');
+  assert.match(result.run.team_combinations[0].reasons.join(' '), /Voorraad ontbreekt: NP-MBALK-600/);
+});
+
+test('high installation complexity adds a real skill constraint', () => {
+  const base = makeInput();
+  const highDevices = base.devices.map((device) => ({
+    ...device,
+    installation_complexity: 'hoog' as const,
+  }));
+  const blocked = new DeterministicConstraintScheduler().solveJobPlanning({ ...base, devices: highDevices });
+  assert.equal(blocked.run.status, 'uitzondering');
+  assert.match(blocked.run.candidates.find((candidate) => candidate.technician_id === 'lead_test')?.rejection_reasons.join(' ') || '', /Complexe installatie/);
+
+  const capable = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    devices: highDevices,
+    technicians: base.technicians.map((technician) => ({
+      ...technician,
+      skills: [...technician.skills, 'Complexe installatie'],
+    })),
+  });
+  assert.equal(capable.run.status, 'voltooid');
+});
+
+test('honors technician unavailability and business team-size rules', () => {
+  const base = makeInput();
+  const unavailable = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    targetStartDate: '2030-01-02',
+    technicians: base.technicians.map((technician) => ({
+      ...technician,
+      unavailable_dates: ['2030-01-02'],
+    })),
+  });
+  assert.equal(unavailable.createdAppointments[0]?.start_iso.startsWith('2030-01-03'), true);
+
+  const soloRule = {
+    id: 'rule_max_team_size', company_id: base.companyId, rule_key: 'max_team_size', category: 'Teams',
+    label: 'Maximale ploeggrootte', value: 1, enabled: true, created_at: '', updated_at: '',
+  } as any;
+  const solo = new DeterministicConstraintScheduler().solveJobPlanning({ ...base, rules: [soloRule] });
+  assert.equal(solo.run.status, 'voltooid');
+  assert.equal(solo.createdAppointments[0]?.technician_ids.length, 1);
+  assert.equal(solo.createdAppointments[0]?.team_id, null);
+});

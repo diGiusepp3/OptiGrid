@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "source": {
+    "name": "FavorCool",
+    "website": "https://www.favor-cool.be/",
+    "product_overview": "https://www.favor-cool.be/airco-kopen/",
+    "airconditioning": "https://www.favor-cool.be/airconditioning/",
+    "heat_pumps": "https://www.favor-cool.be/warmtepompen/",
+    "captured_at": "2026-11-27",
+    "role": "Installer and customer-facing product/service source; use manufacturer documents for technical design values."
+  },
+  "families": [
+    { "brand": "Daikin", "family": "Stylish", "model_code": "FTXA-AW/BS/BT/BB", "kind": "wall_mount", "url": "https://www.favor-cool.be/daikin-stylish/", "spec_document": "https://www.favor-cool.be/wp-content/uploads/2021/09/DAIKIN-STYLISH-specs.png", "evidence": "Model code and product specifications link are shown on the FavorCool product page." },
+    { "brand": "Daikin", "family": "Perfera Vloermodel", "model_code": "FVXM-A", "kind": "floor_console", "url": "https://www.favor-cool.be/daikin-perfera-vloermodel/", "spec_document": "https://www.favor-cool.be/wp-content/uploads/2022/01/DAIKIN-PERFERA-VLOERMODEL-specs-deel1.png", "evidence": "Model code and product specifications link are shown on the FavorCool product page." },
+    { "brand": "Nuova", "family": "Monoblock", "model_code": null, "kind": "monoblock", "url": "https://www.favor-cool.be/nova-air-monoblock-airco-zonder-buitenunit/", "spec_document": "https://www.favor-cool.be/wp-content/uploads/2022/01/NOVA-AIR-MONOBLOCK-specs.png", "evidence": "Product heading says Nova Air Monoblock; the page also displays a Daikin breadcrumb/brand label, so brand attribution is flagged for review." },
+    { "brand": "Daikin", "family": "Perfera", "model_code": "FTXM-M", "kind": "wall_mount", "url": "https://www.favor-cool.be/daikin-perfera-wandmodel/", "spec_document": "https://www.favor-cool.be/wp-content/uploads/2022/01/DAIKIN-PERFERA-specs.pdf", "evidence": "Page provides model code and links to specifications; PDF title/model family matches the page." },
+    { "brand": "Daikin", "family": "Comfora", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/daikin-comfora/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "Daikin", "family": "Emura", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/daikin-emura/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "Mitsubishi Electric", "family": "Diamond", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/mitsubishi-electric-diamond/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "Mitsubishi Electric", "family": "Compact", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/mitsubishi-electric-compact/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "Vloermodel", "model_code": null, "kind": "floor_console", "url": "https://www.favor-cool.be/lg-vloermodel/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "Dualcool Standard Plus", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/lg-dualcool-standard-plus/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "Dualcool Deluxe", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/lg-dualcool-deluxe/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "Cassette Unit", "model_code": null, "kind": "cassette", "url": "https://www.favor-cool.be/lg-cassette-unit/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "Dualcool Air Purification", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/lg-dualcool-air-purification/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "Daikin", "family": "Sensira", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/daikin-sensira/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "ARTCOOL Gallery", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/lg-artcool-gallery/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "ARTCOOL Black", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/lg-artcool-black/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "LG", "family": "Prestige DUALCOOL", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/lg-prestige-dualcool/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." },
+    { "brand": "Mitsubishi Electric", "family": "Premium", "model_code": null, "kind": "wall_mount", "url": "https://www.favor-cool.be/mitsubishi-electric-premium/", "spec_document": null, "evidence": "Featured on FavorCool airconditioning and product overview pages; model code not captured in this pass." }
+  ],
+  "service_categories": [
+    { "name": "air-to-air heat pumps", "url": "https://www.favor-cool.be/airconditioning/" },
+    { "name": "air-to-water and hybrid heat pumps", "url": "https://www.favor-cool.be/warmtepompen/" },
+    { "name": "heat-pump water heaters", "url": "https://www.favor-cool.be/warmtepompen/" },
+    { "name": "monoblock air conditioners", "url": "https://www.favor-cool.be/nova-air-monoblock-airco-zonder-buitenunit/" },
+    { "name": "mobile air conditioners", "url": "https://www.favor-cool.be/airco-kopen/" }
+  ],
+  "review_flags": [
+    "FavorCool's monoblock page is titled Nova Air Monoblock, but a Daikin brand label appears on the page; do not propagate that label as a verified brand.",
+    "The product families are website-featured series, not a complete installed-base or current-saleable SKU list.",
+    "FavorCool customer-facing claims about warranties, savings, lifetime, or suitability need offer-, date-, and context-specific review before being shown as sales facts."
+  ]
+}
