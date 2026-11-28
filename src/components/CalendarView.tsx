@@ -342,6 +342,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const statusClasses = (appt: Appointment) => {
     if (appt.is_simulation) {
+      if (appt.created_by === 'OptiGrid WhatsApp' && appt.status === 'gereserveerd') return 'border-dashed border-sky-500 bg-sky-50/90 dark:bg-sky-950/40 text-sky-950 dark:text-sky-100';
+      if (appt.created_by === 'OptiGrid WhatsApp' && appt.status === 'bevestigd') return 'border-dashed border-emerald-500 bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100';
       return 'border-dashed border-amber-500 bg-amber-50/90 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100';
     }
     if (appt.status === 'bevestigd') {
@@ -373,7 +375,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             {formatTimeBE(appt.start_iso)}–{formatTimeBE(appt.end_iso)}
           </span>
           <span className="text-[10px] font-semibold uppercase tracking-wide opacity-80">
-            {appt.is_simulation ? 'Simulatie' : appt.status}
+            {appt.created_by === 'OptiGrid WhatsApp' ? (appt.status === 'gereserveerd' ? 'Testreservering' : 'Testafspraak') : appt.is_simulation ? 'Simulatie' : appt.status}
           </span>
         </div>
         <div className="font-semibold truncate mt-0.5">{appt.title}</div>
@@ -712,7 +714,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 {selectedAppt.technician_ids.map((id) => technicians.find((t) => t.id === id)?.name || 'Onbekend').join(', ')}
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-300">
-                <strong>Status:</strong> {selectedAppt.is_simulation ? 'Voorlopige simulatie' : selectedAppt.status}
+                <strong>Status:</strong> {selectedAppt.created_by === 'OptiGrid WhatsApp' ? `${selectedAppt.status === 'gereserveerd' ? 'Tijdelijke testreservering' : 'Bevestigde testafspraak'} · geen klantafspraak` : selectedAppt.is_simulation ? 'Voorlopige simulatie' : selectedAppt.status}
               </div>
               {selectedAppt.notes && (
                 <div className="text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-[#0B1220] rounded-lg p-2.5">

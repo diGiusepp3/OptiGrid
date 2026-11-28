@@ -93,7 +93,9 @@ export function getCodexServerAuthStatus(): {
   const authJsonPath = path.join(codexHome, 'auth.json');
   const hasAuthFile = fs.existsSync(authJsonPath);
   const { bin, found } = resolveCodexBinary();
-  const model = (process.env.CODEX_MODEL || '').trim() || 'standaard (Codex CLI)';
+  const model = hasApiKey
+    ? `OpenAI API (${(process.env.OPENAI_API_MODEL || 'gpt-4.1-mini').trim()})`
+    : (process.env.CODEX_MODEL || '').trim() || 'standaard (Codex CLI)';
 
   if (hasApiKey) {
     return {
@@ -188,7 +190,7 @@ async function runLocalModelSingleShot(params: {
   schema: Record<string, unknown>;
   images?: { mimeType: string; base64: string }[];
   timeoutMs?: number;
-}): Promise<{ data: any; inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean }> {
+}): Promise<{ data: any; inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean; sourceType: ResultSourceType }> {
   const rawUrl = (process.env.LOCAL_MODEL_URL || '').trim();
   if (!rawUrl) {
     throw new Error('LOCAL_MODEL_URL is niet ingesteld.');
@@ -204,7 +206,7 @@ async function runLocalModelSingleShot(params: {
     },
   ];
 
-  for (const img of (params.images || []).slice(0, 6)) {
+  for (const img of (params.images || []).slice(0, 12)) {
     contentParts.push({
       type: 'image_url',
       image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
@@ -251,6 +253,71 @@ async function runLocalModelSingleShot(params: {
       outputTokens,
       modelLabel: `lokaal (${modelName})`,
       isLocal: true,
+      sourceType: 'lokale_kennis',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runOpenAIResponsesSingleShot(params: {
+  prompt: string;
+  schema: Record<string, unknown>;
+  images?: { mimeType: string; base64: string }[];
+  timeoutMs?: number;
+}): Promise<{ data: any; inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean; sourceType: ResultSourceType }> {
+  const apiKey = (process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_OPENAI_API_KEY') throw new Error('OpenAI API-sleutel ontbreekt.');
+  const model = (process.env.OPENAI_API_MODEL || 'gpt-4.1-mini').trim();
+  const content: Array<Record<string, unknown>> = [{ type: 'input_text', text: params.prompt }];
+  for (const image of params.images || []) {
+    content.push({
+      type: 'input_image',
+      image_url: `data:${image.mimeType};base64,${image.base64}`,
+    });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 90_000);
+  try {
+    const response = await fetch('https://api.openai.com/v1/responses', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        input: [{ role: 'user', content }],
+        text: {
+          format: {
+            type: 'json_schema',
+            name: 'optigrid_analysis',
+            strict: true,
+            schema: params.schema,
+          },
+        },
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      throw new Error(`OpenAI Responses API gaf status ${response.status}: ${detail.slice(0, 400)}`);
+    }
+    const payload = await response.json() as any;
+    const text = Array.isArray(payload.output)
+      ? payload.output.flatMap((item: any) => Array.isArray(item.content) ? item.content : [])
+        .filter((item: any) => item.type === 'output_text')
+        .map((item: any) => String(item.text || ''))
+        .join('\n')
+      : '';
+    if (!text.trim()) throw new Error('OpenAI Responses API gaf geen gestructureerde uitvoer terug.');
+    return {
+      data: extractJsonObject(text),
+      inputTokens: Number(payload.usage?.input_tokens || Math.ceil(params.prompt.length / 4)),
+      outputTokens: Number(payload.usage?.output_tokens || Math.ceil(text.length / 4)),
+      modelLabel: `OpenAI API (${model})`,
+      isLocal: false,
+      sourceType: 'openai_api',
     };
   } finally {
     clearTimeout(timer);
@@ -262,11 +329,15 @@ async function runCodexSingleShot(params: {
   schema: Record<string, unknown>;
   images?: { mimeType: string; base64: string }[];
   timeoutMs?: number;
-}): Promise<{ data: any; inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean }> {
+}): Promise<{ data: any; inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean; sourceType: ResultSourceType }> {
   const apiKey = (process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY || '').trim();
   const authStatus = getCodexServerAuthStatus();
   const hasCodexAuth = authStatus.configured;
   const hasLocalModel = Boolean((process.env.LOCAL_MODEL_URL || '').trim());
+
+  if (apiKey && apiKey !== 'MY_OPENAI_API_KEY') {
+    return runOpenAIResponsesSingleShot(params);
+  }
 
   if (!hasCodexAuth && hasLocalModel) {
     return runLocalModelSingleShot(params);
@@ -293,7 +364,7 @@ async function runCodexSingleShot(params: {
       'image/gif': 'gif',
     };
 
-    (params.images || []).slice(0, 6).forEach((img, idx) => {
+    (params.images || []).slice(0, 12).forEach((img, idx) => {
       const ext = extMap[img.mimeType.toLowerCase()] || 'jpg';
       const imgPath = assertInsideDir(tmpDir, path.join(tmpDir, `photo_${idx}.${ext}`));
       fs.writeFileSync(imgPath, Buffer.from(img.base64, 'base64'));
@@ -419,6 +490,7 @@ async function runCodexSingleShot(params: {
       outputTokens,
       modelLabel: configuredModel ? `codex-cli (${configuredModel})` : 'codex-cli',
       isLocal: false,
+      sourceType: 'codex_cli',
     };
   } finally {
     try {
@@ -624,7 +696,7 @@ GELEERDE KENNIS: ${JSON.stringify(knowledge.slice(0, 20))}
 REGELS: ${JSON.stringify(rules.map((r) => ({ key: r.rule_key, waarde: r.value_json })))}
 TECHNIEKERS: ${JSON.stringify(techSummary.slice(0, 15))}`;
 
-  const { data: parsed, inputTokens, outputTokens, modelLabel, isLocal } = await runCodexSingleShot({
+  const { data: parsed, inputTokens, outputTokens, modelLabel, isLocal, sourceType } = await runCodexSingleShot({
     prompt,
     schema: JOB_ANALYSIS_SCHEMA,
     images: attachedImages,
@@ -665,7 +737,7 @@ TECHNIEKERS: ${JSON.stringify(techSummary.slice(0, 15))}`;
             : 'opdracht',
         }))
       : [],
-    source_type: 'codex_cli',
+    source_type: sourceType,
     analyzed_at: nowIso(),
   };
 
@@ -674,9 +746,11 @@ TECHNIEKERS: ${JSON.stringify(techSummary.slice(0, 15))}`;
     jobId: params.jobId,
     operation: isLocal
       ? `Lokaal model multimodale analyse (${photos.length} foto's)`
-      : `Codex CLI multimodale analyse (${photos.length} foto's)`,
+      : sourceType === 'openai_api'
+        ? `OpenAI API multimodale analyse (${photos.length} foto's)`
+        : `Codex CLI multimodale analyse (${photos.length} foto's)`,
     model: modelLabel,
-    sourceType: 'codex_cli',
+    sourceType,
     inputTokens,
     outputTokens,
     cached: false,
@@ -689,7 +763,7 @@ TECHNIEKERS: ${JSON.stringify(techSummary.slice(0, 15))}`;
     VALUES (?, ?, 'job_vision_analysis', ?, ?, ?, 0, ?)
   `).run(uid('cache'), params.companyId, contentHash, modelLabel, JSON.stringify(analysis), nowIso());
 
-  return { analysis, cached: false, sourceType: 'codex_cli' };
+  return { analysis, cached: false, sourceType };
 }
 
 const DEVICE_EXTRACT_SCHEMA: Record<string, unknown> = {
@@ -860,4 +934,86 @@ VOORBEELDRIJEN: ${JSON.stringify(params.sampleRows.slice(0, 3))}`;
     }
   }
   return out;
+}
+
+export type WhatsAppIntent = {
+  intent: 'choose_option' | 'request_alternative' | 'technical_question' | 'agree' | 'reject' | 'other';
+  selected_date: string;
+  customer_preference: string;
+  knowledge_ids: string[];
+  response_text: string;
+  confidence: number;
+  requires_handoff: boolean;
+};
+
+export async function interpretWhatsAppMessageWithCodex(params: {
+  companyId: string;
+  jobId: string;
+  message: string;
+  jobSummary: string;
+  options: { id: string; start_iso: string; end_iso: string }[];
+  knowledge: { id: string; title: string; answer_text: string }[];
+}): Promise<WhatsAppIntent> {
+  const startMs = Date.now();
+  const schema: Record<string, unknown> = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      intent: { type: 'string', enum: ['choose_option', 'request_alternative', 'technical_question', 'agree', 'reject', 'other'] },
+      selected_date: { type: 'string' },
+      customer_preference: { type: 'string' },
+      knowledge_ids: { type: 'array', items: { type: 'string' } },
+      response_text: { type: 'string' },
+      confidence: { type: 'number', minimum: 0, maximum: 1 },
+      requires_handoff: { type: 'boolean' },
+    },
+    required: ['intent', 'selected_date', 'customer_preference', 'knowledge_ids', 'response_text', 'confidence', 'requires_handoff'],
+  };
+  const prompt = `Interpreteer het bericht van een klant in een strikt testgesprek voor HVAC-planning. Geef geen planning of technische feiten die niet in de gegevens staan.
+
+Regels:
+- Kies een datum alleen als de klant één van de werkelijk aangeboden opties duidelijk kiest.
+- Een losse datum buiten de opties is een verzoek om een alternatief; keur die datum niet goed.
+- Bij een technische vraag mag response_text alleen informatie uit de opgegeven kennisitems parafraseren. Vermeld de bijbehorende kennisitem-id's. Als de kennis niet volstaat, laat response_text leeg en zet requires_handoff true.
+- Bij onduidelijke intentie: requires_handoff true.
+- Houd response_text kort en in het Nederlands.
+- Stuur geen bevestiging; de server controleert beschikbaarheid en maakt de afspraak.
+
+OPDRACHT: ${params.jobSummary}
+AANGEBODEN OPTIES: ${JSON.stringify(params.options)}
+GEVALIDEERDE KENNIS: ${JSON.stringify(params.knowledge)}
+KLANTBERICHT: ${params.message}`;
+
+  const { data, inputTokens, outputTokens, modelLabel, isLocal } = await runCodexSingleShot({ prompt, schema, timeoutMs: 45_000 });
+  const validKnowledge = new Set(params.knowledge.map((item) => item.id));
+  const knowledgeIds = Array.isArray(data?.knowledge_ids)
+    ? data.knowledge_ids.map((id: unknown) => String(id)).filter((id: string) => validKnowledge.has(id))
+    : [];
+  const requiresHandoff = Boolean(data?.requires_handoff)
+    || (data?.intent === 'technical_question' && (!String(data?.response_text || '').trim() || knowledgeIds.length === 0));
+
+  await logUsage({
+    companyId: params.companyId,
+    jobId: params.jobId,
+    operation: 'WhatsApp-testbericht interpreteren',
+    model: modelLabel,
+    sourceType: 'codex_cli',
+    inputTokens,
+    outputTokens,
+    cached: false,
+    isLocal,
+    durationMs: Date.now() - startMs,
+  });
+
+  return {
+    intent: ['choose_option', 'request_alternative', 'technical_question', 'agree', 'reject', 'other'].includes(data?.intent)
+      ? data.intent
+      : 'other',
+    selected_date: String(data?.selected_date || ''),
+    customer_preference: String(data?.customer_preference || ''),
+    knowledge_ids: knowledgeIds,
+    response_text: requiresHandoff ? '' : String(data?.response_text || ''),
+    confidence: Math.max(0, Math.min(1, Number(data?.confidence) || 0)),
+    requires_handoff: requiresHandoff,
+  };
 }

@@ -5,6 +5,7 @@ export type ResultSourceType =
   | 'gevalideerde_analyse'
   | 'deterministische_regels'
   | 'codex_cli'
+  | 'openai_api'
   | 'handmatige_invoer'
   | 'csv_import'
   | 'excel_import'

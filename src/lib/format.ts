@@ -63,6 +63,7 @@ export const SOURCE_LABELS: Record<ResultSourceType, string> = {
   gevalideerde_analyse: 'Eerdere gevalideerde analyse',
   deterministische_regels: 'Deterministische regels',
   codex_cli: 'Codex CLI',
+  openai_api: 'OpenAI API',
   handmatige_invoer: 'Handmatige invoer van expert',
   csv_import: 'CSV-import',
   excel_import: 'Excel-import',

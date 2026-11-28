@@ -13,6 +13,7 @@ import {
   HelpCircle,
   LayoutDashboard,
   Moon,
+  MessageCircle,
   Plug,
   ShieldCheck,
   Sliders,
@@ -44,6 +45,7 @@ export type NavRoute =
   | 'gereedschappen'
   | 'technische-kennis'
   | 'optigrid-live'
+  | 'whatsapp'
   | 'ai-vragen'
   | 'zelflerend-systeem'
   | 'bedrijven'
@@ -117,6 +119,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       title: 'Intelligentie',
       items: [
         { id: 'optigrid-live', label: 'OptiGrid Live', icon: Activity },
+        { id: 'whatsapp', label: 'WhatsApp Connect', icon: MessageCircle },
         { id: 'ai-vragen', label: 'AI Vragen', icon: HelpCircle, badgeCount: openQuestionsCount },
         { id: 'zelflerend-systeem', label: 'Zelflerend systeem', icon: Bot },
       ],

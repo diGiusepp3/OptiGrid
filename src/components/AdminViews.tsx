@@ -521,8 +521,8 @@ export const AISettingsView: React.FC<{ companyId: string }> = ({ companyId }) =
             <div className="font-mono font-bold text-sm text-[#0B1220] dark:text-[#F0F5F9]">
               {adapters?.local_model?.configured
                 ? `Lokaal model (${adapters.local_model.model})`
-                : adapters?.codex_cli?.configured
-                  ? `Codex CLI (${adapters.codex_cli.model})`
+              : adapters?.codex_cli?.configured
+                  ? `${adapters.codex_cli.auth_method === 'api_key' ? 'OpenAI API' : 'Codex CLI'} (${adapters.codex_cli.model})`
                   : 'Codex CLI (wacht op server-login)'}
             </div>
             <div className="text-slate-400">

@@ -35,6 +35,43 @@ export type AuthSession = {
   company: Company | null;
 };
 
+export type WhatsAppConnection = {
+  state: 'not_connected' | 'connecting' | 'waiting_for_qr' | 'connected' | 'stopped' | 'error';
+  detail: string;
+  qr_data_url: string | null;
+  planner_number: string;
+  client_number: string;
+  connected_number: string | null;
+  allowed_numbers: string[];
+  conversation: {
+    selected_job_id: string | null;
+    automatic: boolean;
+    manual_handoff: boolean;
+    phase: 'idle' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
+    resume_phase: 'awaiting_date' | 'awaiting_confirmation' | null;
+    options: { appointment_id: string; start_iso: string; end_iso: string }[];
+    selected_option_id: string | null;
+    processed_message_ids: string[];
+    customer_preference: string;
+  };
+};
+export type WhatsAppTestJob = {
+  id: string;
+  reference_code: string;
+  description: string;
+  city: string;
+  products: { name?: string }[];
+  planning_status: string;
+};
+export type WhatsAppMessage = {
+  id: string;
+  channel: 'whatsapp';
+  sender: string;
+  message: string;
+  direction: 'inkomend' | 'uitgaand';
+  created_at: string;
+};
+
 async function req<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
@@ -285,4 +322,14 @@ export const api = {
 
   getActivityLogs: (companyId: string) => req<ActivityLog[]>(`/api/activity-logs?companyId=${encodeURIComponent(companyId)}`),
   getAdaptersStatus: () => req<Record<string, any>>('/api/adapters/status'),
+  getWhatsAppStatus: (companyId: string) => req<WhatsAppConnection>(`/api/whatsapp/status?companyId=${encodeURIComponent(companyId)}`),
+  getWhatsAppTestJobs: (companyId: string) => req<WhatsAppTestJob[]>(`/api/whatsapp/test-jobs?companyId=${encodeURIComponent(companyId)}`),
+  connectWhatsApp: (company_id: string) => req<WhatsAppConnection>('/api/whatsapp/connect', { method: 'POST', body: JSON.stringify({ company_id }) }),
+  disconnectWhatsApp: (company_id: string) => req<WhatsAppConnection>('/api/whatsapp/disconnect', { method: 'POST', body: JSON.stringify({ company_id }) }),
+  selectWhatsAppTestJob: (company_id: string, job_id: string) => req<{ ok: boolean }>('/api/whatsapp/select-job', { method: 'POST', body: JSON.stringify({ company_id, job_id }) }),
+  getWhatsAppMessages: (companyId: string, jobId: string) => req<WhatsAppMessage[]>(`/api/whatsapp/messages?companyId=${encodeURIComponent(companyId)}&jobId=${encodeURIComponent(jobId)}`),
+  sendWhatsAppMessage: (company_id: string, job_id: string, message: string) => req<WhatsAppMessage>('/api/whatsapp/send', { method: 'POST', body: JSON.stringify({ company_id, job_id, message }) }),
+  startWhatsAppAutomation: (company_id: string, job_id: string) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/automation/start', { method: 'POST', body: JSON.stringify({ company_id, job_id }) }),
+  stopWhatsAppAutomation: (company_id: string) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/automation/stop', { method: 'POST', body: JSON.stringify({ company_id }) }),
+  setWhatsAppHandoff: (company_id: string, active: boolean) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/handoff', { method: 'POST', body: JSON.stringify({ company_id, active }) }),
 };

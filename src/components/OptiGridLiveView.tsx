@@ -27,6 +27,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { api, type WhatsAppMessage } from '../lib/api';
 import { formatDateBE, formatDuration, formatTimeBE, SOURCE_LABELS } from '../lib/format';
 import type {
   Appointment,
@@ -40,6 +41,7 @@ import type {
 } from '../types';
 
 interface OptiGridLiveViewProps {
+  companyId: string;
   jobs: Job[];
   technicians: Technician[];
   warehouses: Warehouse[];
@@ -143,6 +145,7 @@ const NODE_TYPES = {
 };
 
 export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
+  companyId,
   jobs,
   technicians,
   warehouses,
@@ -171,6 +174,18 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const [replayIndex, setReplayIndex] = useState<number | null>(null);
   const [replayPlaying, setReplayPlaying] = useState(false);
   const [replaySpeed, setReplaySpeed] = useState<number>(1);
+  const [whatsAppMessages, setWhatsAppMessages] = useState<WhatsAppMessage[]>([]);
+
+  useEffect(() => {
+    if (!companyId || !selectedJobId) { setWhatsAppMessages([]); return; }
+    let active = true;
+    const loadMessages = () => api.getWhatsAppMessages(companyId, selectedJobId)
+      .then((items) => { if (active) setWhatsAppMessages(items); })
+      .catch(() => { if (active) setWhatsAppMessages([]); });
+    void loadMessages();
+    const timer = window.setInterval(loadMessages, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [companyId, selectedJobId]);
 
   const activeRun = useMemo(() => {
     if (activeRunId) return runs.find((r) => r.id === activeRunId) || runs[0] || null;
@@ -673,7 +688,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                                 : 'text-amber-600 dark:text-amber-400'
                           }`}
                         >
-                          {appt.is_simulation ? 'Simulatie (voorstel)' : appt.status.charAt(0).toUpperCase() + appt.status.slice(1)}
+                          {appt.created_by === 'OptiGrid WhatsApp' ? (appt.status === 'gereserveerd' ? 'TESTRESERVERING' : appt.status === 'bevestigd' ? 'TESTAFSPRAAK · geen klantafspraak' : 'TESTVOORSTEL') : appt.is_simulation ? 'Simulatie (voorstel)' : appt.status.charAt(0).toUpperCase() + appt.status.slice(1)}
                         </span>
                       </div>
 
@@ -873,6 +888,15 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                   ))}
                 </div>
               )}
+            </div>
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">WhatsApp-conversatie · live</div>
+              {!whatsAppMessages.length ? <div className="text-xs text-slate-400">Geen opgeslagen WhatsApp-berichten voor deze opdracht.</div> : <div className="space-y-1.5">
+                {whatsAppMessages.map((message) => <div key={message.id} className="rounded bg-slate-50 px-2.5 py-1.5 dark:bg-[#111C30]">
+                  <div className="flex items-center justify-between text-[10px] text-slate-400"><span>{message.direction === 'uitgaand' ? 'OptiGrid → klant' : `${message.sender} → OptiGrid`}</span><span>{formatTimeBE(message.created_at)}</span></div>
+                  <div className="mt-0.5 whitespace-pre-wrap break-words font-sans text-[11px] text-slate-700 dark:text-slate-200">{message.message}</div>
+                </div>)}
+              </div>}
             </div>
           </div>
         </div>

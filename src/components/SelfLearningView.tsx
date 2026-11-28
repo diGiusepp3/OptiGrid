@@ -53,11 +53,11 @@ export const SelfLearningView: React.FC<SelfLearningViewProps> = ({ companyId })
         </div>
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-5">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Codex CLI / lokaal model vs cache</span>
+          <span>Externe AI vs lokale kennis en cache</span>
             <Layers className="w-4 h-4 text-[#36D9AE]" />
           </div>
           <div className="mt-2 font-display text-2xl font-bold tabular-nums text-[#0B1220] dark:text-[#F0F5F9]">
-            {metrics?.by_source?.codex_cli ?? 0} /{' '}
+            {(metrics?.by_source?.codex_cli ?? 0) + (metrics?.by_source?.openai_api ?? 0)} /{' '}
             {(metrics?.by_source?.lokale_kennis ?? 0) +
               (metrics?.by_source?.gevalideerde_analyse ?? 0) +
               (metrics?.by_source?.deterministische_regels ?? 0)}
@@ -73,7 +73,8 @@ export const SelfLearningView: React.FC<SelfLearningViewProps> = ({ companyId })
             ['lokale_kennis', 'Lokale kennis'],
             ['gevalideerde_analyse', 'Eerdere gevalideerde analyse'],
             ['deterministische_regels', 'Deterministische regels'],
-            ['codex_cli', 'Codex CLI / Lokaal model'],
+            ['codex_cli', 'Codex CLI'],
+            ['openai_api', 'OpenAI API'],
             ['handmatige_invoer', 'Handmatige invoer'],
           ].map(([k, label]) => (
             <div key={k} className="rounded-lg bg-slate-50 dark:bg-[#0B1220] border border-slate-100 dark:border-slate-800 p-3">

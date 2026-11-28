@@ -213,3 +213,15 @@ test('honors technician unavailability and business team-size rules', () => {
   assert.equal(solo.createdAppointments[0]?.technician_ids.length, 1);
   assert.equal(solo.createdAppointments[0]?.team_id, null);
 });
+
+test('applies stored WhatsApp customer weekday and time preferences to real slot search', () => {
+  const result = new DeterministicConstraintScheduler().solveJobPlanning(makeInput({
+    targetStartDate: '2030-01-02',
+    job: { ...makeInput().job, customer_preferences: 'WhatsApp-test: bij voorkeur vrijdag na 10u' },
+  }));
+  assert.equal(result.run.status, 'voltooid');
+  assert.equal(result.createdAppointments[0]?.start_iso.startsWith('2030-01-04T12:30:00'), true);
+  const availabilityEvent = result.run.events.find((event) => event.step_id === 'beschikbaarheid_controleren');
+  assert.match(availabilityEvent?.message || '', /Klantvoorkeur toegepast: voorkeursdagen vr/);
+  assert.match(availabilityEvent?.message || '', /12:30, 13:00/);
+});

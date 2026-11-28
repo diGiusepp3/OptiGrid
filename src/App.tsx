@@ -18,6 +18,7 @@ import { KnowledgeBasesView, type KnowledgeSection } from './components/Knowledg
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { OptiGridLiveView } from './components/OptiGridLiveView';
 import { SelfLearningView } from './components/SelfLearningView';
+import { WhatsAppConnectView } from './components/WhatsAppConnectView';
 import { Sidebar, type NavRoute } from './components/Sidebar';
 import { ChangePasswordScreen, LoginScreen } from './components/AuthGate';
 import { api, type AuthSession } from './lib/api';
@@ -156,6 +157,27 @@ export default function App() {
     }
   }, [activeCompanyId, refreshCompanyData]);
 
+  useEffect(() => {
+    if (route !== 'optigrid-live' || !activeCompanyId) return;
+    let active = true;
+    const refreshLiveData = async () => {
+      try {
+        const [nextJobs, nextAppointments, nextRuns] = await Promise.all([
+          api.getJobs(activeCompanyId),
+          api.getAppointments(activeCompanyId),
+          api.getPlanningRuns(activeCompanyId),
+        ]);
+        if (active) {
+          setJobs(nextJobs);
+          setAppointments(nextAppointments);
+          setRuns(nextRuns);
+        }
+      } catch { /* Keep the last observed Live snapshot if a poll fails. */ }
+    };
+    const timer = window.setInterval(() => void refreshLiveData(), 2500);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [activeCompanyId, route]);
+
   const handleRunPlanning = async (jobId?: string, simulationMode = false, targetStartDate?: string) => {
     if (!activeCompanyId) return;
     setPlanningRunning(true);
@@ -240,6 +262,7 @@ export default function App() {
     gereedschappen: 'Gereedschappen',
     'technische-kennis': 'Technische kennis',
     'optigrid-live': 'OptiGrid Live',
+    whatsapp: 'WhatsApp Connect',
     'ai-vragen': 'AI Vragen',
     'zelflerend-systeem': 'Zelflerend systeem',
     bedrijven: 'Bedrijven',
@@ -346,6 +369,7 @@ export default function App() {
 
           {route === 'optigrid-live' && (
             <OptiGridLiveView
+              companyId={activeCompanyId}
               jobs={jobs}
               technicians={technicians}
               warehouses={warehouses}
@@ -366,6 +390,12 @@ export default function App() {
               running={planningRunning}
             />
           )}
+
+          {route === 'whatsapp' && <WhatsAppConnectView
+            companyId={activeCompanyId}
+            onDataChanged={refreshCompanyData}
+            onOpenLive={() => { setActiveRunId(null); setRoute('optigrid-live'); }}
+          />}
 
           {route === 'kalender' && (
             <CalendarView

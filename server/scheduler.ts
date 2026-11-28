@@ -617,6 +617,51 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       }
     }
 
+    const whatsappPreferences = String(job.customer_preferences || '')
+      .split('\n')
+      .filter((line) => /^\s*whatsapp-test\s*:/i.test(line))
+      .map((line) => line.replace(/^\s*whatsapp-test\s*:/i, '').trim().toLowerCase())
+      .join(' ');
+    const weekdayCodes: Record<string, string> = { maandag: 'ma', dinsdag: 'di', woensdag: 'wo', donderdag: 'do', vrijdag: 'vr', zaterdag: 'za', zondag: 'zo' };
+    const requiredWeekdays = new Set<string>();
+    const excludedWeekdays = new Set<string>();
+    for (const [word, code] of Object.entries(weekdayCodes)) {
+      const idx = whatsappPreferences.indexOf(word);
+      if (idx < 0) continue;
+      if (/\b(geen|niet|behalve|uitgezonderd)\s+(?:op\s+)?$/.test(whatsappPreferences.slice(Math.max(0, idx - 22), idx))) excludedWeekdays.add(code);
+      else requiredWeekdays.add(code);
+    }
+    if (requiredWeekdays.size) {
+      for (let index = candidateDays.length - 1; index >= 0; index--) {
+        if (!requiredWeekdays.has(getDayKey(new Date(`${candidateDays[index]}T12:00:00`)))) candidateDays.splice(index, 1);
+      }
+    }
+    if (excludedWeekdays.size) {
+      for (let index = candidateDays.length - 1; index >= 0; index--) {
+        if (excludedWeekdays.has(getDayKey(new Date(`${candidateDays[index]}T12:00:00`)))) candidateDays.splice(index, 1);
+      }
+    }
+    const candidateStartTimes = [480, 510, 750, 780].filter((startMin) => {
+      if (/\b(voormiddag|ochtend|voor de middag)\b/.test(whatsappPreferences) && startMin >= 720) return false;
+      if (/\b(namiddag|na de middag)\b/.test(whatsappPreferences) && startMin < 720) return false;
+      const minMatch = whatsappPreferences.match(/\b(?:na|vanaf)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(?:u|uur)?\b/);
+      if (minMatch) {
+        const min = Number(minMatch[1]) * 60 + Number(minMatch[2] || 0);
+        if (startMin < min) return false;
+      }
+      const maxMatch = whatsappPreferences.match(/\b(?:voor|uiterlijk)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(?:u|uur)?\b/);
+      if (maxMatch) {
+        const max = Number(maxMatch[1]) * 60 + Number(maxMatch[2] || 0);
+        if (startMin > max) return false;
+      }
+      return true;
+    });
+    const appliedPreferenceDetails = [
+      requiredWeekdays.size ? `voorkeursdagen ${Array.from(requiredWeekdays).join(', ')}` : '',
+      excludedWeekdays.size ? `uitgesloten dagen ${Array.from(excludedWeekdays).join(', ')}` : '',
+      candidateStartTimes.length < 4 ? `voorkeurstijden ${candidateStartTimes.map((minutes) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`).join(', ') || 'geen passende starttijd'}` : '',
+    ].filter(Boolean).join('; ');
+
     const preventOverlap = Boolean(getRuleValue(input.rules, 'prevent_double_booking', true));
 
     const isTechAvailableOnSlot = (tech: Technician, dateYmd: string, startMin: number, endMin: number): { ok: boolean; reason?: string } => {
@@ -651,7 +696,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     setStep(
       'beschikbaarheid_controleren',
       'voltooid',
-      `Beschikbaarheid en conflicten gecontroleerd voor ${candidateDays.length} werkdagen (${candidateDays[0]} t.e.m. ${candidateDays[candidateDays.length - 1]}).`,
+      `Beschikbaarheid en conflicten gecontroleerd voor ${candidateDays.length} werkdagen (${candidateDays[0] || 'geen passende datum'} t.e.m. ${candidateDays[candidateDays.length - 1] || 'geen passende datum'}).${appliedPreferenceDetails ? ` Klantvoorkeur toegepast: ${appliedPreferenceDetails}.` : ''}`,
       'deterministische_regels'
     );
 
@@ -820,7 +865,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       for (let dIdx = 0; dIdx < candidateDays.length; dIdx++) {
         const ymd = candidateDays[dIdx];
         // Test candidate start times: 08:00, 08:30, 12:30, 13:00
-        for (const startMin of [480, 510, 750, 780]) {
+        for (const startMin of candidateStartTimes) {
           const endMin = startMin + durationMins;
           const allOk = members.every((m) => isTechAvailableOnSlot(m, ymd, startMin, endMin).ok);
           if (allOk) {
