@@ -384,6 +384,23 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
     return saved ? activeRun.proposals : [];
   }, [activeRun, replayIndex, visibleEvents]);
 
+  const candidateSummary = useMemo(() => {
+    if (!activeRun || !candidatesVisible) return { total: 0, eligible: 0, excluded: 0 };
+    const eligible = activeRun.candidates.filter((candidate) => candidate.eligible).length;
+    return {
+      total: activeRun.candidates.length,
+      eligible,
+      excluded: activeRun.candidates.length - eligible,
+    };
+  }, [activeRun, candidatesVisible]);
+
+  const selectedProposal = proposalsVisible.find((proposal) =>
+    proposal.technician_ids.length > 0 || proposal.status === 'gereserveerd' || proposal.status === 'bevestigd'
+  ) || proposalsVisible[0] || null;
+  const selectedTeam = activeRun?.team_combinations.find((team) => team.selected) || null;
+  const selectedCandidate = activeRun?.candidates.find((candidate) => candidate.selected && candidate.eligible) || null;
+  const selectedChecks = selectedCandidate?.checks.filter((check) => check.passed === true).slice(0, 3) || [];
+
   const selectedNode = displayedSteps.find((s) => s.id === selectedNodeId) || null;
   const centerPct = 100 - leftPct - rightPct;
 
@@ -528,6 +545,24 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         </div>
       )}
 
+      {activeRun && (
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-slate-200 bg-white px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-[#0B1220]" aria-label="Samenvatting planningsrun">
+          <div className="font-semibold text-[#0B1220] dark:text-[#F0F5F9]">
+            Run: <span className={activeRun.status === 'voltooid' ? 'text-emerald-600 dark:text-[#36D9AE]' : activeRun.status === 'wacht_op_info' ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'}>{activeRun.status.replaceAll('_', ' ')}</span>
+          </div>
+          <div className="text-slate-600 dark:text-slate-300">Techniekers: <strong>{candidateSummary.total}</strong></div>
+          <div className="text-emerald-700 dark:text-emerald-300">Geschikt: <strong>{candidateSummary.eligible}</strong></div>
+          <div className="text-rose-700 dark:text-rose-300">Uitgesloten: <strong>{candidateSummary.excluded}</strong></div>
+          <div className="text-slate-600 dark:text-slate-300">Voorstellen: <strong>{proposalsVisible.length}</strong></div>
+          {activeRun.status === 'wacht_op_info' && (
+            <button type="button" onClick={onOpenQuestions} className="ml-auto rounded-md bg-amber-100 px-3 py-1.5 font-bold text-amber-900 hover:bg-amber-200 dark:bg-amber-900/50 dark:text-amber-100 dark:hover:bg-amber-900">
+              Bekijk ontbrekende informatie en beantwoord AI-vragen
+            </button>
+          )}
+          {running && <span className="ml-auto inline-flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-200"><Sparkles className="h-3.5 w-3.5 animate-pulse" />Planning wordt berekend</span>}
+        </div>
+      )}
+
       {/* 3 Resizable Panels */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* LEFT PANEL: REACT FLOW LIVE WORKFLOW */}
@@ -617,6 +652,17 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                   </button>
                 )}
               </div>
+            )}
+
+            {activeRun && selectionKnown && selectedProposal && (
+              <section className="rounded-xl border border-[#36D9AE]/50 bg-emerald-50/60 p-3.5 text-xs dark:bg-[#36D9AE]/10" aria-label="Waarom deze planning">
+                <h3 className="font-bold text-[#0B1220] dark:text-[#F0F5F9]">Waarom deze planning?</h3>
+                <p className="mt-1 font-semibold text-slate-800 dark:text-slate-100">{selectedTeam?.label || selectedCandidate?.technician_name || selectedProposal.technician_ids.map((id) => technicians.find((technician) => technician.id === id)?.name || 'Technieker').join(' + ') || 'Team niet beschikbaar in run'}</p>
+                <p className="mt-0.5 text-slate-600 dark:text-slate-300">{formatDateBE(selectedProposal.start_iso)} · {formatTimeBE(selectedProposal.start_iso)}–{formatTimeBE(selectedProposal.end_iso)} · Magazijn {selectedTeam?.warehouse_name || warehouses.find((warehouse) => warehouse.id === selectedProposal.warehouse_id)?.name || 'niet opgegeven'}</p>
+                {selectedChecks.length > 0 && <ul className="mt-2 space-y-1 text-slate-700 dark:text-slate-200">{selectedChecks.map((check, index) => <li key={`${check.rule}-${index}`} className="flex gap-1.5"><CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-300" /><span><strong>{check.rule}:</strong> {check.detail}</span></li>)}</ul>}
+                {selectedProposal.assumptions.length > 0 && <p className="mt-2 rounded-md bg-amber-100/80 px-2.5 py-1.5 text-amber-900 dark:bg-amber-950/40 dark:text-amber-100"><strong>Aannames:</strong> {selectedProposal.assumptions.join(' · ')}</p>}
+                <p className="mt-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">{selectedProposal.created_by === 'OptiGrid WhatsApp' ? (selectedProposal.status === 'gereserveerd' ? 'Tijdelijke WhatsApp-testreservering' : selectedProposal.status === 'bevestigd' ? 'WhatsApp-testafspraak; geen echte klantafspraak' : 'WhatsApp-testvoorstel') : selectedProposal.is_simulation ? 'Simulatievoorstel' : 'Planningsvoorstel'} · {selectedProposal.status}</p>
+              </section>
             )}
 
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-3">
