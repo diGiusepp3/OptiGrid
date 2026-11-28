@@ -108,3 +108,11 @@
 - De twee `AGENDA-BESCHIKBAARHEDEN SERVICE TECHNIEKERS`-werkboeken bevatten roostergegevens tot december 2026. `Installatieplanning 2027.xlsx` bevat teamplanning door maart/april 2027. De 50 bestaande OptiGrid-techniekers zijn expliciet fictieve profielen; hun namen/teamindeling komen niet overeen met de echte namen en ploegindeling in de planningsbestanden.
 - Blokker: de toekomstige roosterbron kan niet betrouwbaar aan de huidige technieker-ID's worden gekoppeld zonder de keuze om echte rooster-/teamgegevens in FavorCool te importeren of de fictieve testroster te blijven gebruiken met een expliciete startdatum vanaf maart. Er zijn geen willekeurige bezettingen toegevoegd.
 - De verouderde exception `exc_3fe9002f00db` is opgelost met een notitie die de 180-dagen-run en ontbrekende kalenderdekking tot maart vastlegt; de opdracht staat ongepland totdat de roosterbron correct is aangesloten.
+
+### Visuele Jorgo-test — 28 november 2026
+
+- `npm run lint`, `npm test` en `npm run build` zijn uitgevoerd: alle geslaagd; de testsuite bevat 25 passerende tests.
+- Na codewijziging `77da52e` is een productie-browserrun gestart voor `SIM-OFF2521755` met expliciete startdatum 1 maart 2027 en simulatie-/testmarkering. Run `run_3edeabe58049` is voltooid: de actieve engine doorzocht 180 kalenderdagen (1 maart t/m 27 augustus), evalueerde 50 techniekers (34 geschikt, 16 uitgesloten), vormde 25 ploegcombinaties en sloeg één onbevestigd `TESTVOORSTEL` op 1 maart 08:00–14:00 op. De AI was niet nodig: zeven lokale kennisregels werden toegepast, zonder fotoanalyse of externe AI-call.
+- OptiGrid Live toont de echte run-events, kandidaatredenen en de afspraak als `Simulatie (voorstel)`; de status is `voorstel`, niet bevestigd. Er is geen klantbericht verzonden.
+- Screenshotsmap: `Downloads/OptiGrid_Jorgo_Visual_Test_2026-11-28/OptiGrid-Live-SIM-OFF2521755.png`.
+- Beperking voor de demo: de testroster is fictief en de OptiGrid-kalender bevat geen externe FavorCool-reserveringen na 12 december. De run gebruikt daarom expliciet de startdatum 1 maart en test de optimizer met de huidige testkalender; hij bewijst nog geen echte medewerkersbeschikbaarheid in maart.
