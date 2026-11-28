@@ -47,8 +47,9 @@ export type WhatsAppConnection = {
     selected_job_id: string | null;
     automatic: boolean;
     manual_handoff: boolean;
-    phase: 'idle' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
-    resume_phase: 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | null;
+    phone_number_verified: boolean;
+    phase: 'idle' | 'awaiting_phone_confirmation' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | 'confirmed' | 'handoff';
+    resume_phase: 'awaiting_phone_confirmation' | 'awaiting_information' | 'awaiting_date' | 'awaiting_confirmation' | null;
     options: { appointment_id: string; start_iso: string; end_iso: string }[];
     selected_option_id: string | null;
     current_question_id: string | null;
