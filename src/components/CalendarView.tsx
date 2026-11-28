@@ -59,6 +59,18 @@ const NL_MONTHS = [
   'juli', 'augustus', 'september', 'oktober', 'november', 'december',
 ];
 const NL_DAYS_SHORT = ['ma', 'di', 'wo', 'do', 'vr', 'za', 'zo'];
+const TECHNICIAN_COLOR_PALETTE = [
+  '#22C55E', '#3B82F6', '#F59E0B', '#A855F7', '#EF4444', '#06B6D4',
+  '#F97316', '#14B8A6', '#EC4899', '#84CC16', '#6366F1', '#64748B',
+];
+
+function getTechnicianColor(technician?: Technician): string {
+  const savedColor = (technician as (Technician & { calendar_color?: string }) | undefined)?.calendar_color;
+  if (savedColor && /^#[0-9a-f]{6}$/i.test(savedColor)) return savedColor;
+  const key = technician?.id || technician?.name || 'default';
+  const hash = Array.from(key).reduce((value, char) => (value * 31 + char.charCodeAt(0)) >>> 0, 0);
+  return TECHNICIAN_COLOR_PALETTE[hash % TECHNICIAN_COLOR_PALETTE.length];
+}
 
 export const CalendarView: React.FC<CalendarViewProps> = ({
   appointments,
@@ -207,6 +219,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               id: t.id,
               content: t.name,
               subtext: `${whName} · ${t.daily_capacity_hours ?? 8}u/dag`,
+              color: getTechnicianColor(t),
             };
           })
         : teams.map((tm) => ({
@@ -217,6 +230,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 .map((id) => technicians.find((t) => t.id === id)?.name)
                 .filter(Boolean)
                 .join(', ') || 'Geen leden',
+            color: getTechnicianColor(technicians.find((technician) => tm.member_ids.includes(technician.id))),
           }));
 
     if (groupsData.length === 0) {
@@ -248,6 +262,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           start: new Date(appt.start_iso),
           end: new Date(appt.end_iso),
           className: cls,
+          style: `border-left: 5px solid ${getTechnicianColor(technicians.find((technician) => technician.id === appt.technician_ids[0]))}`,
           title: `${appt.title} (${formatTimeBE(appt.start_iso)}–${formatTimeBE(appt.end_iso)})`,
         });
       } else {
@@ -262,6 +277,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           start: new Date(appt.start_iso),
           end: new Date(appt.end_iso),
           className: cls,
+          style: `border-left: 5px solid ${getTechnicianColor(technicians.find((technician) => technician.id === appt.technician_ids[0]))}`,
           title: `${appt.title} (${formatTimeBE(appt.start_iso)}–${formatTimeBE(appt.end_iso)})`,
         });
       }
@@ -306,6 +322,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         const title = document.createElement('div');
         title.className = 'font-semibold text-xs';
         title.textContent = group.content || '';
+        const colorMark = document.createElement('span');
+        colorMark.setAttribute('aria-hidden', 'true');
+        colorMark.style.cssText = `display:inline-block;width:9px;height:9px;border-radius:9999px;background:${group.color || '#64748B'};margin-right:6px;`;
+        title.prepend(colorMark);
         const sub = document.createElement('div');
         sub.className = 'text-[10px] opacity-70';
         sub.textContent = group.subtext || '';
@@ -377,9 +397,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   };
 
   const renderAppointmentChip = (appt: Appointment) => {
-    const techNames = appt.technician_ids
-      .map((id) => technicians.find((t) => t.id === id)?.name || 'Technieker')
-      .join(', ');
+    const assignedTechnicians = appt.technician_ids.map((id) => technicians.find((t) => t.id === id));
+    const techNames = assignedTechnicians.map((technician) => technician?.name || 'Technieker').join(', ');
+    const primaryColor = getTechnicianColor(assignedTechnicians[0]);
 
     return (
       <div
@@ -389,7 +409,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           e.dataTransfer.setData('text/appt-id', appt.id);
         }}
         onClick={() => setSelectedApptId(appt.id)}
-        className={`rounded-lg border p-2 text-xs cursor-grab active:cursor-grabbing transition-all hover:shadow-sm ${statusClasses(appt)}`}
+        className={`rounded-lg border border-l-4 p-2 text-xs cursor-grab active:cursor-grabbing transition-all hover:shadow-sm ${statusClasses(appt)}`}
+        style={{ borderLeftColor: primaryColor }}
       >
         <div className="flex items-center justify-between gap-1">
           <span className="font-mono text-[10px] font-semibold tabular-nums">
@@ -746,7 +767,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-300">
                 <strong>Techniekers:</strong>{' '}
-                {selectedAppt.technician_ids.map((id) => technicians.find((t) => t.id === id)?.name || 'Onbekend').join(', ')}
+                <span className="inline-flex flex-wrap gap-1.5 align-middle">
+                  {selectedAppt.technician_ids.map((id) => {
+                    const technician = technicians.find((t) => t.id === id);
+                    return (
+                      <span key={id} className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
+                        <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: getTechnicianColor(technician) }} />
+                        {technician?.name || 'Onbekend'}
+                      </span>
+                    );
+                  })}
+                </span>
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-300">
                 <strong>Geplande duur:</strong>{' '}
