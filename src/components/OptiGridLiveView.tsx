@@ -545,21 +545,23 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         </div>
       )}
 
-      {activeRun && (
+      {(activeRun || running) && (
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-slate-200 bg-white px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-[#0B1220]" aria-label="Samenvatting planningsrun">
           <div className="font-semibold text-[#0B1220] dark:text-[#F0F5F9]">
-            Run: <span className={activeRun.status === 'voltooid' ? 'text-emerald-600 dark:text-[#36D9AE]' : activeRun.status === 'wacht_op_info' ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'}>{activeRun.status.replaceAll('_', ' ')}</span>
+            Run: <span className={running ? 'text-amber-700 dark:text-amber-300' : activeRun?.status === 'voltooid' ? 'text-emerald-600 dark:text-[#36D9AE]' : activeRun?.status === 'wacht_op_info' ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'}>{running ? 'Planning wordt berekend' : activeRun?.status.replaceAll('_', ' ')}</span>
           </div>
-          <div className="text-slate-600 dark:text-slate-300">Techniekers: <strong>{candidateSummary.total}</strong></div>
-          <div className="text-emerald-700 dark:text-emerald-300">Geschikt: <strong>{candidateSummary.eligible}</strong></div>
-          <div className="text-rose-700 dark:text-rose-300">Uitgesloten: <strong>{candidateSummary.excluded}</strong></div>
-          <div className="text-slate-600 dark:text-slate-300">Voorstellen: <strong>{proposalsVisible.length}</strong></div>
-          {activeRun.status === 'wacht_op_info' && (
+          {!running && activeRun && <>
+            <div className="text-slate-600 dark:text-slate-300">Techniekers: <strong>{candidateSummary.total}</strong></div>
+            <div className="text-emerald-700 dark:text-emerald-300">Geschikt: <strong>{candidateSummary.eligible}</strong></div>
+            <div className="text-rose-700 dark:text-rose-300">Uitgesloten: <strong>{candidateSummary.excluded}</strong></div>
+            <div className="text-slate-600 dark:text-slate-300">Voorstellen: <strong>{proposalsVisible.length}</strong></div>
+          </>}
+          {!running && activeRun?.status === 'wacht_op_info' && (
             <button type="button" onClick={onOpenQuestions} className="ml-auto rounded-md bg-amber-100 px-3 py-1.5 font-bold text-amber-900 hover:bg-amber-200 dark:bg-amber-900/50 dark:text-amber-100 dark:hover:bg-amber-900">
               Bekijk ontbrekende informatie en beantwoord AI-vragen
             </button>
           )}
-          {running && <span className="ml-auto inline-flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-200"><Sparkles className="h-3.5 w-3.5 animate-pulse" />Planning wordt berekend</span>}
+          {running && <span className="ml-auto inline-flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-200"><Sparkles className="h-3.5 w-3.5 animate-pulse" />Actuele kandidaatresultaten verschijnen na afloop.</span>}
         </div>
       )}
 

@@ -758,10 +758,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               <div className="text-xs text-slate-600 dark:text-slate-300">
                 <strong>Type:</strong>{' '}
                 {selectedAppt.created_by === 'OptiGrid WhatsApp'
-                  ? `${selectedAppt.status === 'gereserveerd' ? 'WhatsApp-testreservering' : 'WhatsApp-testafspraak'} · geen klantafspraak`
+                  ? `${selectedAppt.status === 'gereserveerd' ? 'WhatsApp-testreservering' : selectedAppt.status === 'bevestigd' ? 'WhatsApp-testafspraak' : 'WhatsApp-testvoorstel'} · geen echte klantafspraak`
                   : selectedAppt.is_simulation
                     ? 'Test-/simulatievoorstel · niet bevestigd'
-                    : 'Werkelijke afspraak'}
+                    : selectedAppt.status === 'bevestigd'
+                      ? 'Klantafspraak bevestigd'
+                      : 'Planningsvoorstel · nog niet bevestigd'}
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-300">
                 <strong>Status:</strong> {selectedAppt.created_by === 'OptiGrid WhatsApp' ? `${selectedAppt.status === 'gereserveerd' ? 'Tijdelijke testreservering' : 'Bevestigde testafspraak'} · geen klantafspraak` : selectedAppt.is_simulation ? 'Voorlopige simulatie' : selectedAppt.status}
