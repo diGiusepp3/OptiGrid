@@ -6,6 +6,7 @@ interface WhatsAppConnectViewProps {
   companyId: string;
   onDataChanged: () => Promise<void>;
   onOpenLive: () => void;
+  initialJobId?: string | null;
 }
 
 const statusText: Record<WhatsAppConnection['state'], string> = {
@@ -26,7 +27,21 @@ const statusTone: Record<WhatsAppConnection['state'], string> = {
   error: 'bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-200',
 };
 
-export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ companyId, onDataChanged, onOpenLive }) => {
+function formatSlotDate(iso: string) {
+  return new Intl.DateTimeFormat('nl-BE', {
+    timeZone: 'Europe/Brussels',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  }).format(new Date(iso));
+}
+
+function formatSlotTime(iso: string) {
+  return iso.slice(11, 16);
+}
+
+export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ companyId, onDataChanged, onOpenLive, initialJobId }) => {
   const [connection, setConnection] = useState<WhatsAppConnection | null>(null);
   const [jobs, setJobs] = useState<WhatsAppTestJob[]>([]);
   const [selectedJobId, setSelectedJobId] = useState('');
@@ -36,15 +51,21 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
   const [busy, setBusy] = useState(false);
   const [confirmConnect, setConfirmConnect] = useState(false);
   const [riskAccepted, setRiskAccepted] = useState(false);
+  const [startPreviewOpen, setStartPreviewOpen] = useState(false);
+  const [outreachApproved, setOutreachApproved] = useState(false);
   const [error, setError] = useState('');
   const conversationSignature = useRef('');
+  const lastAppliedInitialJobId = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
       const [status, testJobs] = await Promise.all([api.getWhatsAppStatus(companyId), api.getWhatsAppTestJobs(companyId)]);
       setConnection(status);
       setJobs(testJobs);
-      setSelectedJobId((current) => current && testJobs.some((job) => job.id === current) ? current : testJobs[0]?.id || '');
+      setSelectedJobId((current) => {
+        if (initialJobId && lastAppliedInitialJobId.current !== initialJobId && testJobs.some((job) => job.id === initialJobId)) return initialJobId;
+        return current && testJobs.some((job) => job.id === current) ? current : testJobs[0]?.id || '';
+      });
       const signature = JSON.stringify({ phase: status.conversation.phase, options: status.conversation.options.map((option) => option.appointment_id), automatic: status.conversation.automatic });
       if (conversationSignature.current && signature !== conversationSignature.current) void onDataChanged();
       conversationSignature.current = signature;
@@ -54,13 +75,22 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
     } finally {
       setLoading(false);
     }
-  }, [companyId, onDataChanged]);
+  }, [companyId, initialJobId, onDataChanged]);
 
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    if (!initialJobId || lastAppliedInitialJobId.current === initialJobId) return;
+    if (!jobs.some((job) => job.id === initialJobId)) return;
+    lastAppliedInitialJobId.current = initialJobId;
+    setSelectedJobId(initialJobId);
+    setStartPreviewOpen(false);
+    setOutreachApproved(false);
+  }, [initialJobId, jobs]);
 
   useEffect(() => {
     if (!selectedJobId) { setMessages([]); return; }
@@ -112,9 +142,15 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
   };
 
   const handleAutomationStart = async () => {
-    if (!selectedJobId) return;
+    if (!selectedJobId || !outreachApproved) return;
     setBusy(true); setError('');
-    try { await api.startWhatsAppAutomation(companyId, selectedJobId); await onDataChanged(); await refresh(); }
+    try {
+      await api.startWhatsAppAutomation(companyId, selectedJobId);
+      setStartPreviewOpen(false);
+      setOutreachApproved(false);
+      await onDataChanged();
+      await refresh();
+    }
     catch (err: any) { setError(err.message || 'Automatische testconversatie starten is mislukt.'); }
     finally { setBusy(false); }
   };
@@ -134,6 +170,36 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
   };
 
   const selectedJob = jobs.find((job) => job.id === selectedJobId);
+  const conversation = connection?.conversation;
+  const datePreferenceAsked = messages.some((message) =>
+    message.direction === 'uitgaand'
+    && /gewenste datum|datum of periode|voorkeur.{0,30}datum|welke (dag|datum|periode)|dag\/tijd beter past/i.test(message.message),
+  );
+  const optionsSent = messages.some((message) => message.direction === 'uitgaand' && /werkelijk beschikbare momenten|antwoord met 1, 2 of 3/i.test(message.message));
+  const customerChoiceReceived = Boolean(conversation?.selected_option_id)
+    || conversation?.phase === 'awaiting_confirmation'
+    || conversation?.phase === 'confirmed';
+  const appointmentConfirmed = conversation?.phase === 'confirmed';
+  const evidenceSteps = [
+    { key: 'preference', label: 'Datumvoorkeur gevraagd', available: datePreferenceAsked },
+    { key: 'options', label: 'Werkelijke opties verstuurd', available: optionsSent },
+    { key: 'choice', label: 'Klantkeuze ontvangen', available: customerChoiceReceived },
+    { key: 'confirmed', label: 'Testafspraak bevestigd', available: appointmentConfirmed },
+  ].filter((step) => step.available);
+
+  const conversationStatus = conversation?.phase === 'awaiting_information'
+    ? 'Wacht op klantinformatie'
+    : conversation?.phase === 'awaiting_date'
+      ? 'Wacht op klantkeuze uit de opties'
+      : conversation?.phase === 'awaiting_confirmation'
+        ? 'Wacht op expliciet klantakkoord'
+        : conversation?.phase === 'confirmed'
+          ? 'Testafspraak bevestigd'
+          : conversation?.phase === 'handoff'
+            ? 'Handmatige overname actief'
+            : 'Nog niet gestart';
+
+  const selectedOptionId = conversation?.selected_option_id;
 
   return (
     <div className="space-y-5">
@@ -185,7 +251,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div><div className="text-sm font-semibold">Automatische communicatie</div><div className="mt-1 text-xs text-slate-500">{connection.conversation.automatic ? connection.conversation.phase === 'awaiting_information' ? 'Wacht op klantinformatie; het antwoord wordt bij de opdracht opgeslagen.' : connection.conversation.phase === 'awaiting_confirmation' ? 'Wacht op expliciet klantakkoord; er is nog niets bevestigd.' : 'Actief · Planner controleert echte klantberichten.' : connection.conversation.manual_handoff && (connection.conversation.options.length || connection.conversation.resume_phase === 'awaiting_information') ? 'Gepauzeerd · handmatige overname actief.' : connection.conversation.phase === 'confirmed' ? 'Testafspraak bevestigd · conversatie afgerond.' : 'Uitgeschakeld tot je een testconversatie start.'}</div></div>
                 <div className="flex flex-wrap gap-2">
-                  {connection.conversation.automatic ? <><button type="button" onClick={() => handleHandoff(true)} disabled={busy} className="rounded-lg border border-amber-300 px-3 py-2 text-xs font-semibold text-amber-800 dark:border-amber-900 dark:text-amber-200"><UserRoundCheck className="mr-1 inline h-3.5 w-3.5" /> Neem over</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop communicatie</button></> : connection.conversation.manual_handoff && (connection.conversation.options.length || connection.conversation.resume_phase === 'awaiting_information') ? <><button type="button" onClick={() => handleHandoff(false)} disabled={busy} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE]">Automatisering hervatten</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop en slots vrijgeven</button></> : <button type="button" onClick={handleAutomationStart} disabled={busy || !selectedJobId || connection.conversation.phase === 'confirmed'} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE] disabled:opacity-50"><Power className="mr-1 inline h-3.5 w-3.5" /> Start echte testconversatie</button>}
+                  {connection.conversation.automatic ? <><button type="button" onClick={() => handleHandoff(true)} disabled={busy} className="rounded-lg border border-amber-300 px-3 py-2 text-xs font-semibold text-amber-800 dark:border-amber-900 dark:text-amber-200"><UserRoundCheck className="mr-1 inline h-3.5 w-3.5" /> Neem over</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop communicatie</button></> : connection.conversation.manual_handoff && (connection.conversation.options.length || connection.conversation.resume_phase === 'awaiting_information') ? <><button type="button" onClick={() => handleHandoff(false)} disabled={busy} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE]">Automatisering hervatten</button><button type="button" onClick={handleAutomationStop} disabled={busy} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:text-rose-200">Stop en slots vrijgeven</button></> : connection.conversation.phase !== 'confirmed' && <button type="button" onClick={() => { setStartPreviewOpen((open) => !open); setOutreachApproved(false); }} disabled={busy || !selectedJobId} className="rounded-lg bg-[#17283E] px-3 py-2 text-xs font-semibold text-[#36D9AE] disabled:opacity-50"><MessageCircle className="mr-1 inline h-3.5 w-3.5" /> {startPreviewOpen ? 'Preview sluiten' : 'Datumvraag en opties bekijken'}</button>}
                 </div>
               </div>
               {connection.conversation.automatic && <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-300">{connection.conversation.phase === 'awaiting_information' ? 'Er is nog geen datum gereserveerd: OptiGrid wacht op de ontbrekende installatiegegevens.' : `${connection.conversation.options.length} tijdelijke tijdslotreservering(en) actief in de testkalender. OptiGrid wacht op klantakkoord vóór definitieve bevestiging.`}</p>}
@@ -210,10 +276,101 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
         </div>
       </section>
 
+      {startPreviewOpen && connection?.state === 'connected' && !connection.conversation.automatic && <section className="overflow-hidden rounded-2xl border border-teal-200 bg-gradient-to-br from-teal-50 via-white to-cyan-50 shadow-sm dark:border-teal-900/70 dark:from-teal-950/30 dark:via-[#101C2E] dark:to-cyan-950/20" aria-labelledby="date-outreach-preview-title">
+        <div className="p-5 sm:p-6">
+          <div className="flex items-start gap-3">
+            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-white text-teal-700 shadow-sm dark:bg-[#132238] dark:text-teal-300"><MessageCircle className="h-5 w-5" /></div>
+            <div>
+              <h3 id="date-outreach-preview-title" className="text-base font-bold text-teal-950 dark:text-teal-100">Controleer de datumvraag vóór verzending</h3>
+              <p className="mt-1 text-sm text-teal-900/80 dark:text-teal-100/80">Dit start een geïsoleerde FavorCool-testconversatie. Er wordt niets verstuurd totdat je de bevestiging aanvinkt en op de verzendknop klikt.</p>
+            </div>
+          </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <div className="rounded-xl border border-teal-200/80 bg-white/90 p-3.5 dark:border-teal-900/70 dark:bg-[#101C2E]/90">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Opdracht</div>
+              <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100">{selectedJob?.reference_code || 'Geen opdracht geselecteerd'}</div>
+              <div className="mt-1 text-xs text-slate-500">{selectedJob?.description || selectedJob?.products.map((product) => product.name).filter(Boolean).join(', ') || selectedJob?.city || ''}</div>
+            </div>
+            <div className="rounded-xl border border-teal-200/80 bg-white/90 p-3.5 dark:border-teal-900/70 dark:bg-[#101C2E]/90">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Enige toegestane klanttestontvanger</div>
+              <div className="mt-1 font-mono text-sm font-bold text-slate-900 dark:text-slate-100">{connection.client_number}</div>
+              <div className="mt-1 text-xs text-slate-500">Server-allowlist blijft actief.</div>
+            </div>
+          </div>
+
+          <div className="mt-3 rounded-xl border border-white/80 bg-white/90 p-4 text-sm leading-6 text-slate-700 dark:border-slate-700 dark:bg-[#101C2E]/90 dark:text-slate-200">
+            <div className="font-bold text-slate-900 dark:text-white">Wat er na de planningsrun gebeurt</div>
+            <p className="mt-1">Zodra de planner een FavorCool-testbon heeft verwerkt en WhatsApp verbonden is, start de klantvraag automatisch naar dit ingestelde testnummer. Open installatievragen gaan eerst naar de klant; daarna berekent de planner maximaal drie werkelijk beschikbare testmomenten en vraagt welke past. Als WhatsApp niet verbonden is, verschijnt dat als geblokkeerde gebeurtenis en kun je de test hier handmatig starten.</p>
+            <p className="mt-2">De momenten zijn tijdelijke testreserveringen in de FavorCool-testkalender. Geen moment wordt als bevestigd getoond zonder expliciet klantakkoord.</p>
+          </div>
+
+          <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-sm leading-5 text-teal-950 dark:text-teal-100">
+            <input type="checkbox" checked={outreachApproved} onChange={(event) => setOutreachApproved(event.target.checked)} className="mt-1 h-4 w-4 accent-teal-700" />
+            <span>Ik heb opdracht en ontvanger gecontroleerd. Ik wil de testvraag of datumopties nu naar dit testnummer sturen.</span>
+          </label>
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <button type="button" onClick={() => { setStartPreviewOpen(false); setOutreachApproved(false); }} className="rounded-xl border border-teal-300 px-4 py-2.5 text-sm font-semibold text-teal-950 hover:bg-white dark:border-teal-800 dark:text-teal-100 dark:hover:bg-[#132238]">Annuleren</button>
+            <button type="button" onClick={handleAutomationStart} disabled={busy || !selectedJobId || !outreachApproved || connection.state !== 'connected'} className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50">{busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}{busy ? 'Testconversatie starten…' : 'Verstuur testvraag en start'}</button>
+          </div>
+        </div>
+      </section>}
+
+      {connection && <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#101C2E]" aria-labelledby="customer-date-flow-title">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-teal-700 dark:text-teal-300">Klantdatumcommunicatie</div>
+            <h3 id="customer-date-flow-title" className="mt-1 text-base font-bold text-slate-950 dark:text-white">Voorkeur, opties en akkoord</h3>
+            <p className="mt-1 max-w-2xl text-xs leading-5 text-slate-500">Alleen vastgelegde berichten en de actuele conversatiestatus verschijnen hieronder.</p>
+          </div>
+          <span className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold ${conversation?.phase === 'confirmed' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200' : conversation?.phase === 'awaiting_confirmation' ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'}`}>
+            <span className={`h-2 w-2 rounded-full ${conversation?.phase === 'confirmed' ? 'bg-emerald-500' : conversation?.automatic ? 'bg-amber-500' : 'bg-slate-400'}`} />
+            {conversationStatus}
+          </span>
+        </div>
+
+        {evidenceSteps.length > 0 ? <ol className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          {evidenceSteps.map((step, index) => (
+            <li key={step.key} className="relative rounded-xl border border-teal-200 bg-teal-50/70 p-3.5 dark:border-teal-900/70 dark:bg-teal-950/20">
+              <div className="flex items-center gap-2"><span className="grid h-6 w-6 place-items-center rounded-full bg-teal-700 text-[11px] font-bold text-white dark:bg-teal-500 dark:text-slate-950">{index + 1}</span><CheckCircle2 className="h-4 w-4 text-teal-700 dark:text-teal-300" /></div>
+              <div className="mt-2 text-xs font-bold text-teal-950 dark:text-teal-100">{step.label}</div>
+              <div className="mt-1 text-[10px] font-semibold uppercase tracking-wide text-teal-800/70 dark:text-teal-200/70">Afgeleid uit opgeslagen data</div>
+            </li>
+          ))}
+        </ol> : <div className="mt-5 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-5 text-center dark:border-slate-700 dark:bg-[#0B1423]">
+          <div className="text-sm font-semibold text-slate-700 dark:text-slate-200">Nog geen datumvraag of opties vastgelegd</div>
+          <p className="mt-1 text-xs text-slate-500">Open eerst de preview hierboven om de testvraag te controleren. Er zijn nog geen klantstappen aangetoond door berichten of conversatiestatus.</p>
+        </div>}
+
+        {conversation?.options.length ? <div className="mt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div><h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">Werkelijk berekende testmomenten</h4><p className="mt-0.5 text-xs text-slate-500">Bron: de actieve WhatsApp-conversatie.</p></div>
+            <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-sky-800 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200">Tijdelijke testreserveringen</span>
+          </div>
+          <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {conversation.options.map((option, index) => {
+              const selected = option.appointment_id === selectedOptionId;
+              const confirmed = conversation.phase === 'confirmed' && (!selectedOptionId || selected);
+              const waitingForAgreement = selected && conversation.phase === 'awaiting_confirmation';
+              return <article key={option.appointment_id} className={`overflow-hidden rounded-xl border bg-gradient-to-br p-4 shadow-sm ${confirmed ? 'border-emerald-300 from-emerald-50 to-white dark:border-emerald-900 dark:from-emerald-950/40 dark:to-[#101C2E]' : selected ? 'border-amber-300 from-amber-50 to-white dark:border-amber-900 dark:from-amber-950/40 dark:to-[#101C2E]' : 'border-sky-200 from-sky-50 to-white dark:border-sky-900/70 dark:from-sky-950/30 dark:to-[#101C2E]'}`}>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-white text-sm font-bold text-slate-700 shadow-sm dark:bg-[#132238] dark:text-slate-100">{index + 1}</span>
+                  <span className={`rounded-full px-2 py-1 text-[10px] font-bold ${confirmed ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200' : waitingForAgreement ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200' : 'bg-sky-100 text-sky-800 dark:bg-sky-900/60 dark:text-sky-200'}`}>{confirmed ? 'Testafspraak bevestigd' : waitingForAgreement ? 'Wacht op expliciet akkoord' : 'Tijdelijk vastgehouden'}</span>
+                </div>
+                <div className="mt-3 text-sm font-bold capitalize text-slate-950 dark:text-white">{formatSlotDate(option.start_iso)}</div>
+                <div className="mt-1 flex items-baseline gap-2 text-slate-700 dark:text-slate-200"><Clock3 className="h-4 w-4 text-teal-700 dark:text-teal-300" /><span className="font-mono text-base font-bold tabular-nums">{formatSlotTime(option.start_iso)}–{formatSlotTime(option.end_iso)}</span></div>
+                <p className="mt-3 border-t border-slate-200/80 pt-2.5 text-[11px] leading-4 text-slate-600 dark:border-slate-700 dark:text-slate-300">Testslot: niet bevestigd als gewone klantafspraak.</p>
+              </article>;
+            })}
+          </div>
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-3 text-xs leading-5 text-sky-950 dark:border-sky-900/70 dark:bg-sky-950/30 dark:text-sky-100"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" /><p>Deze opties blokkeren tijdelijk capaciteit in de testkalender. Een gekozen moment wordt pas een bevestigde testafspraak na een expliciet “Ja, akkoord”. Andere testslots worden daarna vrijgegeven.</p></div>
+        </div> : null}
+      </section>}
+
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-[#101C2E]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
           <div><h3 className="text-sm font-bold">Testconversatie</h3><p className="mt-1 text-xs text-slate-500">Werkelijke berichten van de gekoppelde testnummers worden in MySQL bewaard.</p></div>
-          <select value={selectedJobId} onChange={(event) => setSelectedJobId(event.target.value)} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-[#0B1423]" aria-label="Testopdracht kiezen">
+          <select value={selectedJobId} onChange={(event) => { setSelectedJobId(event.target.value); setStartPreviewOpen(false); setOutreachApproved(false); }} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-[#0B1423]" aria-label="Testopdracht kiezen">
             <option value="">Selecteer een testopdracht</option>
             {jobs.map((job) => <option key={job.id} value={job.id}>{job.reference_code} · {job.city || job.description || 'Installatieopdracht'}</option>)}
           </select>

@@ -29,6 +29,7 @@ import { authRoutes, requirePasswordChangeComplete, requireSameOrigin, requireSe
 import { hashPassword } from './auth-crypto.ts';
 import { whatsappManager, WHATSAPP_CLIENT_NUMBER, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
+import { validatedPhotoQuestionHash } from './photo-question-cache.ts';
 
 export const apiRouter = express.Router();
 
@@ -156,6 +157,30 @@ async function logActivity(
     INSERT INTO activity_logs (id, company_id, actor, action, entity_type, entity_id, details, source_type, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(uid('act'), companyId, actor, action, entityType, entityId, details, sourceType, nowIso());
+}
+
+async function resolveKnowledgeTargetRef(companyId: string, jobRow: any, scope: string): Promise<string> {
+  if (scope === 'bedrijf') return '';
+  if (scope === 'opdracht') return String(jobRow?.id || '');
+  if (!jobRow) return '';
+  const products = safeJsonParse<Array<{ name?: string; device_id?: string }>>(jobRow.products_json, []);
+  const devices = await db.prepare(`SELECT id, model, split_type FROM devices WHERE company_id = ? AND archived = 0`).all(companyId) as any[];
+  const matched = products.flatMap((product) => {
+    const name = String(product.name || '').trim().toLowerCase();
+    const device = devices.find((item) => item.id === product.device_id)
+      || (name ? devices.find((item) => String(item.model || '').trim().toLowerCase() === name) : null);
+    return device ? [device] : [];
+  });
+  const text = [jobRow.description || '', ...products.map((product) => product.name || '')].join(' ').toLowerCase();
+  if (scope === 'toestelmodel') {
+    const models = [...new Set(matched.map((device) => String(device.model || '').trim()).filter(Boolean))];
+    return models.length === 1 ? models[0] : '';
+  }
+  if (scope === 'installatietype') {
+    if (/multi[\s-]*split/.test(text) || matched.some((device) => /multi/i.test(device.split_type || ''))) return 'multi-split';
+    if (/single[\s-]*split/.test(text) || matched.some((device) => /single/i.test(device.split_type || ''))) return 'single-split';
+  }
+  return '';
 }
 
 function mapWarehouse(r: any): Warehouse {
@@ -820,7 +845,10 @@ async function processWhatsAppCustomerMessage(companyId: string, jobId: string, 
 async function startWhatsAppConversation(companyId: string, jobId: string) {
   if (whatsappManager.getStatus().state !== 'connected') throw new Error('Koppel eerst het toegestane plannernummer via de QR-code.');
   const state = await loadWhatsAppConversation(companyId);
-  if (state.automatic && ['awaiting_information', 'awaiting_date', 'awaiting_confirmation'].includes(state.phase)) throw new Error('Er loopt al een WhatsApp-planningstest voor FavorCool.');
+  if (state.automatic && ['awaiting_information', 'awaiting_date', 'awaiting_confirmation'].includes(state.phase)) {
+    if (state.selected_job_id === jobId) return state;
+    throw new Error('Er loopt al een WhatsApp-planningstest voor FavorCool.');
+  }
   const firstQuestion = await getNextWhatsAppQuestion(companyId, jobId);
   state.selected_job_id = jobId;
   state.automatic = true;
@@ -1981,34 +2009,45 @@ async function persistJobCodexAnalysis(jobId: string, forceRefresh = false) {
     jobId
   );
 
-  const photos = await db.prepare(`SELECT id FROM job_photos WHERE job_id = ?`).all(jobId) as any[];
+  const photos = await db.prepare(`SELECT id, file_hash FROM job_photos WHERE job_id = ? ORDER BY file_hash`).all(jobId) as any[];
   const photoIds = photos.map((p) => p.id);
+  const photoHashes = photos.map((p) => String(p.file_hash || '')).filter(Boolean);
   const createdQuestions: any[] = [];
 
   const upsertQuestion = async (q: { question: string; reason: string; suggested_answer: string; recommended_scope: string }) => {
     if (!q.question) return;
-    const dup = await db
-      .prepare(`SELECT id FROM ai_questions WHERE job_id = ? AND question = ? AND status = 'open'`)
-      .get(jobId, q.question);
-    if (!dup) {
-      const qId = uid('aiq');
+    const dup = await db.prepare(`SELECT id FROM ai_questions WHERE job_id = ? AND question = ? LIMIT 1`).get(jobId, q.question);
+    if (dup) return;
+
+    const photoQuestionHash = validatedPhotoQuestionHash(photoHashes, q.question);
+    const validatedPhotoAnswer = photoQuestionHash
+      ? await db.prepare(`SELECT id, result_json FROM ai_cache WHERE company_id = ? AND cache_type = 'validated_photo_question' AND content_hash = ? ORDER BY created_at DESC LIMIT 1`)
+        .get(jobRow.company_id, photoQuestionHash) as any
+      : null;
+    const reused = validatedPhotoAnswer ? safeJsonParse<any>(validatedPhotoAnswer.result_json, null) : null;
+    const qId = uid('aiq');
+    const inherited = Boolean(reused?.answer);
+    const questionScope = q.recommended_scope || 'opdracht';
+    const targetRef = await resolveKnowledgeTargetRef(jobRow.company_id, jobRow, questionScope);
+    await db.prepare(`
+      INSERT INTO ai_questions (id, company_id, job_id, question, reason, suggested_answer, answer, scope, target_ref, status, photo_ids_json, created_at, answered_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      qId, jobRow.company_id, jobId, q.question, q.reason || '', q.suggested_answer || '',
+      inherited ? `Hergebruikt uit gevalideerde analyse van dezelfde foto's: ${reused.answer}` : '',
+      questionScope, targetRef, inherited ? 'beantwoord' : 'open', JSON.stringify(photoIds), ts, inherited ? ts : null
+    );
+    if (inherited) {
+      await db.prepare(`UPDATE ai_cache SET hit_count = hit_count + 1 WHERE id = ?`).run(validatedPhotoAnswer.id);
       await db.prepare(`
-        INSERT INTO ai_questions (id, company_id, job_id, question, reason, suggested_answer, answer, scope, target_ref, status, photo_ids_json, created_at, answered_at)
-        VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 'open', ?, ?, NULL)
-      `).run(
-        qId,
-        jobRow.company_id,
-        jobId,
-        q.question,
-        q.reason || '',
-        q.suggested_answer || '',
-        q.recommended_scope || 'opdracht',
-        jobId,
-        JSON.stringify(photoIds),
-        ts
-      );
-      createdQuestions.push(await db.prepare(`SELECT * FROM ai_questions WHERE id = ?`).get(qId));
+        UPDATE jobs SET estimated_duration_minutes = COALESCE(?, estimated_duration_minutes),
+          suggested_team_size = COALESCE(?, suggested_team_size), indoor_unit_count = COALESCE(?, indoor_unit_count),
+          updated_at = ? WHERE id = ? AND company_id = ?
+      `).run(reused.duration_minutes || null, reused.team_size || null, reused.indoor_unit_count || null, ts, jobId, jobRow.company_id);
+      await logActivity(jobRow.company_id, 'OptiGrid Kennisbank', 'Gevalideerd antwoord op dezelfde fotos hergebruikt', 'ai_question', qId,
+        `De vraag "${q.question}" is beantwoord met eerder gevalideerde kennis voor exact dezelfde fotoreeks.`, 'lokale_kennis');
     }
+    createdQuestions.push(await db.prepare(`SELECT * FROM ai_questions WHERE id = ?`).get(qId));
   };
 
   for (const q of analysis.questions_for_user || []) {
@@ -2033,7 +2072,7 @@ async function persistJobCodexAnalysis(jobId: string, forceRefresh = false) {
     cached ? 'Bestaande AI-analyse hergebruikt' : "Foto's en specificaties geanalyseerd",
     'job',
     jobId,
-    `${jobRow.reference_code}: ${analysis.visible_complexity} complexiteit, ${createdQuestions.length} nieuwe AI-vraag/-vragen.`,
+    `${jobRow.reference_code}: ${analysis.visible_complexity} complexiteit, ${createdQuestions.filter((question) => question.status === 'open').length} open AI-vraag/-vragen.`,
     sourceType
   );
 
@@ -2136,9 +2175,14 @@ apiRouter.post('/ai-questions/:id/answer', async (req: Request, res: Response) =
 
   const ts = nowIso();
   const chosenScope = ['opdracht', 'toestelmodel', 'installatietype', 'bedrijf'].includes(scope) ? scope : qRow.scope;
+  const jobRow = qRow.job_id ? await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(qRow.job_id, qRow.company_id) as any : null;
+  const chosenTargetRef = await resolveKnowledgeTargetRef(qRow.company_id, jobRow, chosenScope);
+  if ((chosenScope === 'toestelmodel' || chosenScope === 'installatietype') && !chosenTargetRef) {
+    return res.status(400).json({ error: 'De opdracht bevat geen eenduidig toestelmodel of installatietype. Kies bereik “opdracht” of corrigeer eerst de opdrachtgegevens.' });
+  }
 
-  await db.prepare(`UPDATE ai_questions SET answer = ?, scope = ?, status = 'beantwoord', answered_at = ? WHERE id = ?`)
-    .run(String(answer).trim(), chosenScope, ts, req.params.id);
+  await db.prepare(`UPDATE ai_questions SET answer = ?, scope = ?, target_ref = ?, status = 'beantwoord', answered_at = ? WHERE id = ?`)
+    .run(String(answer).trim(), chosenScope, chosenTargetRef, ts, req.params.id);
 
   // Extract numeric duration if user typed e.g. "240" or "4 uur" on a duration question
   let parsedDuration: number | null = apply_duration_minutes ? Number(apply_duration_minutes) : null;
@@ -2158,7 +2202,6 @@ apiRouter.post('/ai-questions/:id/answer', async (req: Request, res: Response) =
   const parsedTeamSize: number | null = apply_team_size ? Number(apply_team_size) : null;
 
   if (qRow.job_id) {
-    const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(qRow.job_id) as any;
     if (jobRow) {
       await db.prepare(`
         UPDATE jobs SET
@@ -2190,19 +2233,38 @@ apiRouter.post('/ai-questions/:id/answer', async (req: Request, res: Response) =
     String(answer).trim(),
     chosenScope === 'opdracht'
       ? (qRow.job_id || req.params.id)
-      : chosenScope === 'toestelmodel' || chosenScope === 'installatietype'
-        ? (qRow.target_ref || '')
+        : chosenScope === 'toestelmodel' || chosenScope === 'installatietype'
+        ? chosenTargetRef
         : '',
     ts,
     ts
   );
 
+  if (jobRow) {
+    const photoRows = await db.prepare(`SELECT file_hash FROM job_photos WHERE company_id = ? AND job_id = ?`).all(qRow.company_id, qRow.job_id) as any[];
+    const photoKey = validatedPhotoQuestionHash(photoRows.map((row) => String(row.file_hash || '')), qRow.question);
+    if (photoKey) {
+      const existing = await db.prepare(`SELECT id FROM ai_cache WHERE company_id = ? AND cache_type = 'validated_photo_question' AND content_hash = ? LIMIT 1`).get(qRow.company_id, photoKey) as any;
+      const result = JSON.stringify({
+        answer: String(answer).trim(), duration_minutes: parsedDuration, team_size: parsedTeamSize,
+        indoor_unit_count: parsedBU, knowledge_scope: chosenScope, knowledge_target_ref: chosenTargetRef,
+        evidence_scope: 'exact_photo_set', source_job_id: qRow.job_id,
+      });
+      if (existing) {
+        await db.prepare(`UPDATE ai_cache SET result_json = ?, model = 'expert-validatie', created_at = ? WHERE id = ?`).run(result, ts, existing.id);
+      } else {
+        await db.prepare(`INSERT INTO ai_cache (id, company_id, cache_type, content_hash, model, result_json, hit_count, created_at) VALUES (?, ?, 'validated_photo_question', ?, 'expert-validatie', ?, 0, ?)`)
+          .run(uid('cache'), qRow.company_id, photoKey, result, ts);
+      }
+    }
+  }
+
   await logActivity(qRow.company_id, 'Gebruiker', 'AI-vraag beantwoord en opgeslagen als kennis', 'knowledge', knowId, `Bereik: ${chosenScope} · Antwoord: ${String(answer).trim()}`);
-  if ((chosenScope === 'toestelmodel' || chosenScope === 'installatietype') && qRow.target_ref) {
+  if ((chosenScope === 'toestelmodel' || chosenScope === 'installatietype') && chosenTargetRef) {
     const relatedQuestions = await db.prepare(`
       SELECT id, job_id, question FROM ai_questions
       WHERE company_id = ? AND id <> ? AND scope = ? AND target_ref = ? AND status = 'open'
-    `).all(qRow.company_id, req.params.id, chosenScope, qRow.target_ref) as any[];
+    `).all(qRow.company_id, req.params.id, chosenScope, chosenTargetRef) as any[];
     for (const related of relatedQuestions) {
       const appliesDuration = parsedDuration !== null && /tijd|duur|minuten|uren/i.test(related.question);
       const appliesUnits = parsedBU !== null && /binnenunit|BU\b/i.test(related.question);
@@ -2235,7 +2297,7 @@ apiRouter.post('/ai-questions/:id/answer', async (req: Request, res: Response) =
         'Vergelijkbaar antwoord hergebruikt',
         'ai_question',
         related.id,
-        `Kennisbereik ${chosenScope}: ${qRow.target_ref}`,
+        `Kennisbereik ${chosenScope}: ${chosenTargetRef}`,
         'lokale_kennis'
       );
     }
@@ -2285,7 +2347,7 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
         job = mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(job.id));
         codexNote = analysisRes.cached
           ? 'Bestaande Codex CLI-analyse uit cache hergebruikt.'
-          : `Codex CLI multimodale analyse voltooid (${analysisRes.createdQuestions.length} nieuwe vraag/vragen voor AI Vragen).`;
+          : `Codex CLI multimodale analyse voltooid (${analysisRes.createdQuestions.filter((question: any) => question.status === 'open').length} open vraag/vragen voor AI Vragen).`;
       } catch (err: any) {
         const warnMsg = String(err?.message || 'Codex CLI-analyse overgeslagen.');
         codexNote = warnMsg;
@@ -2402,6 +2464,34 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
     `).run(uid('usage'), company_id, job.id, `Planningsberekening (${job.reference_code})`, ts);
 
     await logActivity(company_id, 'OptiGrid Planner', `Planning uitgevoerd (${result.run.status})`, 'planning_run', result.run.id, result.run.summary_text, 'deterministische_regels');
+
+    const testJob = await db.prepare(`
+      SELECT j.reference_code, c.name AS company_name FROM jobs j
+      JOIN companies c ON c.id = j.company_id
+      WHERE j.id = ? AND j.company_id = ?
+        AND (j.reference_code LIKE 'SIM-%' OR j.id LIKE 'fc_scenario_quote_%')
+        AND c.name = 'FavorCool'
+    `).get(job.id, company_id) as any;
+    if (testJob && ['voorstel', 'wacht_op_info'].includes(result.run.status)) {
+      try {
+        const conversation = await startWhatsAppConversation(company_id, job.id);
+        const sentDateOptions = conversation.phase === 'awaiting_date' && conversation.options.length > 0;
+        const eventMessage = sentDateOptions
+          ? `WhatsApp vroeg de klant welke van ${conversation.options.length} tijdelijk gereserveerde, beschikbare datums past. Wacht op klantkeuze.`
+          : 'WhatsApp vroeg de klant om de ontbrekende installatie-informatie; daarna volgen beschikbare datums en een expliciet akkoord.';
+        result.run.events.push({ id: uid('evt'), timestamp: nowIso(), step_id: 'klantdatum_voorleggen', status: 'voltooid', message: eventMessage, source_type: 'handmatige_invoer' });
+        result.run.summary_text = `${result.run.summary_text} ${eventMessage}`.trim();
+        await db.prepare(`UPDATE planning_runs SET events_json = ?, summary_text = ? WHERE id = ? AND company_id = ?`)
+          .run(JSON.stringify(result.run.events), result.run.summary_text, result.run.id, company_id);
+      } catch (error: any) {
+        const detail = String(error?.message || 'WhatsApp kon niet worden gestart.');
+        result.run.events.push({ id: uid('evt'), timestamp: nowIso(), step_id: 'klantdatum_voorleggen', status: 'geblokkeerd', message: `WhatsApp-datumvraag niet verstuurd: ${detail}`, source_type: 'handmatige_invoer' });
+        result.run.summary_text = `${result.run.summary_text} WhatsApp-vraag niet verstuurd: ${detail}`.trim();
+        await db.prepare(`UPDATE planning_runs SET events_json = ?, summary_text = ? WHERE id = ? AND company_id = ?`)
+          .run(JSON.stringify(result.run.events), result.run.summary_text, result.run.id, company_id);
+        await logActivity(company_id, 'OptiGrid WhatsApp', 'Klantdatumvraag niet gestart', 'planning_run', result.run.id, detail, 'handmatige_invoer');
+      }
+    }
     runs.push(result.run);
   }
 

@@ -64,6 +64,7 @@ export default function App() {
   const [runs, setRuns] = useState<PlanningRun[]>([]);
 
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [selectedWhatsAppJobId, setSelectedWhatsAppJobId] = useState<string | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [planningRunning, setPlanningRunning] = useState(false);
 
@@ -437,12 +438,14 @@ export default function App() {
                 setRoute('opdrachten');
               }}
               onOpenQuestions={() => setRoute('ai-vragen')}
+              onOpenWhatsApp={(jobId) => { setSelectedWhatsAppJobId(jobId); setRoute('whatsapp'); }}
               running={planningRunning}
             />
           )}
 
           {route === 'whatsapp' && <WhatsAppConnectView
             companyId={activeCompanyId}
+            initialJobId={selectedWhatsAppJobId}
             onDataChanged={refreshCompanyData}
             onOpenLive={() => { setActiveRunId(null); setRoute('optigrid-live'); }}
           />}

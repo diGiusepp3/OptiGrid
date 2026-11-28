@@ -113,6 +113,14 @@
 
 - `npm run lint`, `npm test` en `npm run build` zijn uitgevoerd: alle geslaagd; de testsuite bevat 25 passerende tests.
 - Na codewijziging `77da52e` is een productie-browserrun gestart voor `SIM-OFF2521755` met expliciete startdatum 1 maart 2027 en simulatie-/testmarkering. Run `run_3edeabe58049` is voltooid: de actieve engine doorzocht 180 kalenderdagen (1 maart t/m 27 augustus), evalueerde 50 techniekers (34 geschikt, 16 uitgesloten), vormde 25 ploegcombinaties en sloeg één onbevestigd `TESTVOORSTEL` op 1 maart 08:00–14:00 op. De AI was niet nodig: zeven lokale kennisregels werden toegepast, zonder fotoanalyse of externe AI-call.
+
+### Fotoantwoord-hergebruik en WhatsApp-datumkeuze — 28 november 2026
+
+- Een eerder expertantwoord op dezelfde fotoreeks wordt hergebruikt wanneer zowel de exacte set fotohashes als de genormaliseerde vraag overeenkomen binnen hetzelfde bedrijf. Andere fotoreeksen of vragen krijgen geen antwoord uit deze cache. Alleen antwoorden die expliciet via AI Vragen zijn gevalideerd worden opgeslagen.
+- Model- en installatietypevragen krijgen nu waar eenduidig een canonieke product-/type-referentie, zodat de bestaande kennisbank de regels daadwerkelijk kan terugvinden.
+- Een FavorCool-testplannerun start na een voorstel automatisch de bestaande WhatsApp-datumflow, uitsluitend naar het ingestelde testnummer. Werkelijk beschikbare momenten worden tijdelijk gereserveerd; definitieve bevestiging wacht op expliciet klantakkoord. Niet-verbonden WhatsApp levert een zichtbare geblokkeerde rungebeurtenis op.
+- De WhatsApp-pagina toont communicatievoortgang, feitelijke tijdslotkaarten, klantkeuze en bevestigingsstatus; een handmatige start vraagt eerst expliciete goedkeuring.
+- **Productvereiste voor later:** vervang het vaste klanttestnummer door een configureerbare, geverifieerde klantbestemming en geschikte toestemmings-/communicatie-instellingen. Voor vandaag gaan tests uitsluitend naar het reeds ingestelde eigen nummer.
 - OptiGrid Live toont de echte run-events, kandidaatredenen en de afspraak als `Simulatie (voorstel)`; de status is `voorstel`, niet bevestigd. Er is geen klantbericht verzonden.
 - Screenshotsmap: `Downloads/OptiGrid_Jorgo_Visual_Test_2026-11-28/OptiGrid-Live-SIM-OFF2521755.png`.
 - Beperking voor de demo: de testroster is fictief en de OptiGrid-kalender bevat geen externe FavorCool-reserveringen na 12 december. De run gebruikt daarom expliciet de startdatum 1 maart en test de optimizer met de huidige testkalender; hij bewijst nog geen echte medewerkersbeschikbaarheid in maart.

@@ -17,6 +17,7 @@ import {
   ChevronRight,
   Clock,
   FastForward,
+  MessageCircle,
   Maximize2,
   Minimize2,
   Pause,
@@ -52,6 +53,7 @@ interface OptiGridLiveViewProps {
   onRunPlanning: (jobId: string, simulationMode: boolean) => Promise<void>;
   onConfirmAppointment: (appointmentId: string) => Promise<void>;
   onOpenJobDossier: (jobId: string) => void;
+  onOpenWhatsApp: (jobId: string) => void;
   onOpenQuestions: () => void;
   running: boolean;
 }
@@ -157,6 +159,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   onConfirmAppointment,
   onOpenJobDossier,
   onOpenQuestions,
+  onOpenWhatsApp,
   running,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -397,6 +400,8 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const selectedProposal = proposalsVisible.find((proposal) =>
     proposal.technician_ids.length > 0 || proposal.status === 'gereserveerd' || proposal.status === 'bevestigd'
   ) || proposalsVisible[0] || null;
+  const activeRunJob = activeRun ? jobs.find((job) => job.id === activeRun.job_id) : undefined;
+  const activeRunIsWhatsAppTest = Boolean(activeRunJob && (activeRunJob.reference_code.startsWith('SIM-') || activeRunJob.id.startsWith('fc_scenario_quote_')));
   const selectedTeam = activeRun?.team_combinations.find((team) => team.selected) || null;
   const selectedCandidate = activeRun?.candidates.find((candidate) => candidate.selected && candidate.eligible) || null;
   const selectedChecks = selectedCandidate?.checks.filter((check) => check.passed === true).slice(0, 3) || [];
@@ -561,6 +566,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
               Bekijk ontbrekende informatie en beantwoord AI-vragen
             </button>
           )}
+          {!running && activeRun && activeRunIsWhatsAppTest && <button type="button" onClick={() => activeRunJob && onOpenWhatsApp(activeRunJob.id)} className="ml-auto rounded-md bg-[#0B1220] px-3 py-1.5 font-bold text-white hover:bg-[#17283E] dark:bg-[#36D9AE] dark:text-[#0B1220]">Open WhatsApp-klantvraag</button>}
           {running && <span className="ml-auto inline-flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-200"><Sparkles className="h-3.5 w-3.5 animate-pulse" />Actuele kandidaatresultaten verschijnen na afloop.</span>}
         </div>
       )}
@@ -664,6 +670,11 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                 {selectedChecks.length > 0 && <ul className="mt-2 space-y-1 text-slate-700 dark:text-slate-200">{selectedChecks.map((check, index) => <li key={`${check.rule}-${index}`} className="flex gap-1.5"><CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-300" /><span><strong>{check.rule}:</strong> {check.detail}</span></li>)}</ul>}
                 {selectedProposal.assumptions.length > 0 && <p className="mt-2 rounded-md bg-amber-100/80 px-2.5 py-1.5 text-amber-900 dark:bg-amber-950/40 dark:text-amber-100"><strong>Aannames:</strong> {selectedProposal.assumptions.join(' · ')}</p>}
                 <p className="mt-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">{selectedProposal.created_by === 'OptiGrid WhatsApp' ? (selectedProposal.status === 'gereserveerd' ? 'Tijdelijke WhatsApp-testreservering' : selectedProposal.status === 'bevestigd' ? 'WhatsApp-testafspraak; geen echte klantafspraak' : 'WhatsApp-testvoorstel') : selectedProposal.is_simulation ? 'Simulatievoorstel' : 'Planningsvoorstel'} · {selectedProposal.status}</p>
+                {(() => {
+                  const job = jobs.find((item) => item.id === activeRun.job_id);
+                  const testOnly = Boolean(job && (job.reference_code.startsWith('SIM-') || job.id.startsWith('fc_scenario_quote_')));
+                  return testOnly && job ? <button type="button" onClick={() => onOpenWhatsApp(job.id)} className="mt-3 inline-flex items-center gap-2 rounded-lg bg-[#0B1220] px-3 py-2 font-semibold text-white hover:bg-[#17283E] dark:bg-[#36D9AE] dark:text-[#0B1220]"><MessageCircle className="h-3.5 w-3.5" />Bekijk klantkeuze in WhatsApp</button> : null;
+                })()}
               </section>
             )}
 
