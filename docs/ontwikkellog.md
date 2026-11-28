@@ -52,3 +52,11 @@
 
 - Baileys gebruikt het onofficiële WhatsApp Web-protocol; accountblokkering blijft mogelijk. De sessie wordt buiten de repository opgeslagen met beperkte bestandsrechten.
 - De klant moet nog antwoorden op de vier AI-vragen voordat de opdracht technisch compleet is en de planningsconversatie verder kan.
+
+### WhatsApp-informatiefase en sessieherstel — 28 november 2026
+
+- De WhatsApp-startflow probeerde eerst echte datums te berekenen terwijl het geselecteerde proefdossier nog open technische AI-vragen had. De flow vraagt nu de bestaande, opgeslagen vragen één voor één aan de klant, bewaart antwoorden op de AI-vraag/opdracht en vraagt een expliciete schatting wanneer een antwoord op een duurvraag geen duur bevat. Pas als alle open vragen beantwoord zijn, roept hij de bestaande scheduler aan voor drie werkelijk beschikbare testslots.
+- Tijdens een ontbrekende-informatie-fase kan een technische klantvraag via Codex en gevalideerde lokale kennis worden afgehandeld zonder de open installatievraag als beantwoord te markeren. De UI toont die fase en laat hervatten na handmatige overname toe.
+- Een WhatsApp `loggedOut`-status liet Baileys ongeldige opgeslagen sleutels opnieuw proberen, waardoor geen verse QR verscheen. Alleen na de expliciete loggedOut-status ruimt een nieuwe, door de gebruiker gestarte koppeling die onbruikbare sessie op en vraagt een nieuwe QR.
+- De wijziging is uitgerold naar de bestaande `optigrid.service`; de live site en lokale endpoint antwoordden HTTP 200. `npm run lint`, `npm run build` en alle 20 bestaande tests slagen.
+- Er is geen klantbericht verzonden en geen afspraak gereserveerd of bevestigd. De vernieuwde QR is zichtbaar; de plannertelefoon moet die nog scannen voordat een echte conversatietest verder kan.
