@@ -15,7 +15,7 @@ import type {
   Warehouse,
 } from '../src/types.ts';
 import { db, DEFAULT_WORKING_HOURS, nowIso, seedDefaultCompanyConfig, uid } from './db.ts';
-import { DEFAULT_TECHNICIAN_CALENDAR_COLOR, isTechnicianCalendarColor } from './technician-color.ts';
+import { DEFAULT_TECHNICIAN_CALENDAR_COLOR, isTechnicianCalendarColor, technicianCalendarColorAt } from './technician-color.ts';
 import { getAdapterStatusSummary } from './adapters.ts';
 import {
   analyzeJobWithCodexCLI,
@@ -3099,6 +3099,11 @@ apiRouter.post('/import/commit', async (req: Request, res: Response) => {
   let imported = 0;
   let duplicates = 0;
   let skipped = 0;
+  let nextTechnicianColorIndex = 0;
+  if (entity_type === 'technicians') {
+    const existing = await db.prepare('SELECT COUNT(*) AS total FROM technicians WHERE company_id = ?').get<{ total: number }>(company_id);
+    nextTechnicianColorIndex = Number(existing?.total || 0);
+  }
   const src: ResultSourceType = source_type || 'csv_import';
 
   // Supports mapping multiple source columns into the same target field (e.g. Voornaam + Achternaam)
@@ -3163,13 +3168,15 @@ apiRouter.post('/import/commit', async (req: Request, res: Response) => {
         mainWhId = whRow?.id || null;
       }
       const combinedNotes = [getMapped(r, 'notes'), extraInfo].filter(Boolean).join('\n');
+      const calendarColor = technicianCalendarColorAt(nextTechnicianColorIndex);
       await db.prepare(`
-        INSERT INTO technicians (id, company_id, name, employment_type, main_warehouse_id, start_location, working_hours_json, skills_json, supported_brands_json, daily_capacity_hours, experience_years, notes, validation_status, source, archived, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?, ?)
+        INSERT INTO technicians (id, company_id, name, calendar_color, employment_type, main_warehouse_id, start_location, working_hours_json, skills_json, supported_brands_json, daily_capacity_hours, experience_years, notes, validation_status, source, archived, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?, ?)
       `).run(
         uid('tech'),
         company_id,
         name,
+        calendarColor,
         /onderaan/i.test(getMapped(r, 'employment_type')) ? 'onderaannemer' : 'werknemer',
         mainWhId,
         getMapped(r, 'start_location'),
@@ -3184,6 +3191,7 @@ apiRouter.post('/import/commit', async (req: Request, res: Response) => {
         ts
       );
       imported++;
+      nextTechnicianColorIndex++;
     } else if (entity_type === 'teams') {
       const name = getMapped(r, 'name');
       if (!name) {

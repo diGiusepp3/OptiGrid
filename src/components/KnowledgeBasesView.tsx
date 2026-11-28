@@ -96,16 +96,11 @@ type TechnicianWithCalendarColor = Technician & { calendar_color?: string };
 function technicianCalendarColor(technician: Technician, fallbackIndex: number): string {
   const color = (technician as TechnicianWithCalendarColor).calendar_color;
   const normalizedIndex = ((fallbackIndex % TECHNICIAN_CALENDAR_COLORS.length) + TECHNICIAN_CALENDAR_COLORS.length) % TECHNICIAN_CALENDAR_COLORS.length;
-  return color || TECHNICIAN_CALENDAR_COLORS[normalizedIndex];
+  return color && /^#[0-9A-F]{6}$/i.test(color) ? color : TECHNICIAN_CALENDAR_COLORS[normalizedIndex];
 }
 
 function nextTechnicianCalendarColor(technicians: Technician[]): string {
-  const lastColor = technicians.length
-    ? (technicians[technicians.length - 1] as TechnicianWithCalendarColor).calendar_color
-    : undefined;
-  const lastColorIndex = TECHNICIAN_CALENDAR_COLORS.indexOf(lastColor as (typeof TECHNICIAN_CALENDAR_COLORS)[number]);
-  const nextIndex = lastColorIndex >= 0 ? (lastColorIndex + 1) % TECHNICIAN_CALENDAR_COLORS.length : technicians.length % TECHNICIAN_CALENDAR_COLORS.length;
-  return TECHNICIAN_CALENDAR_COLORS[nextIndex];
+  return TECHNICIAN_CALENDAR_COLORS[technicians.length % TECHNICIAN_CALENDAR_COLORS.length];
 }
 
 export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({

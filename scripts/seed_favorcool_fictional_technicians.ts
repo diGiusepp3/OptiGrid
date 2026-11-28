@@ -1,4 +1,5 @@
 import { db } from '../server/db.ts';
+import { technicianCalendarColorAt } from '../server/technician-color.ts';
 
 const companyId = 'comp_favorcool';
 const createdAt = new Date().toISOString();
@@ -106,7 +107,7 @@ async function seed() {
 
         await tx.prepare(`
           INSERT INTO technicians (
-            id, company_id, name, employment_type, main_warehouse_id,
+            id, company_id, name, calendar_color, employment_type, main_warehouse_id,
             alternative_warehouse_ids_json, start_location, working_hours_json,
             availability_notes, unavailable_dates_json, skills_json,
             supported_brands_json, supported_install_types_json,
@@ -114,11 +115,12 @@ async function seed() {
             can_act_as_helper, can_lead_team, can_join_dynamic_teams,
             daily_capacity_hours, experience_years, operational_restrictions,
             notes, validation_status, source, archived, created_at, updated_at
-          ) VALUES (?, ?, ?, 'werknemer', ?, '[]', '', ?, ?, '[]', ?, '[]', '[]', NULL, 0, NULL, 1, 0, 1, 8, 0, ?, ?, 'te_controleren', 'handmatige_invoer', 0, ?, ?)
+          ) VALUES (?, ?, ?, ?, 'werknemer', ?, '[]', '', ?, ?, '[]', ?, '[]', '[]', NULL, 0, NULL, 1, 0, 1, 8, 0, ?, ?, 'te_controleren', 'handmatige_invoer', 0, ?, ?)
         `).run(
           `fc_fake_tech_${String(number).padStart(3, '0')}`,
           companyId,
           `FICTIEF · ${roster[index]}`,
+          technicianCalendarColorAt(index),
           depot.id,
           JSON.stringify(workingHours),
           'FICTIEVE SIMULATIE · ma-vr 07:30-16:30; geen echte beschikbaarheid.',
