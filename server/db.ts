@@ -1,4 +1,4 @@
-import crypto from 'node:crypto';
+﻿import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -172,6 +172,7 @@ export async function initDatabase(): Promise<void> {
   }
   const schemaPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'schema.mysql.sql');
   await db.exec(await fs.readFile(schemaPath, 'utf8'));
+  await ensureWorkflowSchema();
   await ensureTechnicianCalendarColor();
   await ensureCompanyColumn('contact_email', "VARCHAR(320) NOT NULL DEFAULT ''");
   await ensureCompanyColumn('tenant_slug', "VARCHAR(191) NOT NULL DEFAULT ''");
@@ -191,6 +192,54 @@ export async function initDatabase(): Promise<void> {
     if (Number(configured?.count || 0) === 0) await seedDefaultCompanyConfig(favorCool.id, 2);
   }
   await ensureBootstrapUsers();
+  await seedMissingPreliminaryDurationRules();
+}
+
+async function seedMissingPreliminaryDurationRules(): Promise<void> {
+  const companies = await db.prepare(`SELECT id FROM companies`).all<{ id: string }>();
+  const defaults = [
+    ['preliminary_duration_fixed_minutes', 'Voorlopige vaste installatietijd (minuten)', 60],
+    ['preliminary_duration_per_indoor_unit_minutes', 'Voorlopige tijd per binnenunit (minuten)', 180],
+    ['preliminary_duration_team_size', 'Ploeggrootte voor voorlopige duurinschatting', 2],
+  ] as const;
+  for (const company of companies) for (const [key, label, value] of defaults) {
+    const present = await db.prepare(`SELECT id FROM business_rules WHERE company_id = ? AND rule_key = ? LIMIT 1`).get(company.id, key);
+    if (present) continue;
+    await db.prepare(`
+      INSERT INTO business_rules (id, company_id, category, rule_key, label, description, rule_type, value_json, enabled, updated_at)
+      VALUES (?, ?, 'Planning', ?, ?, 'Configureerbare voorlopige fallback wanneer geen betrouwbare duurhistoriek beschikbaar is; geen vaste bedrijfsregel.', 'numeriek', ?, 1, ?)
+    `).run(uid('rule'), company.id, key, label, JSON.stringify(value), nowIso());
+  }
+}
+
+async function ensureWorkflowSchema(): Promise<void> {
+  const existingWorkflowStatus = await db.prepare(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs' AND COLUMN_NAME = 'workflow_status'`
+  ).get<{ COLUMN_NAME: string }>();
+  for (const [name, definition] of [
+    ['workflow_status', "VARCHAR(32) NOT NULL DEFAULT 'nieuw_binnengekomen'"],
+    ['workflow_version', 'INT NOT NULL DEFAULT 1'],
+  ] as const) {
+    const column = await db.prepare(
+      `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs' AND COLUMN_NAME = ?`
+    ).get<{ COLUMN_NAME: string }>(name);
+    if (!column) await db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
+  }
+  if (!existingWorkflowStatus) {
+    await db.exec(`UPDATE jobs j SET workflow_status = CASE
+      WHEN j.planning_status IN ('bevestigd', 'voltooid') OR EXISTS (SELECT 1 FROM appointments a WHERE a.company_id = j.company_id AND a.job_id = j.id AND a.status = 'bevestigd') THEN 'ingepland'
+      WHEN j.planning_status IN ('voorstel', 'gereserveerd') OR EXISTS (SELECT 1 FROM appointments a WHERE a.company_id = j.company_id AND a.job_id = j.id AND a.status IN ('voorstel', 'gereserveerd')) THEN 'ai_planner'
+      WHEN j.planning_status IN ('wacht_op_info', 'uitzondering') THEN 'in_voorbereiding'
+      ELSE 'nieuw_binnengekomen' END`);
+  }
+  const idempotency = await db.prepare(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'appointments' AND COLUMN_NAME = 'idempotency_key'`
+  ).get<{ COLUMN_NAME: string }>();
+  if (!idempotency) await db.exec('ALTER TABLE appointments ADD COLUMN idempotency_key VARCHAR(191) NULL');
+  const uniqueKey = await db.prepare(
+    `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'appointments' AND INDEX_NAME = 'uq_appointments_idempotency'`
+  ).get<{ INDEX_NAME: string }>();
+  if (!uniqueKey) await db.exec('ALTER TABLE appointments ADD UNIQUE KEY uq_appointments_idempotency (company_id, idempotency_key)');
 }
 
 async function ensureBootstrapUsers(): Promise<void> {
@@ -257,6 +306,9 @@ async function ensureTechnicianCalendarColor(): Promise<void> {
 export async function seedDefaultCompanyConfig(companyId: string, maxIndoorUnits = 2): Promise<void> {
   const ts = nowIso();
   const defaultRules = [
+    ['Planning', 'preliminary_duration_fixed_minutes', 'Voorlopige vaste installatietijd (minuten)', 'Configureerbare voorlopige duurfallback; geen vaste bedrijfsregel.', 'numeriek', 60, true],
+    ['Planning', 'preliminary_duration_per_indoor_unit_minutes', 'Voorlopige tijd per binnenunit (minuten)', 'Configureerbare voorlopige duurfallback; geen vaste bedrijfsregel.', 'numeriek', 180, true],
+    ['Planning', 'preliminary_duration_team_size', 'Ploeggrootte voor voorlopige duurinschatting', 'Configureerbare voorlopige duurfallback; geen vaste bedrijfsregel.', 'numeriek', 2, true],
     ['Planning', 'max_indoor_units', 'Testscope: maximaal aantal binnenunits per opdracht', `Expliciete testscope van maximaal ${maxIndoorUnits} binnenunits; valideer deze waarde vóór operationeel gebruik.`, 'harde_beperking', maxIndoorUnits, true],
     ['Planning', 'allow_preliminary_simulation', 'Voorlopige simulaties toestaan bij ontbrekende info', 'Configureerbare suggestie; nog niet gevalideerd voor dit bedrijf.', 'voorwaardelijk', false, false],
     ['Personeel', 'require_driving_license', 'Rijbewijs B vereist voor zelfstandige verplaatsing', 'Configureerbare suggestie; bedrijfsbeleid nog niet bevestigd.', 'harde_beperking', true, false],

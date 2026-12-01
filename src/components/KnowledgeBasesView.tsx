@@ -554,8 +554,8 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
     } else if (section === 'toestellen') {
       exportBelgianCsv(
         'optigrid_toestellen.csv',
-        ['Merk', 'Model', 'Categorie', 'Type', 'Split', 'Vermogen_kW', 'Duur_min', 'Complexiteit'],
-        devices.map((d) => [d.brand, d.model, d.product_category, d.unit_type, d.split_type, d.capacity_kw, d.historical_duration_minutes, d.installation_complexity])
+        ['Merk', 'Model', 'Categorie', 'Type', 'Split', 'Vermogen_kW', 'Afmetingen', 'Gewicht_kg', 'Compatibele_toestellen', 'Installatievereisten', 'Vereiste_competenties', 'Duur_min', 'Complexiteit'],
+        devices.map((d) => [d.brand, d.model, d.product_category, d.unit_type, d.split_type, d.capacity_kw, d.dimensions, d.weight_kg, d.compatible_devices.join(', '), d.installation_requirements.join(', '), d.required_skills.join(', '), d.historical_duration_minutes, d.installation_complexity])
       );
     } else if (section === 'magazijnen') {
       exportBelgianCsv(
@@ -804,6 +804,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
     () => [
       { title: 'Merk', field: 'brand', editor: 'input', minWidth: 110 },
       { title: 'Model', field: 'model', editor: 'input', minWidth: 150 },
+      { title: 'Categorie', field: 'product_category', editor: 'input', minWidth: 130 },
       {
         title: 'Type',
         field: 'unit_type',
@@ -819,6 +820,8 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
         width: 110,
       },
       { title: 'Vermogen (kW)', field: 'capacity_kw', editor: 'number', hozAlign: 'right', width: 115 },
+      { title: 'Afmetingen', field: 'dimensions', editor: 'input', minWidth: 150, formatter: (cell: any) => cell.getValue() || 'Niet ingevuld' },
+      { title: 'Gewicht (kg)', field: 'weight_kg', editor: 'number', hozAlign: 'right', width: 115, formatter: (cell: any) => cell.getValue() == null ? 'Niet ingevuld' : cell.getValue() },
       { title: 'Vereiste competenties', field: 'skills_text', editor: 'input', minWidth: 160 },
       { title: 'Hist. duur (min)', field: 'historical_duration_minutes', editor: 'number', hozAlign: 'right', width: 125 },
       {
@@ -1092,7 +1095,7 @@ export const KnowledgeBasesView: React.FC<KnowledgeBasesViewProps> = ({
                       .split(',')
                       .map((s) => s.trim())
                       .filter(Boolean);
-                  } else if (field === 'capacity_kw' || field === 'historical_duration_minutes') {
+                  } else if (field === 'capacity_kw' || field === 'weight_kg' || field === 'historical_duration_minutes') {
                     patch[field] = value === '' || value === null ? null : Number(value);
                   } else {
                     patch[field] = value;

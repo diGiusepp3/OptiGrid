@@ -110,6 +110,8 @@ async function openBaileysSocket(): Promise<{ socket: SocketLike; saveCreds: () 
     markOnlineOnConnect: false,
     browser: ['OptiGrid', 'Chrome', '1.0.0'],
     syncFullHistory: false,
+    // The test connector only needs live appointment replies; skip WhatsApp history replay.
+    shouldSyncHistoryMessage: () => false,
   });
   const tighten = async (directory: string): Promise<void> => {
     await fs.chmod(directory, 0o700).catch(() => undefined);

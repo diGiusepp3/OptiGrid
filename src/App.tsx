@@ -11,12 +11,14 @@ import { AIQuestionsView } from './components/AIQuestionsView';
 import { BusinessRulesView } from './components/BusinessRulesView';
 import { CalendarView } from './components/CalendarView';
 import { DashboardView } from './components/DashboardView';
+import { DocsView } from './components/DocsView';
 import { ExceptionsView } from './components/ExceptionsView';
 import { ImportCenterView, type ImportEntityType } from './components/ImportCenterView';
 import { JobsView } from './components/JobsView';
 import { KnowledgeBasesView, type KnowledgeSection } from './components/KnowledgeBasesView';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { OptiGridLiveView } from './components/OptiGridLiveView';
+import { PlanningWorkflowView } from './components/PlanningWorkflowView';
 import { SelfLearningView } from './components/SelfLearningView';
 import { WhatsAppConnectView } from './components/WhatsAppConnectView';
 import { Sidebar, type NavRoute } from './components/Sidebar';
@@ -43,7 +45,7 @@ export default function App() {
     return saved ? saved === 'dark' : true;
   });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [route, setRoute] = useState<NavRoute>('dashboard');
+  const [route, setRoute] = useState<NavRoute>(() => window.location.pathname === '/docs' ? 'docs' : 'dashboard');
 
   const [companies, setCompanies] = useState<Company[]>([]);
   const [auth, setAuth] = useState<AuthSession | null>(null);
@@ -66,6 +68,7 @@ export default function App() {
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [selectedWhatsAppJobId, setSelectedWhatsAppJobId] = useState<string | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeWorkflowJobId, setActiveWorkflowJobId] = useState<string | null>(null);
   const [planningRunning, setPlanningRunning] = useState(false);
 
   const [triggerCreateJob, setTriggerCreateJob] = useState(false);
@@ -181,6 +184,9 @@ export default function App() {
 
   const handleRunPlanning = async (jobId?: string, simulationMode = false, targetStartDate?: string) => {
     if (!activeCompanyId) return;
+    setActiveWorkflowJobId(null);
+    setActiveRunId(null);
+    setRoute('optigrid-live');
     setPlanningRunning(true);
     setBannerMsg(null);
     try {
@@ -203,6 +209,32 @@ export default function App() {
       });
     } catch (err: any) {
       setBannerMsg({ type: 'err', text: err.message || 'Geen ongeplande opdrachten of planningsfout.' });
+    } finally {
+      setPlanningRunning(false);
+    }
+  };
+
+  const handleStartWorkflowAdvice = async (jobId: string) => {
+    if (!activeCompanyId) throw new Error('Er is geen actief bedrijf geselecteerd.');
+    setActiveWorkflowJobId(jobId);
+    setActiveRunId(null);
+    setRoute('optigrid-live');
+    setPlanningRunning(true);
+    setBannerMsg(null);
+    try {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/planning-advice`, {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ company_id: activeCompanyId }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Analyse mislukt (${response.status})`);
+      const [updatedRuns] = await Promise.all([api.getPlanningRuns(activeCompanyId), refreshCompanyData()]);
+      setRuns(updatedRuns);
+      setActiveRunId(payload.run_id || updatedRuns.find((run) => run.job_id === jobId)?.id || null);
+    } catch (err: any) {
+      setBannerMsg({ type: 'err', text: err.message || 'Analyse kon niet worden gestart.' });
+      setActiveWorkflowJobId(null);
+      throw err;
     } finally {
       setPlanningRunning(false);
     }
@@ -285,6 +317,15 @@ export default function App() {
   const isPlatformAdmin = auth?.user?.role === 'platform_admin';
   useEffect(() => { if (!isPlatformAdmin && route === 'bedrijven') setRoute('dashboard'); }, [isPlatformAdmin, route]);
 
+  useEffect(() => {
+    const syncDocsRoute = () => {
+      if (window.location.pathname === '/docs') setRoute('docs');
+      else if (route === 'docs') setRoute('dashboard');
+    };
+    window.addEventListener('popstate', syncDocsRoute);
+    return () => window.removeEventListener('popstate', syncDocsRoute);
+  }, [route]);
+
   if (!authLoaded) return <div className="min-h-screen grid place-items-center bg-[#0B1220] text-[#36D9AE]">OptiGrid laden…</div>;
   if (!auth?.user) return <LoginScreen onLogin={setAuth} />;
   if (auth.user.must_change_password) return <ChangePasswordScreen onChanged={setAuth} onLogout={handleLogout} />;
@@ -304,6 +345,7 @@ export default function App() {
     'ai-planner': 'AI Planner',
     kalender: 'Kalender',
     opdrachten: 'Opdrachten',
+    'planning-workflow': 'Planning Workflow',
     uitzonderingen: 'Uitzonderingen',
     techniekers: 'Techniekers',
     teams: 'Teams',
@@ -323,6 +365,7 @@ export default function App() {
     'ai-instellingen': 'AI-instellingen',
     activiteitenlog: 'Activiteitenlog',
     onboarding: 'Bedrijfs-onboarding',
+    docs: 'Documentatie',
   };
 
   return (
@@ -331,6 +374,9 @@ export default function App() {
         activeRoute={route}
         onNavigate={(r) => {
           setRoute(r);
+          const nextPath = r === 'docs' ? '/docs' : '/';
+          if (window.location.pathname !== nextPath) window.history.pushState({}, '', nextPath);
+          if (r !== 'optigrid-live') setActiveWorkflowJobId(null);
           if (r !== 'opdrachten') setSelectedJobId(null);
         }}
         collapsed={sidebarCollapsed}
@@ -406,6 +452,7 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 p-6 max-w-[1600px] w-full mx-auto">
+          {route === 'docs' && <DocsView />}
           {route === 'dashboard' && (
             <DashboardView
               company={activeCompany}
@@ -421,6 +468,8 @@ export default function App() {
           {route === 'optigrid-live' && (
             <OptiGridLiveView
               companyId={activeCompanyId}
+              initialJobId={activeWorkflowJobId}
+              workflowMode={Boolean(activeWorkflowJobId)}
               jobs={jobs}
               technicians={technicians}
               warehouses={warehouses}
@@ -429,6 +478,13 @@ export default function App() {
               activeRunId={activeRunId}
               onSelectRun={setActiveRunId}
               onRunPlanning={(jid, sim) => handleRunPlanning(jid, sim)}
+              onWorkflowAdviceComplete={async (jobId, runId) => {
+                await refreshCompanyData();
+                const updatedRuns = await api.getPlanningRuns(activeCompanyId);
+                setRuns(updatedRuns);
+                setActiveRunId(runId || updatedRuns.find((run) => run.job_id === jobId)?.id || null);
+                setActiveWorkflowJobId(jobId);
+              }}
               onConfirmAppointment={async (apptId) => {
                 await api.updateAppointment(apptId, { status: 'bevestigd' });
                 await refreshCompanyData();
@@ -443,11 +499,38 @@ export default function App() {
             />
           )}
 
+          {route === 'planning-workflow' && (
+            <PlanningWorkflowView
+              companyId={activeCompanyId}
+              onStartAdvice={handleStartWorkflowAdvice}
+              onOpenJob={(jobId) => {
+                setSelectedJobId(jobId);
+                setRoute('opdrachten');
+              }}
+              onOpenLive={(jobId) => {
+                const latestRun = runs.find((run) => run.job_id === jobId);
+                setActiveRunId(latestRun?.id || null);
+                setActiveWorkflowJobId(jobId);
+                setRoute('optigrid-live');
+              }}
+              onWorkflowChanged={async (jobId, showLive) => {
+                await refreshCompanyData();
+                if (showLive) {
+                  const updatedRuns = await api.getPlanningRuns(activeCompanyId);
+                  setRuns(updatedRuns);
+                  setActiveRunId(updatedRuns.find((run) => run.job_id === jobId)?.id || null);
+                  setActiveWorkflowJobId(jobId);
+                  setRoute('optigrid-live');
+                }
+              }}
+            />
+          )}
+
           {route === 'whatsapp' && <WhatsAppConnectView
             companyId={activeCompanyId}
             initialJobId={selectedWhatsAppJobId}
             onDataChanged={refreshCompanyData}
-            onOpenLive={() => { setActiveRunId(null); setRoute('optigrid-live'); }}
+            onOpenLive={() => { setActiveWorkflowJobId(null); setActiveRunId(null); setRoute('optigrid-live'); }}
           />}
 
           {route === 'kalender' && (

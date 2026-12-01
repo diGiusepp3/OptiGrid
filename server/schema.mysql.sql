@@ -1,4 +1,4 @@
--- MySQL 8.0.13+: TEXT/LONGTEXT defaults are expressions in this version range.
+﻿-- MySQL 8.0.13+: TEXT/LONGTEXT defaults are expressions in this version range.
 -- Company ownership is cascaded; job-owned records cascade with the job; optional resource refs restrict deletion.
 -- Composite tenant keys prevent a row from referencing another company's job or resource.
     CREATE TABLE IF NOT EXISTS companies (
@@ -175,6 +175,8 @@
       suggested_team_size INT,
       customer_preferences LONGTEXT NOT NULL DEFAULT (''),
       planning_status LONGTEXT NOT NULL DEFAULT ('ongepland'),
+      workflow_status VARCHAR(32) NOT NULL DEFAULT 'nieuw_binnengekomen',
+      workflow_version INT NOT NULL DEFAULT 1,
       ai_analysis_json LONGTEXT,
       ai_analysis_validated INT NOT NULL DEFAULT 0,
       priority LONGTEXT NOT NULL DEFAULT ('normaal'),
@@ -243,6 +245,7 @@
       team_id VARCHAR(191),
       warehouse_id VARCHAR(191),
       status LONGTEXT NOT NULL DEFAULT ('voorstel'),
+      idempotency_key VARCHAR(191),
       is_simulation INT NOT NULL DEFAULT 0,
       assumptions_json LONGTEXT NOT NULL DEFAULT ('[]'),
       notes LONGTEXT NOT NULL DEFAULT (''),
@@ -253,7 +256,58 @@
       CONSTRAINT fk_appointments_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
       CONSTRAINT fk_appointments_job_id FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE,
       CONSTRAINT fk_appointments_team_id FOREIGN KEY (company_id, team_id) REFERENCES teams (company_id, id) ON DELETE RESTRICT,
-      CONSTRAINT fk_appointments_warehouse_id FOREIGN KEY (company_id, warehouse_id) REFERENCES warehouses (company_id, id) ON DELETE RESTRICT
+      CONSTRAINT fk_appointments_warehouse_id FOREIGN KEY (company_id, warehouse_id) REFERENCES warehouses (company_id, id) ON DELETE RESTRICT,
+      UNIQUE KEY uq_appointments_idempotency (company_id, idempotency_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+    CREATE TABLE IF NOT EXISTS workflow_advice (
+      id VARCHAR(191) PRIMARY KEY,
+      company_id VARCHAR(191) NOT NULL,
+      job_id VARCHAR(191) NOT NULL,
+      version INT NOT NULL,
+      run_id VARCHAR(191) NOT NULL,
+      status VARCHAR(24) NOT NULL,
+      summary_text LONGTEXT NOT NULL,
+      advice_json LONGTEXT NOT NULL,
+      decided_by VARCHAR(191),
+      decided_at VARCHAR(40),
+      created_at VARCHAR(40) NOT NULL,
+      UNIQUE KEY uq_workflow_advice_job_version (company_id, job_id, version),
+      KEY idx_workflow_advice_job (company_id, job_id, created_at),
+      CONSTRAINT fk_workflow_advice_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
+      CONSTRAINT fk_workflow_advice_job FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+    CREATE TABLE IF NOT EXISTS booking_links (
+      id VARCHAR(191) PRIMARY KEY,
+      company_id VARCHAR(191) NOT NULL,
+      job_id VARCHAR(191) NOT NULL,
+      advice_id VARCHAR(191) NOT NULL,
+      token_hash CHAR(64) NOT NULL UNIQUE,
+      expires_at VARCHAR(40) NOT NULL,
+      revoked_at VARCHAR(40),
+      used_at VARCHAR(40),
+      created_by VARCHAR(191) NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      KEY idx_booking_links_job (company_id, job_id),
+      CONSTRAINT fk_booking_links_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
+      CONSTRAINT fk_booking_links_job FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE,
+      CONSTRAINT fk_booking_links_advice FOREIGN KEY (advice_id) REFERENCES workflow_advice (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+    CREATE TABLE IF NOT EXISTS workflow_events (
+      id VARCHAR(191) PRIMARY KEY,
+      company_id VARCHAR(191) NOT NULL,
+      job_id VARCHAR(191) NOT NULL,
+      run_id VARCHAR(191),
+      event_type VARCHAR(64) NOT NULL,
+      status VARCHAR(32) NOT NULL,
+      summary_text LONGTEXT NOT NULL,
+      evidence_json LONGTEXT NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      KEY idx_workflow_events_job (company_id, job_id, created_at),
+      CONSTRAINT fk_workflow_events_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
+      CONSTRAINT fk_workflow_events_job FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
     CREATE TABLE IF NOT EXISTS ai_questions (

@@ -460,12 +460,23 @@ export const JobsView: React.FC<JobsViewProps> = ({
                           <p className="text-xs text-slate-500">Geen toestellen gekoppeld aan deze opdracht.</p>
                         ) : (
                           <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                            {job.products.map((p, i) => (
-                              <div key={i} className="py-2.5 flex items-center justify-between text-xs">
-                                <span className="font-semibold text-[#0B1220] dark:text-[#F0F5F9]">{p.name}</span>
-                                <span className="font-mono text-slate-500">{p.quantity}x · {p.unit_type || 'unit'}</span>
-                              </div>
-                            ))}
+                            {job.products.map((p, i) => {
+                              const device = devices.find((item) => item.id === p.device_id)
+                                || devices.find((item) => item.model.trim().toLowerCase() === p.name.trim().toLowerCase());
+                              const specs = device ? [
+                                device.capacity_kw == null ? 'Vermogen onbekend' : `${device.capacity_kw} kW`,
+                                device.dimensions || 'Afmetingen onbekend',
+                                device.weight_kg == null ? 'Gewicht onbekend' : `${device.weight_kg} kg`,
+                              ] : ['Geen toestelspecificaties gekoppeld'];
+                              return <div key={i} className="py-2.5 flex items-start justify-between gap-3 text-xs">
+                                <div>
+                                  <span className="font-semibold text-[#0B1220] dark:text-[#F0F5F9]">{p.name}</span>
+                                  <div className="mt-1 text-slate-500">{specs.join(' · ')}</div>
+                                  {device?.installation_requirements.length ? <div className="mt-1 text-slate-500">Installatie: {device.installation_requirements.join(', ')}</div> : null}
+                                </div>
+                                <span className="shrink-0 font-mono text-slate-500">{p.quantity}x · {p.unit_type || 'unit'}</span>
+                              </div>;
+                            })}
                           </div>
                         )}
                       </div>
@@ -1168,7 +1179,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
                   <option value="">— Kies toestel (optioneel) —</option>
                   {devices.map((d) => (
                     <option key={d.id} value={d.id}>
-                      {d.brand} {d.model} ({d.split_type})
+                      {d.brand} {d.model} ({d.split_type}) · {d.weight_kg == null ? 'gewicht onbekend' : `${d.weight_kg} kg`}
                     </option>
                   ))}
                 </select>

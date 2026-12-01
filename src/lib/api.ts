@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   ActivityLog,
   AIQuestion,
   Appointment,
@@ -84,6 +84,20 @@ export type WhatsAppInboxState = {
   message: string;
 };
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly details: Record<string, unknown>;
+
+  constructor(message: string, status: number, code?: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
 async function req<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
@@ -93,12 +107,35 @@ async function req<T>(url: string, options?: RequestInit): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (data.code === 'AUTH_REQUIRED') window.dispatchEvent(new Event('og-auth-required'));
-    throw new Error(data.error || `Serverfout (${res.status})`);
+    throw new ApiError(data.error || `Serverfout (${res.status})`, res.status, data.code, data);
   }
   return data as T;
 }
 
 export const api = {
+  getPublicBooking: (token: string) => req<{
+    job: {
+      reference_code: string;
+      city: string;
+      service_type: string;
+      indoor_unit_count: number | null;
+    };
+    advice: { duration_minutes: number | null };
+    expires_at: string;
+  } | {
+    confirmed: true;
+    appointment: { id: string; start_iso: string; end_iso: string; status: 'bevestigd' };
+  }>(`/api/public/booking/${encodeURIComponent(token)}`, { cache: 'no-store' }),
+  getPublicBookingSlots: (token: string, from: string, to: string) => req<{
+    slots: { start_iso: string; end_iso: string; label: string }[];
+  }>(`/api/public/booking/${encodeURIComponent(token)}/slots?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, {
+    cache: 'no-store',
+  }),
+  confirmPublicBooking: (token: string, body: { start_iso: string; end_iso: string; idempotency_key: string }) =>
+    req<{ confirmed: true; appointment: { id: string; start_iso: string; end_iso: string; status: 'bevestigd' } }>(
+      `/api/public/booking/${encodeURIComponent(token)}/confirm`,
+      { method: 'POST', body: JSON.stringify(body), cache: 'no-store' },
+    ),
   getAuthSession: () => req<AuthSession>('/api/auth/session'),
   login: (username: string, password: string) => req<AuthSession>('/api/auth/login', {
     method: 'POST', body: JSON.stringify({ username, password }),

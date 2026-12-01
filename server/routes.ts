@@ -14,7 +14,7 @@ import type {
   Technician,
   Warehouse,
 } from '../src/types.ts';
-import { db, DEFAULT_WORKING_HOURS, nowIso, seedDefaultCompanyConfig, uid } from './db.ts';
+import { db, DEFAULT_WORKING_HOURS, nowIso, seedDefaultCompanyConfig, uid, type QueryRunner } from './db.ts';
 import { DEFAULT_TECHNICIAN_CALENDAR_COLOR, isTechnicianCalendarColor, technicianCalendarColorAt } from './technician-color.ts';
 import { getAdapterStatusSummary } from './adapters.ts';
 import {
@@ -25,7 +25,7 @@ import {
   suggestImportColumnMappingWithCodex,
 } from './codex.ts';
 import { defaultScheduler } from './scheduler.ts';
-import { authRoutes, requirePasswordChangeComplete, requireSameOrigin, requireSession } from './auth.ts';
+import { authRoutes, requestOriginIsSame, requirePasswordChangeComplete, requireSameOrigin, requireSession } from './auth.ts';
 import { hashPassword } from './auth-crypto.ts';
 import { isAllowedWhatsAppCustomerNumber, whatsappManager, WHATSAPP_CLIENT_NUMBER, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
@@ -33,8 +33,149 @@ import { validatedPhotoQuestionHash } from './photo-question-cache.ts';
 import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWorkers } from './whatsapp-queue.ts';
 import { isWhatsAppSlotExpired, whatsappSlotExpiresAt, WHATSAPP_PRECONSENT_APPOINTMENT_STATUS, WHATSAPP_PRECONSENT_JOB_STATUS } from './whatsapp-reservation.ts';
 import { isWhatsAppCustomerAnswerComplete } from './whatsapp-answer.ts';
+import { approvedTeamMatches, canTransitionWorkflow, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired, isValidWorkflowState, workflowStates } from './workflow-security.ts';
 
 export const apiRouter = express.Router();
+
+export async function recoverInterruptedPlanningRuns(): Promise<void> {
+  const completedAt = nowIso();
+  await db.prepare(`UPDATE planning_runs SET status = 'mislukt', summary_text = ?, completed_at = ? WHERE status = 'actief'`)
+    .run('De server is herstart voordat deze synchrone planningrun was afgerond.', completedAt);
+}
+
+const publicBookingRate = new Map<string, { count: number; resetAt: number }>();
+const publicBookingRateWindowMs = 15 * 60_000;
+function allowPublicBookingRequest(req: Request, res: Response): boolean {
+  const key = `${req.ip || 'unknown'}:${req.method}`;
+  const now = Date.now();
+  const current = publicBookingRate.get(key);
+  if (!current || current.resetAt <= now) {
+    publicBookingRate.set(key, { count: 1, resetAt: now + publicBookingRateWindowMs });
+    return true;
+  }
+  current.count++;
+  if (current.count > 90) {
+    res.setHeader('Retry-After', String(Math.ceil((current.resetAt - now) / 1000)));
+    res.status(429).json({ error: 'Te veel verzoeken. Probeer het later opnieuw.', code: 'RATE_LIMITED' });
+    return false;
+  }
+  return true;
+}
+
+function bookingTokenHash(token: string): string { return hashBookingToken(token); }
+function adviceDuration(raw: string | null | undefined, fallback: number | null): number | null {
+  const value = safeJsonParse<any>(raw, {}).duration_minutes;
+  if (value === null || value === undefined || value === '') return fallback;
+  return Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+}
+function bookingSlotMatchesApprovedTeams(slot: Appointment, teams: any[]): boolean {
+  return approvedTeamMatches(slot, teams.filter((team) => Array.isArray(team.technician_ids)));
+}
+
+async function resolveBookingToken(token: string): Promise<{ link: any; job: any; advice: any } | null> {
+  if (!/^[a-f0-9]{64}$/i.test(token)) return null;
+  const row = await db.prepare(`
+    SELECT bl.*, j.reference_code, j.city, j.description, j.products_json, j.indoor_unit_count,
+      j.customer_name, j.customer_email, j.company_id AS job_company_id, j.workflow_status,
+      wa.version AS advice_version, wa.status AS advice_status, wa.summary_text, wa.advice_json
+    FROM booking_links bl
+    JOIN jobs j ON j.company_id = bl.company_id AND j.id = bl.job_id
+    JOIN workflow_advice wa ON wa.id = bl.advice_id AND wa.company_id = bl.company_id AND wa.job_id = bl.job_id
+    WHERE bl.token_hash = ? LIMIT 1
+  `).get<any>(bookingTokenHash(token));
+  if (!row) return null;
+  return { link: row, job: row, advice: row };
+}
+
+function publicBookingError(res: Response, found: any): boolean {
+  if (!found) { res.status(404).json({ error: 'Deze boekingslink is ongeldig.', code: 'BOOKING_LINK_INVALID' }); return true; }
+  if (found.link.revoked_at) { res.status(404).json({ error: 'Deze boekingslink is ingetrokken.', code: 'BOOKING_LINK_REVOKED' }); return true; }
+  if (isBookingLinkExpired(found.link.expires_at)) { res.status(410).json({ error: 'Deze boekingslink is verlopen.', code: 'BOOKING_LINK_EXPIRED' }); return true; }
+  if (found.advice.advice_status !== 'approved' || found.job.workflow_status !== 'in_afwachting') {
+    res.status(409).json({ error: 'De goedgekeurde boeking is niet meer actief.', code: 'BOOKING_NOT_CURRENT' }); return true;
+  }
+  return false;
+}
+
+// Public customer-link endpoints are registered before the authenticated API middleware.
+apiRouter.get('/public/booking/:token', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (!allowPublicBookingRequest(req, res)) return;
+  const found = await resolveBookingToken(String(req.params.token || ''));
+  if (found && found.link.used_at) {
+    const appointment = await db.prepare(`SELECT id, start_iso, end_iso, status FROM appointments WHERE company_id = ? AND job_id = ? AND status = 'bevestigd' ORDER BY created_at DESC LIMIT 1`).get<any>(found.link.company_id, found.link.job_id);
+    if (appointment) return res.json({ confirmed: true, appointment: { id: appointment.id, start_iso: appointment.start_iso, end_iso: appointment.end_iso, status: appointment.status } });
+  }
+  if (publicBookingError(res, found)) return;
+  const advice = safeJsonParse<any>(found!.advice.advice_json, {});
+  res.json({
+    job: {
+      reference_code: found!.job.reference_code,
+      city: found!.job.city,
+      service_type: 'Airco-installatie',
+      indoor_unit_count: found!.job.indoor_unit_count,
+    },
+    advice: { duration_minutes: advice.duration_minutes ?? null },
+    expires_at: found!.link.expires_at,
+  });
+});
+
+apiRouter.get('/public/booking/:token/slots', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (!allowPublicBookingRequest(req, res)) return;
+  const found = await resolveBookingToken(String(req.params.token || ''));
+  if (publicBookingError(res, found)) return;
+  if (found!.link.used_at) return res.status(409).json({ error: 'Deze werkbon is al geboekt.', code: 'BOOKING_ALREADY_CONFIRMED' });
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from || '')) ? String(req.query.from) : new Date().toISOString().slice(0, 10);
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to || '')) ? String(req.query.to) : nextDateYmd(from, 7);
+  if (to <= from || nextDateYmd(from, 15) < to) return res.status(400).json({ error: 'Datumperiode moet maximaal 14 dagen omvatten.', code: 'INVALID_DATE_RANGE' });
+  const input = await loadWorkflowPlanningInput(found!.link.company_id, found!.link.job_id);
+  input.job.estimated_duration_minutes = adviceDuration(found!.advice.advice_json, input.job.estimated_duration_minutes);
+  if (input.photos.length === 0) return res.status(409).json({ error: 'Een werffoto is nodig om de installatieroute te documenteren voordat een tijdslot kan worden getoond.', code: 'SITE_PHOTO_REQUIRED' });
+  if (input.openQuestionsCount > 0) return res.json({ slots: [] });
+  const slots = await publicSlotsForToken(String(req.params.token), from, to);
+  res.json({ slots });
+});
+
+apiRouter.post('/public/booking/:token/confirm', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (!allowPublicBookingRequest(req, res)) return;
+  if (req.get('origin') && !requestOriginIsSame(req)) return res.status(403).json({ error: 'Cross-origin boeking geweigerd.', code: 'CROSS_ORIGIN_DENIED' });
+  const token = String(req.params.token || '');
+  const idempotencyKey = String(req.body?.idempotency_key || '');
+  const startIso = String(req.body?.start_iso || '');
+  const endIso = String(req.body?.end_iso || '');
+  if (!/^[\w-]{16,191}$/.test(idempotencyKey) || !Number.isFinite(Date.parse(startIso)) || !Number.isFinite(Date.parse(endIso)) || Date.parse(endIso) <= Date.parse(startIso)) {
+    return res.status(400).json({ error: 'Ongeldige boekingsgegevens.', code: 'INVALID_BOOKING_REQUEST' });
+  }
+  const found = await resolveBookingToken(token);
+  if (!found) return publicBookingError(res, found);
+  const prior = await db.prepare(`SELECT id, job_id, start_iso, end_iso, status FROM appointments WHERE company_id = ? AND idempotency_key = ?`).get<any>(found.link.company_id, idempotencyKey);
+  if (prior) {
+    if (!idempotencyRequestMatches(prior, { job_id: found.link.job_id, start_iso: startIso, end_iso: endIso })) return res.status(409).json({ error: 'Deze idempotentiesleutel is al voor een andere boeking gebruikt.', code: 'IDEMPOTENCY_KEY_REUSED' });
+    return res.json({ confirmed: true, appointment: { id: prior.id, start_iso: prior.start_iso, end_iso: prior.end_iso, status: prior.status } });
+  }
+  if (publicBookingError(res, found)) return;
+  try {
+    const result = await confirmCustomerBooking(found!, token, idempotencyKey, startIso, endIso);
+    res.status(201).json(result);
+  } catch (error: any) {
+    if (error?.code === 'BOOKING_ALREADY_CONFIRMED') return res.status(409).json({ error: 'Deze werkbon is al geboekt.', code: 'BOOKING_ALREADY_CONFIRMED' });
+    if (error?.code === 'BOOKING_SLOT_UNAVAILABLE') {
+      const current = await publicSlotsForToken(token, startIso.slice(0, 10), nextDateYmd(startIso.slice(0, 10), 7));
+      return res.status(409).json({ error: 'Dit tijdslot is intussen niet meer beschikbaar. Kies een nieuw moment.', code: 'BOOKING_SLOT_UNAVAILABLE', slots: current });
+    }
+    if (error?.code === 'SITE_PHOTO_REQUIRED') return res.status(409).json({ error: 'Voeg eerst een werffoto toe om de installatieroute te documenteren.', code: 'SITE_PHOTO_REQUIRED' });
+    if (error?.code === 'BOOKING_NOT_CURRENT') return res.status(409).json({ error: 'De goedgekeurde planningsvoorwaarden zijn gewijzigd.', code: 'BOOKING_NOT_CURRENT' });
+    if (error?.code === 'IDEMPOTENCY_KEY_REUSED') return res.status(409).json({ error: 'Deze idempotentiesleutel is al voor een andere boeking gebruikt.', code: 'IDEMPOTENCY_KEY_REUSED' });
+    if (error?.code === 'BOOKING_LINK_INVALID') return res.status(404).json({ error: 'Deze boekingslink is niet meer geldig.', code: 'BOOKING_LINK_INVALID' });
+    if (error?.code === 'BOOKING_LINK_EXPIRED') return res.status(410).json({ error: 'Deze boekingslink is verlopen.', code: 'BOOKING_LINK_EXPIRED' });
+    return res.status(500).json({ error: 'De boeking kon niet definitief worden vastgelegd.', code: 'BOOKING_CONFIRMATION_FAILED' });
+  }
+});
 
 async function handleIncomingWhatsAppMessage(message: { id: string; sender: string; text: string; timestamp: string }): Promise<{ companyId: string; jobId: string } | void> {
   if (!isAllowedWhatsAppCustomerNumber(message.sender)) return;
@@ -47,7 +188,8 @@ async function handleIncomingWhatsAppMessage(message: { id: string; sender: stri
   try {
     await processWhatsAppCustomerMessage(target.companyId, target.jobId, message.text, message.sender);
   } catch (error: any) {
-    await logActivity(target.companyId, 'OptiGrid WhatsApp', 'WhatsApp-automatisering overgedragen', 'job', target.jobId, error?.message || 'Automatische verwerking is mislukt; handmatige overname vereist.', 'handmatige_invoer');
+    const detail = String(error?.message || 'Automatische verwerking is mislukt.');
+    await placeWhatsAppInHandoff(target.companyId, target.jobId, detail, message.text);
   }
   return target;
 }
@@ -167,6 +309,262 @@ apiRouter.use(requireSession, requireSameOrigin, requirePasswordChangeComplete, 
   enforceTenantScope(req, res, next).catch(next);
 });
 
+const WORKFLOW_STATES = workflowStates;
+const WORKFLOW_TRANSITIONS: Record<string, string[]> = {
+  nieuw_binnengekomen: ['in_voorbereiding'],
+  in_voorbereiding: ['nieuw_binnengekomen', 'ai_planner'],
+  ai_planner: ['in_voorbereiding'],
+  in_afwachting: ['in_voorbereiding'],
+  ingepland: [],
+};
+
+async function saveWorkflowEvent(companyId: string, jobId: string, eventType: string, status: string, summary: string, evidence: unknown = {}, runId: string | null = null, runner: QueryRunner = db) {
+  const id = uid('wfe');
+  const ts = nowIso();
+  await runner.prepare(`INSERT INTO workflow_events (id, company_id, job_id, run_id, event_type, status, summary_text, evidence_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, companyId, jobId, runId, eventType, status, summary, JSON.stringify(evidence), ts);
+  return { id, timestamp: ts, step_id: eventType, status, message: summary, source_type: 'deterministische_regels' };
+}
+
+function createBookingToken(): string { return crypto.randomBytes(32).toString('hex'); }
+function bookingLinkExpiry(): Date {
+  const configured = Number(process.env.BOOKING_LINK_TTL_HOURS || 168);
+  const hours = Number.isFinite(configured) ? Math.max(1, Math.min(720, Math.floor(configured))) : 168;
+  return new Date(Date.now() + hours * 3_600_000);
+}
+
+apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const rows = await db.prepare(`
+    SELECT j.*, wa.id AS latest_advice_id, wa.status AS latest_advice_status, wa.summary_text AS latest_advice_summary,
+      JSON_UNQUOTE(JSON_EXTRACT(wa.advice_json, '$.approved_teams[0].team_id')) AS proposed_team_id, t.name AS proposed_team_name
+    FROM jobs j
+    LEFT JOIN workflow_advice wa ON wa.id = (SELECT wa2.id FROM workflow_advice wa2 WHERE wa2.company_id = j.company_id AND wa2.job_id = j.id ORDER BY wa2.version DESC LIMIT 1)
+    LEFT JOIN teams t ON t.company_id = j.company_id AND t.id = JSON_UNQUOTE(JSON_EXTRACT(wa.advice_json, '$.approved_teams[0].team_id'))
+    WHERE j.company_id = ? AND j.archived = 0 ORDER BY j.updated_at DESC
+  `).all(companyId) as any[];
+  const jobs = [];
+  for (const row of rows) {
+    if (!WORKFLOW_STATES.includes(row.workflow_status)) row.workflow_status = 'nieuw_binnengekomen';
+    const photos = await db.prepare(`SELECT COUNT(*) AS c FROM job_photos WHERE company_id = ? AND job_id = ?`).get<any>(companyId, row.id);
+    const questions = await db.prepare(`SELECT COUNT(*) AS c FROM ai_questions WHERE company_id = ? AND job_id = ? AND status = 'open'`).get<any>(companyId, row.id);
+    const missing: string[] = [];
+    if (!Number(photos?.c)) missing.push('Werffoto ontbreekt');
+    if (!row.installation_address && !row.city) missing.push('Installatielocatie ontbreekt');
+    if (Number(questions?.c)) missing.push(`${questions.c} open technische vraag/vragen`);
+    jobs.push({
+      id: row.id, company_id: row.company_id, reference_code: row.reference_code, customer_name: row.customer_name,
+      city: row.city, description: row.description, products: safeJsonParse(row.products_json, []),
+      indoor_unit_count: row.indoor_unit_count, estimated_duration_minutes: row.estimated_duration_minutes,
+      workflow_status: row.workflow_status, workflow_version: Number(row.workflow_version || 1),
+      latest_advice_id: row.latest_advice_id || null, latest_advice_status: row.latest_advice_status || null,
+      proposed_team_name: row.proposed_team_name || null, missing_information: missing,
+      next_action: ({ nieuw_binnengekomen: 'Neem in voorbereiding', in_voorbereiding: 'Controleer dossier en start AI-planner', ai_planner: row.latest_advice_status === 'pending' ? 'Beoordeel planningsadvies' : 'Genereer planningsadvies', in_afwachting: 'Wacht op klantbevestiging', ingepland: 'Installatie uitvoeren' } as Record<string,string>)[row.workflow_status],
+      updated_at: row.updated_at,
+    });
+  }
+  res.json({ jobs });
+});
+
+apiRouter.get('/workflow/jobs/:id/events', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const runId = String(req.query.run_id || '');
+  const rows = await db.prepare(`SELECT id, event_type, status, summary_text, evidence_json, created_at, run_id FROM workflow_events WHERE company_id = ? AND job_id = ? AND (? = '' OR run_id = ?) ORDER BY created_at ASC`)
+    .all(companyId, req.params.id, runId, runId) as any[];
+  const events = rows.map((row) => ({ id: row.id, timestamp: row.created_at, step_id: row.event_type, status: row.status, message: row.summary_text, source_type: 'deterministische_regels', evidence: safeJsonParse(row.evidence_json, {}) }));
+  const runs = runId
+    ? await db.prepare(`SELECT id, events_json FROM planning_runs WHERE id = ? AND company_id = ? AND job_id = ?`).all(runId, companyId, req.params.id) as any[]
+    : await db.prepare(`SELECT id, events_json FROM planning_runs WHERE company_id = ? AND job_id = ? ORDER BY started_at DESC LIMIT 1`).all(companyId, req.params.id) as any[];
+  for (const run of runs) events.push(...safeJsonParse<any[]>(run.events_json, []));
+  events.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+  res.json({ events });
+});
+
+apiRouter.post('/jobs/:id/workflow', async (req: Request, res: Response) => {
+  const { company_id: companyId, to_status: next, expected_version: expectedVersion } = req.body || {};
+  if (!companyId || !isValidWorkflowState(next)) return res.status(400).json({ error: 'Ongeldige workflowstatus.', code: 'INVALID_WORKFLOW_STATUS' });
+  const changed = await db.transaction(async (tx) => {
+    const job = await tx.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(req.params.id, companyId);
+    if (!job) return { status: 'missing' as const };
+    if (Number(job.workflow_version || 1) !== Number(expectedVersion)) return { status: 'stale' as const, current: job };
+    const current = job.workflow_status || 'nieuw_binnengekomen';
+    if (!canTransitionWorkflow(current, next)) return { status: 'invalid' as const, current };
+    if (next === 'ai_planner') {
+      const photo = await tx.prepare(`SELECT id FROM job_photos WHERE company_id = ? AND job_id = ? LIMIT 1`).get(companyId, req.params.id);
+      if (!photo) return { status: 'photo' as const };
+    }
+    const ts = nowIso();
+    await tx.prepare(`UPDATE jobs SET workflow_status = ?, workflow_version = workflow_version + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(next, ts, req.params.id, companyId);
+    if (next === 'in_voorbereiding' && current === 'in_afwachting') await tx.prepare(`UPDATE booking_links SET revoked_at = ? WHERE company_id = ? AND job_id = ? AND used_at IS NULL AND revoked_at IS NULL`).run(ts, companyId, req.params.id);
+    await saveWorkflowEvent(companyId, req.params.id, 'workflow_transition', 'voltooid', `Workflowstatus gewijzigd van ${current} naar ${next}.`, { from: current, to: next, actor: req.authUser?.displayName || req.authUser?.username || 'Gebruiker' }, null, tx);
+    return { status: 'ok' as const, job: await tx.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get<any>(req.params.id, companyId) };
+  });
+  if (changed.status === 'missing') return res.status(404).json({ error: 'Werkbon niet gevonden.' });
+  if (changed.status === 'stale') return res.status(409).json({ error: 'De werkbon is gewijzigd. Vernieuw het bord.', code: 'WORKFLOW_VERSION_CONFLICT', workflow_version: changed.current.workflow_version });
+  if (changed.status === 'invalid') return res.status(409).json({ error: `Overgang van ${changed.current} naar ${next} is niet toegestaan.`, code: 'INVALID_WORKFLOW_TRANSITION' });
+  if (changed.status === 'photo') return res.status(409).json({ error: 'Voeg eerst een werffoto toe om de installatieroute te documenteren.', code: 'SITE_PHOTO_REQUIRED' });
+  res.json({ job: mapJob(changed.job), workflow_status: changed.job.workflow_status, workflow_version: Number(changed.job.workflow_version) });
+});
+
+apiRouter.post('/jobs/:id/planning-advice', async (req: Request, res: Response) => {
+  const companyId = String(req.body?.company_id || '');
+  const started = await db.transaction(async (tx) => {
+    const current = await tx.prepare(`SELECT * FROM jobs WHERE company_id = ? AND id = ? FOR UPDATE`).get<any>(companyId, req.params.id);
+    if (!current) return { status: 'missing' as const };
+    if (!['in_voorbereiding', 'ai_planner'].includes(current.workflow_status)) return { status: 'state' as const };
+    const photo = await tx.prepare(`SELECT id FROM job_photos WHERE company_id = ? AND job_id = ? LIMIT 1`).get(companyId, req.params.id);
+    if (!photo) return { status: 'photo' as const };
+    if (current.workflow_status === 'in_voorbereiding') {
+      await tx.prepare(`UPDATE jobs SET workflow_status = 'ai_planner', workflow_version = workflow_version + 1, updated_at = ? WHERE company_id = ? AND id = ?`).run(nowIso(), companyId, req.params.id);
+      await saveWorkflowEvent(companyId, req.params.id, 'planner_started', 'actief', 'Werkbon naar AI-planner verplaatst; bestaande planningsengine gestart.', {}, null, tx);
+    }
+    return { status: 'ok' as const };
+  });
+  if (started.status === 'missing') return res.status(404).json({ error: 'Werkbon niet gevonden.' });
+  if (started.status === 'state') return res.status(409).json({ error: 'Werkbon moet eerst in voorbereiding staan.', code: 'INVALID_WORKFLOW_STATE' });
+  if (started.status === 'photo') return res.status(409).json({ error: 'Voeg eerst een werffoto toe om de installatieroute te documenteren.', code: 'SITE_PHOTO_REQUIRED' });
+  const input = await loadWorkflowPlanningInput(companyId, req.params.id);
+  if (!input.photos.length) return res.status(409).json({ error: 'Voeg eerst een werffoto toe om de installatieroute te documenteren.', code: 'SITE_PHOTO_REQUIRED' });
+  const runId = uid('run');
+  const runStartedAt = nowIso();
+  await db.transaction(async (tx) => {
+    await tx.prepare(`INSERT INTO planning_runs (id, company_id, job_id, trigger_source, status, workflow_steps_json, candidates_json, team_combinations_json, events_json, proposals_json, summary_text, started_at, completed_at) VALUES (?, ?, ?, ?, 'actief', '[]', '[]', '[]', '[]', '[]', ?, ?, NULL)`)
+      .run(runId, companyId, req.params.id, 'Planning Workflow advies', 'De planningrun is aangemaakt en wacht op de deterministische berekening.', runStartedAt);
+    await saveWorkflowEvent(companyId, req.params.id, 'planning_run_started', 'actief', 'Persistente planningrun aangemaakt; deterministische berekening gestart.', { run_id: runId }, runId, tx);
+  });
+  let result;
+  try {
+    result = defaultScheduler.solveJobPlanning({ ...input, simulationMode: false, triggerSource: 'Planning Workflow advies', runId, startedAt: runStartedAt });
+  } catch (error) {
+    const failedAt = nowIso();
+    await db.transaction(async (tx) => {
+      await tx.prepare(`UPDATE planning_runs SET status = 'mislukt', summary_text = ?, completed_at = ? WHERE id = ? AND company_id = ?`).run('De planningrun is mislukt tijdens de berekening.', failedAt, runId, companyId);
+      await saveWorkflowEvent(companyId, req.params.id, 'planning_run_failed', 'mislukt', 'De deterministische planning kon niet worden afgerond.', { run_id: runId }, runId, tx);
+    });
+    console.error('[OptiGrid planning] run mislukt', { run_id: runId, code: error instanceof Error ? error.name : 'UnknownError' });
+    return res.status(500).json({ error: 'De planningsberekening is mislukt.', code: 'PLANNING_RUN_FAILED', run_id: runId });
+  }
+  const adviceId = uid('advice');
+  const latest = await db.prepare(`SELECT MAX(version) AS version FROM workflow_advice WHERE company_id = ? AND job_id = ?`).get<any>(companyId, req.params.id);
+  const version = Number(latest?.version || 0) + 1;
+  const plannerProposal = result.createdAppointments[0];
+  const duration = input.job.estimated_duration_minutes || (plannerProposal ? Math.round((Date.parse(plannerProposal.end_iso) - Date.parse(plannerProposal.start_iso)) / 60000) : null);
+  const durationSource = input.job.estimated_duration_minutes != null
+    ? 'duurwaarde op de werkbon'
+    : plannerProposal?.assumptions.find((value) => value.toLowerCase().includes('duurprovenance')) || 'Voorlopige schedulerinschatting; bron moet door medewerker gevalideerd worden.';
+  const approvedTeams = result.run.status === 'voltooid' ? result.run.team_combinations.filter((combo) => combo.feasible).map((combo) => ({ team_id: combo.team_id || null, technician_ids: combo.technician_ids, label: combo.label, warehouse_id: combo.warehouse_id })) : [];
+  const advice = { duration_minutes: duration, duration_source: durationSource, duration_uncertainty: input.job.estimated_duration_minutes == null ? 'voorlopig; geen gevalideerde historische duur gekoppeld' : 'bronwaarde aanwezig; inhoudelijke validatie vereist', run_status: result.run.status, approved_teams: approvedTeams, approved_team_ids: approvedTeams.flatMap((t) => t.team_id ? [t.team_id] : []), assumptions: [...result.run.events.map((event) => event.message), ...(plannerProposal?.assumptions || [])], uncertainty: result.exceptionReasons, candidate_rejections: result.run.candidates.filter((c) => !c.eligible).map((c) => ({ technician_id: c.technician_id, reasons: c.rejection_reasons })), photo_count: input.photos.length, photo_content_verified: false };
+  const summary = result.run.summary_text;
+  const ts = nowIso();
+  await db.transaction(async (tx) => {
+    await tx.prepare(`UPDATE planning_runs SET status = ?, workflow_steps_json = ?, candidates_json = ?, team_combinations_json = ?, events_json = ?, proposals_json = ?, summary_text = ?, completed_at = ? WHERE id = ? AND company_id = ?`)
+      .run(result.run.status, JSON.stringify(result.run.workflow_steps), JSON.stringify(result.run.candidates), JSON.stringify(result.run.team_combinations), JSON.stringify(result.run.events), JSON.stringify(result.run.proposals), result.run.summary_text, result.run.completed_at, runId, companyId);
+    await tx.prepare(`INSERT INTO workflow_advice (id, company_id, job_id, version, run_id, status, summary_text, advice_json, decided_by, decided_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?)`)
+      .run(adviceId, companyId, req.params.id, version, result.run.id, summary, JSON.stringify(advice), ts);
+    await saveWorkflowEvent(companyId, req.params.id, 'planning_advice_generated', result.run.status, 'De deterministische planningsengine controleerde het dossier, de aanwezigheid van een werffoto, kennis, ploegvoorwaarden en beschikbaarheid. De foto-inhoud of route is niet visueel geverifieerd.', { run_id: result.run.id, advice_id: adviceId, advice_version: version, duration_minutes: duration, duration_source: durationSource, approved_teams: approvedTeams, assumptions: advice.assumptions, rejected_candidates: advice.candidate_rejections, photo_count: input.photos.length, photo_content_verified: false }, result.run.id, tx);
+  });
+  res.status(201).json({ advice: { id: adviceId, version, status: 'pending', summary, ...advice }, run_id: result.run.id, workflow_steps: result.run.workflow_steps, events: result.run.events });
+});
+
+apiRouter.post('/jobs/:id/planning-advice/:adviceId/decision', async (req: Request, res: Response) => {
+  const companyId = String(req.body?.company_id || '');
+  const decision = String(req.body?.decision || '');
+  const expectedVersion = Number(req.body?.expected_version);
+  if (!['approve', 'reject', 'return', 'adjust'].includes(decision)) return res.status(400).json({ error: 'Ongeldige beslissing.' });
+  const job = await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get<any>(req.params.id, companyId);
+  if (!job) return res.status(404).json({ error: 'Werkbon niet gevonden.' });
+  if (job.workflow_status !== 'ai_planner' || Number(job.workflow_version || 1) !== expectedVersion) return res.status(409).json({ error: 'Werkbonstatus is gewijzigd; vernieuw het dossier.', code: 'WORKFLOW_VERSION_CONFLICT' });
+  const adviceRow = await db.prepare(`SELECT * FROM workflow_advice WHERE id = ? AND company_id = ? AND job_id = ?`).get<any>(req.params.adviceId, companyId, req.params.id);
+  if (!adviceRow || adviceRow.status !== 'pending') return res.status(404).json({ error: 'Actueel planningsadvies niet gevonden.' });
+  if (decision === 'adjust') {
+    const currentAdvice = safeJsonParse<any>(adviceRow.advice_json, {});
+    const changes = req.body?.adjustments || {};
+    if (changes.duration_minutes !== undefined && (!Number.isInteger(Number(changes.duration_minutes)) || Number(changes.duration_minutes) < 60 || Number(changes.duration_minutes) > 1440)) {
+      return res.status(400).json({ error: 'Duur moet tussen 60 en 1440 minuten liggen.', code: 'INVALID_ADJUSTMENT' });
+    }
+    if (changes.approved_teams !== undefined) {
+      if (!Array.isArray(changes.approved_teams) || changes.approved_teams.length === 0) return res.status(400).json({ error: 'Selecteer minstens één geschikte ploeg.', code: 'INVALID_ADJUSTMENT' });
+      const canonical = new Set((currentAdvice.approved_teams || []).map((team: any) => `${team.team_id || ''}|${[...(team.technician_ids || [])].sort().join(',')}`));
+      if (changes.approved_teams.some((team: any) => !canonical.has(`${team.team_id || ''}|${[...(team.technician_ids || [])].sort().join(',')}`))) return res.status(400).json({ error: 'Aanpassing bevat een ploeg die niet door de planner geschikt is bevonden.', code: 'INVALID_ADJUSTMENT' });
+    }
+    const input = await loadWorkflowPlanningInput(companyId, req.params.id);
+    if (!input.photos.length) return res.status(409).json({ error: 'Voeg eerst een werffoto toe.', code: 'SITE_PHOTO_REQUIRED' });
+    if (changes.duration_minutes !== undefined) input.job.estimated_duration_minutes = Number(changes.duration_minutes);
+    const rerun = changes.duration_minutes !== undefined
+      ? defaultScheduler.solveJobPlanning({ ...input, simulationMode: false, triggerSource: 'Medewerker past planningsadvies aan' })
+      : null;
+    const allowedTeams = rerun
+      ? rerun.run.team_combinations.filter((combo) => combo.feasible).map((combo) => ({ team_id: combo.team_id || null, technician_ids: combo.technician_ids, label: combo.label, warehouse_id: combo.warehouse_id }))
+      : currentAdvice.approved_teams;
+    const selectedTeams = changes.approved_teams === undefined
+      ? allowedTeams
+      : allowedTeams.filter((team: any) => changes.approved_teams.some((selected: any) => `${selected.team_id || ''}|${[...(selected.technician_ids || [])].sort().join(',')}` === `${team.team_id || ''}|${[...(team.technician_ids || [])].sort().join(',')}`));
+    if (!selectedTeams?.length) return res.status(409).json({ error: 'De aangepaste voorwaarden leveren geen geschikte ploeg op.', code: 'NO_APPROVED_TEAMS' });
+    const nextAdvice = { ...currentAdvice, approved_teams: selectedTeams, approved_team_ids: selectedTeams.flatMap((team: any) => team.team_id ? [team.team_id] : []) };
+    if (rerun) {
+      const proposedDuration = rerun.run.proposals[0] ? Math.round((Date.parse(rerun.run.proposals[0].end_iso) - Date.parse(rerun.run.proposals[0].start_iso)) / 60000) : Number(changes.duration_minutes);
+      nextAdvice.duration_minutes = proposedDuration;
+      nextAdvice.duration_source = 'door bevoegde medewerker aangepast; opnieuw door deterministische planner gevalideerd';
+      nextAdvice.run_status = rerun.run.status;
+    }
+    nextAdvice.human_adjustments = [...(currentAdvice.human_adjustments || []), { at: nowIso(), by: req.authUser?.displayName || req.authUser?.username || 'Gebruiker', notes: String(req.body?.notes || '').slice(0, 1000), adjustments: changes }];
+    const versionRow = await db.prepare(`SELECT MAX(version) AS version FROM workflow_advice WHERE company_id = ? AND job_id = ?`).get<any>(companyId, req.params.id);
+    const nextAdviceId = uid('advice');
+    const nextVersion = Number(versionRow?.version || adviceRow.version) + 1;
+    const runId = rerun?.run.id || adviceRow.run_id;
+    const nextSummary = rerun?.run.summary_text || adviceRow.summary_text;
+    const saved = await db.transaction(async (tx) => {
+      const locked = await tx.prepare(`SELECT workflow_status, workflow_version FROM jobs WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(req.params.id, companyId);
+      const lockedAdvice = await tx.prepare(`SELECT status FROM workflow_advice WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(req.params.adviceId, companyId);
+      if (!locked || !lockedAdvice || locked.workflow_status !== 'ai_planner' || Number(locked.workflow_version) !== expectedVersion || lockedAdvice.status !== 'pending') return false;
+      if (rerun) await tx.prepare(`INSERT INTO planning_runs (id, company_id, job_id, trigger_source, status, workflow_steps_json, candidates_json, team_combinations_json, events_json, proposals_json, summary_text, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(rerun.run.id, companyId, req.params.id, rerun.run.trigger_source, rerun.run.status, JSON.stringify(rerun.run.workflow_steps), JSON.stringify(rerun.run.candidates), JSON.stringify(rerun.run.team_combinations), JSON.stringify(rerun.run.events), JSON.stringify(rerun.run.proposals), rerun.run.summary_text, rerun.run.started_at, rerun.run.completed_at);
+      await tx.prepare(`UPDATE workflow_advice SET status = 'adjusted', decided_by = ?, decided_at = ? WHERE id = ? AND company_id = ?`).run(req.authUser?.displayName || req.authUser?.username || 'Gebruiker', nowIso(), req.params.adviceId, companyId);
+      await tx.prepare(`INSERT INTO workflow_advice (id, company_id, job_id, version, run_id, status, summary_text, advice_json, decided_by, decided_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?)`)
+        .run(nextAdviceId, companyId, req.params.id, nextVersion, runId, nextSummary, JSON.stringify(nextAdvice), nowIso());
+      await saveWorkflowEvent(companyId, req.params.id, 'planning_advice_adjusted', 'voltooid', 'Medewerker wijzigde uitvoeringsvoorwaarden; nieuwe adviesversie opgeslagen voor expliciete goedkeuring.', { prior_advice_id: req.params.adviceId, advice_id: nextAdviceId, advice_version: nextVersion, adjustments: changes, notes: String(req.body?.notes || '').slice(0, 1000) }, runId, tx);
+      return true;
+    });
+    if (!saved) return res.status(409).json({ error: 'Werkbonstatus is gewijzigd; vernieuw het dossier.', code: 'WORKFLOW_VERSION_CONFLICT' });
+    return res.json({ advice: { id: nextAdviceId, version: nextVersion, status: 'pending', summary: nextSummary, ...nextAdvice }, run_id: runId, workflow_status: 'ai_planner' });
+  }
+  if (decision === 'approve') {
+    const advice = safeJsonParse<any>(adviceRow.advice_json, {});
+    if (!advice.approved_teams?.length) return res.status(409).json({ error: 'Er zijn geen geschikte ploegen in dit advies.', code: 'NO_APPROVED_TEAMS' });
+    if (advice.run_status && advice.run_status !== 'voltooid') return res.status(409).json({ error: 'Alleen een strikt voltooid advies kan worden goedgekeurd.', code: 'PLANNING_NOT_EXECUTABLE' });
+    const input = await loadWorkflowPlanningInput(companyId, req.params.id);
+    input.job.estimated_duration_minutes = adviceDuration(adviceRow.advice_json, input.job.estimated_duration_minutes);
+    if (!input.photos.length) return res.status(409).json({ error: 'Voeg eerst een werffoto toe.', code: 'SITE_PHOTO_REQUIRED' });
+    if (input.openQuestionsCount > 0) return res.status(409).json({ error: 'Beantwoord de open technische vragen voordat het advies wordt goedgekeurd.', code: 'OPEN_TECHNICAL_QUESTIONS' });
+    if (!input.job.indoor_unit_count || input.job.indoor_unit_count < 1 || input.job.indoor_unit_count > 2) return res.status(409).json({ error: 'Het aantal binnenunits moet binnen de gevalideerde initiële scope van 1 tot 2 bevestigd zijn.', code: 'INDOOR_UNIT_COUNT_REQUIRED' });
+    if (!input.job.installation_address && !input.job.city) return res.status(409).json({ error: 'Vul eerst de installatielocatie in.', code: 'INSTALLATION_LOCATION_REQUIRED' });
+  }
+  const result = await db.transaction(async (tx) => {
+    const locked = await tx.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(req.params.id, companyId);
+    const lockedAdvice = await tx.prepare(`SELECT * FROM workflow_advice WHERE id = ? AND company_id = ? AND job_id = ? FOR UPDATE`).get<any>(req.params.adviceId, companyId, req.params.id);
+    if (!locked || !lockedAdvice || locked.workflow_status !== 'ai_planner' || Number(locked.workflow_version) !== expectedVersion || lockedAdvice.status !== 'pending') return { status: 'stale' as const };
+    const ts = nowIso();
+    const nextStatus = decision === 'approve' ? 'approved' : 'rejected';
+    const nextWorkflow = decision === 'approve' ? 'in_afwachting' : 'in_voorbereiding';
+    await tx.prepare(`UPDATE workflow_advice SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?`).run(nextStatus, req.authUser?.displayName || req.authUser?.username || 'Gebruiker', ts, req.params.adviceId);
+    await tx.prepare(`UPDATE jobs SET workflow_status = ?, workflow_version = workflow_version + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(nextWorkflow, ts, req.params.id, companyId);
+    let rawToken: string | null = null;
+    let expiresAt: string | null = null;
+    if (decision === 'approve') {
+      rawToken = createBookingToken(); expiresAt = bookingLinkExpiry().toISOString();
+      await tx.prepare(`UPDATE booking_links SET revoked_at = ? WHERE company_id = ? AND job_id = ? AND used_at IS NULL AND revoked_at IS NULL`).run(ts, companyId, req.params.id);
+      await tx.prepare(`INSERT INTO booking_links (id, company_id, job_id, advice_id, token_hash, expires_at, revoked_at, used_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`)
+        .run(uid('link'), companyId, req.params.id, req.params.adviceId, bookingTokenHash(rawToken), expiresAt, req.authUser?.displayName || req.authUser?.username || 'Gebruiker', ts);
+    }
+    await saveWorkflowEvent(companyId, req.params.id, decision === 'approve' ? 'planning_advice_approved' : 'planning_advice_rejected', 'voltooid', decision === 'approve' ? 'Planningsadvies goedgekeurd; klant mag actuele slots bekijken.' : `Planningsadvies ${decision === 'return' ? 'teruggestuurd naar voorbereiding' : 'afgewezen'}.`, { advice_id: req.params.adviceId, advice_version: adviceRow.version, decision, notes: String(req.body?.notes || '').slice(0, 1000) }, adviceRow.run_id, tx);
+    return { status: 'ok' as const, rawToken, expiresAt, nextWorkflow };
+  });
+  if (result.status !== 'ok') return res.status(409).json({ error: 'Werkbon of advies is gewijzigd. Vernieuw het dossier.', code: 'WORKFLOW_VERSION_CONFLICT' });
+  const origin = String(process.env.PUBLIC_APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+  const bookingUrl = result.rawToken ? `${origin}/boeken/${result.rawToken}` : null;
+  res.json({ advice: { id: req.params.adviceId, version: adviceRow.version, status: decision === 'approve' ? 'approved' : 'rejected' }, workflow_status: result.nextWorkflow, booking_url: bookingUrl, expires_at: result.expiresAt });
+});
+
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -189,6 +587,123 @@ async function logActivity(
     INSERT INTO activity_logs (id, company_id, actor, action, entity_type, entity_id, details, source_type, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(uid('act'), companyId, actor, action, entityType, entityId, details, sourceType, nowIso());
+}
+
+async function loadWorkflowPlanningInput(companyId: string, jobId: string, runner: QueryRunner = db): Promise<import('./scheduler.ts').SchedulingInput> {
+  const jobRow = await runner.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ? AND archived = 0`).get<any>(jobId, companyId);
+  if (!jobRow) throw new Error('Werkbon niet gevonden.');
+  const [technicianRows, teamRows, deviceRows, warehouseRows, knowledgeRows, ruleRows, appointmentRows, photoRows, questionRow] = await Promise.all([
+    runner.prepare(`SELECT * FROM technicians WHERE company_id = ? AND archived = 0`).all(companyId),
+    runner.prepare(`SELECT * FROM teams WHERE company_id = ? AND archived = 0`).all(companyId),
+    runner.prepare(`SELECT * FROM devices WHERE company_id = ? AND archived = 0`).all(companyId),
+    runner.prepare(`SELECT * FROM warehouses WHERE company_id = ? AND archived = 0`).all(companyId),
+    runner.prepare(`SELECT * FROM knowledge_items WHERE company_id = ? AND status = 'actief'`).all(companyId),
+    runner.prepare(`SELECT * FROM business_rules WHERE company_id = ?`).all(companyId),
+    runner.prepare(`SELECT * FROM appointments WHERE company_id = ?`).all(companyId),
+    runner.prepare(`SELECT * FROM job_photos WHERE company_id = ? AND job_id = ?`).all(companyId, jobId),
+    runner.prepare(`SELECT COUNT(*) AS c FROM ai_questions WHERE company_id = ? AND job_id = ? AND status = 'open'`).get<any>(companyId, jobId),
+  ]);
+  return {
+    companyId, job: mapJob(jobRow),
+    technicians: (technicianRows as any[]).map(mapTechnician), teams: (teamRows as any[]).map(mapTeam),
+    devices: (deviceRows as any[]).map(mapDevice), warehouses: (warehouseRows as any[]).map(mapWarehouse),
+    knowledgeItems: (knowledgeRows as any[]).map(mapKnowledge), rules: (ruleRows as any[]).map(mapRule),
+    existingAppointments: (appointmentRows as any[]).map(mapAppointment), photos: (photoRows as any[]).map(mapPhoto),
+    openQuestionsCount: Number(questionRow?.c || 0), simulationMode: true,
+    triggerSource: 'Klantboekingslink',
+  };
+}
+
+async function publicSlotsForToken(token: string, dateFrom = new Date().toISOString().slice(0, 10), dateTo = nextDateYmd(dateFrom, 7)) {
+  const current = await resolveBookingToken(token);
+  if (!current || current.link.revoked_at || isBookingLinkExpired(current.link.expires_at) || current.link.used_at) return [];
+  const input = await loadWorkflowPlanningInput(current.link.company_id, current.link.job_id);
+  input.job.estimated_duration_minutes = adviceDuration(current.advice.advice_json, input.job.estimated_duration_minutes);
+  if (!input.photos.length || input.openQuestionsCount > 0) return [];
+  const approvedTeams: any[] = safeJsonParse<any>(current.advice.advice_json, {}).approved_teams || [];
+  const resultSlots: { start_iso: string; end_iso: string; label: string }[] = [];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(dateTo) || dateTo <= dateFrom || nextDateYmd(dateFrom, 15) < dateTo) return [];
+  for (let day = dateFrom; day < dateTo; day = nextDateYmd(day, 1)) {
+    const basePreferences = input.job.customer_preferences || '';
+    const solveForPeriod = (period?: 'voormiddag' | 'namiddag') => {
+      input.job.customer_preferences = period ? `${basePreferences}\nWhatsApp-test: ${period}` : basePreferences;
+      return defaultScheduler.solveJobPlanning({ ...input, simulationMode: false, triggerSource: 'Klantboekingslink', targetStartDate: day });
+    };
+    const first = solveForPeriod();
+    const firstSlot = first.createdAppointments.find((item) => bookingSlotMatchesApprovedTeams(item, approvedTeams));
+    const fullDay = firstSlot && Date.parse(firstSlot.end_iso) - Date.parse(firstSlot.start_iso) > 6 * 60 * 60_000;
+    const candidates = fullDay
+      ? [firstSlot]
+      : (['voormiddag', 'namiddag'] as const).flatMap((period) => {
+          const result = solveForPeriod(period);
+          return result.run.status === 'voltooid'
+            ? result.createdAppointments.filter((item) => bookingSlotMatchesApprovedTeams(item, approvedTeams))
+            : [];
+        });
+    for (const candidate of candidates) {
+      if (!candidate || !fullDay && candidate.start_iso.slice(0, 10) !== day) continue;
+      const startHour = Number(candidate.start_iso.slice(11, 13));
+      const duration = Date.parse(candidate.end_iso) - Date.parse(candidate.start_iso);
+      const label = duration > 6 * 60 * 60_000 ? 'Volledige dag' : startHour < 12 ? 'Voormiddag' : 'Namiddag';
+      resultSlots.push({
+        start_iso: candidate.start_iso,
+        end_iso: candidate.end_iso,
+        label: `${new Intl.DateTimeFormat('nl-BE', { timeZone: 'Europe/Brussels', weekday: 'long', day: 'numeric', month: 'long' }).format(new Date(candidate.start_iso))} · ${label}`,
+      });
+    }
+    input.job.customer_preferences = basePreferences;
+  }
+  return [...new Map(resultSlots.map((slot) => [`${slot.start_iso}|${slot.end_iso}`, slot])).values()];
+}
+
+async function confirmCustomerBooking(found: any, token: string, idempotencyKey: string, startIso: string, endIso: string) {
+  return db.transaction(async (tx) => {
+    // Same serialization point used by legacy WhatsApp confirmation, then lock capacity rows.
+    await tx.prepare(`SELECT id FROM companies WHERE id = ? FOR UPDATE`).get(found.link.company_id);
+    const lockedLink = await tx.prepare(`SELECT * FROM booking_links WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(found.link.id, found.link.company_id);
+    const prior = await tx.prepare(`SELECT id, job_id, start_iso, end_iso, status FROM appointments WHERE company_id = ? AND idempotency_key = ?`).get<any>(found.link.company_id, idempotencyKey);
+    if (prior) {
+      if (!idempotencyRequestMatches(prior, { job_id: found.link.job_id, start_iso: startIso, end_iso: endIso })) throw Object.assign(new Error('Idempotency conflict'), { code: 'IDEMPOTENCY_KEY_REUSED' });
+      return { confirmed: true, appointment: { id: prior.id, start_iso: prior.start_iso, end_iso: prior.end_iso, status: prior.status } };
+    }
+    if (lockedLink?.used_at) throw Object.assign(new Error('Already booked'), { code: 'BOOKING_ALREADY_CONFIRMED' });
+    if (!lockedLink || lockedLink.token_hash !== bookingTokenHash(token) || lockedLink.revoked_at) throw Object.assign(new Error('Link niet meer geldig'), { code: 'BOOKING_LINK_INVALID' });
+    if (isBookingLinkExpired(lockedLink.expires_at)) throw Object.assign(new Error('Link verlopen'), { code: 'BOOKING_LINK_EXPIRED' });
+    const lockedJob = await tx.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(lockedLink.job_id, lockedLink.company_id);
+    if (!lockedJob || lockedJob.workflow_status !== 'in_afwachting') throw Object.assign(new Error('Werkbon niet meer boekbaar'), { code: 'BOOKING_NOT_CURRENT' });
+    const confirmed = await tx.prepare(`SELECT id FROM appointments WHERE company_id = ? AND job_id = ? AND status = 'bevestigd' LIMIT 1 FOR UPDATE`).get(found.link.company_id, found.link.job_id);
+    if (confirmed) throw Object.assign(new Error('Al bevestigd'), { code: 'BOOKING_ALREADY_CONFIRMED' });
+    await tx.prepare(`SELECT id FROM appointments WHERE company_id = ? FOR UPDATE`).all(found.link.company_id);
+    const input = await loadWorkflowPlanningInput(found.link.company_id, found.link.job_id, tx);
+    const storedAdvice = await tx.prepare(`SELECT * FROM workflow_advice WHERE id = ? AND company_id = ? AND job_id = ? AND status = 'approved' FOR UPDATE`).get<any>(lockedLink.advice_id, found.link.company_id, found.link.job_id);
+    if (!storedAdvice) throw Object.assign(new Error('Advies niet meer goedgekeurd'), { code: 'BOOKING_NOT_CURRENT' });
+    const advice = safeJsonParse<any>(storedAdvice.advice_json, {});
+    input.job.estimated_duration_minutes = adviceDuration(storedAdvice.advice_json, input.job.estimated_duration_minutes);
+    if (!input.photos.length) throw Object.assign(new Error('Werffoto ontbreekt'), { code: 'SITE_PHOTO_REQUIRED' });
+    if (input.openQuestionsCount > 0) throw Object.assign(new Error('Open technische vragen'), { code: 'BOOKING_NOT_CURRENT' });
+    const requestedDuration = Date.parse(endIso) - Date.parse(startIso);
+    if (requestedDuration <= 6 * 60 * 60_000) {
+      const requestedHour = Number(startIso.slice(11, 13));
+      const requestedPeriod = requestedHour < 12 ? 'voormiddag' : 'namiddag';
+      input.job.customer_preferences = `${input.job.customer_preferences || ''}\nWhatsApp-test: ${requestedPeriod}`;
+    }
+    const solverResult = defaultScheduler.solveJobPlanning({ ...input, simulationMode: false, triggerSource: 'Klantboeking bevestigen', targetStartDate: startIso.slice(0, 10) });
+    const candidate = solverResult.createdAppointments.find((item) => item.start_iso === startIso && item.end_iso === endIso && bookingSlotMatchesApprovedTeams(item, advice.approved_teams || []));
+    if (!candidate || solverResult.run.status !== 'voltooid') throw Object.assign(new Error('Slot niet meer haalbaar'), { code: 'BOOKING_SLOT_UNAVAILABLE' });
+    const ts = nowIso();
+    const appointmentId = uid('appt');
+    await tx.prepare(`
+      INSERT INTO appointments (id, company_id, job_id, title, start_iso, end_iso, technician_ids_json, team_id, warehouse_id, status, is_simulation, assumptions_json, notes, created_by, idempotency_key, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'bevestigd', 0, ?, ?, 'Klantboekingslink', ?, ?, ?)
+    `).run(appointmentId, found.link.company_id, found.link.job_id, candidate.title, candidate.start_iso, candidate.end_iso, JSON.stringify(candidate.technician_ids), candidate.team_id, candidate.warehouse_id, JSON.stringify(candidate.assumptions), candidate.notes, idempotencyKey, ts, ts);
+    await tx.prepare(`UPDATE jobs SET workflow_status = 'ingepland', workflow_version = workflow_version + 1, planning_status = 'bevestigd', updated_at = ? WHERE id = ? AND company_id = ?`).run(ts, found.link.job_id, found.link.company_id);
+    await tx.prepare(`UPDATE booking_links SET used_at = ? WHERE id = ? AND used_at IS NULL`).run(ts, lockedLink.id);
+    await tx.prepare(`INSERT INTO workflow_events (id, company_id, job_id, run_id, event_type, status, summary_text, evidence_json, created_at) VALUES (?, ?, ?, ?, 'customer_booking_confirmed', 'voltooid', ?, ?, ?)`)
+      .run(uid('wfe'), found.link.company_id, found.link.job_id, storedAdvice.run_id, 'Klant boekte een door de actuele planningsengine gevalideerd tijdslot.', JSON.stringify({ appointment_id: appointmentId, start_iso: startIso, end_iso: endIso, advice_version: storedAdvice.version }), ts);
+    await tx.prepare(`INSERT INTO activity_logs (id, company_id, actor, action, entity_type, entity_id, details, source_type, created_at) VALUES (?, ?, ?, ?, 'appointment', ?, ?, 'deterministische_regels', ?)`)
+      .run(uid('act'), found.link.company_id, 'Klant via boekingslink', 'Installatie definitief ingepland', appointmentId, `Adviesversie ${storedAdvice.version}; tijdslot ${startIso}–${endIso}.`, ts);
+    return { confirmed: true, appointment: { id: appointmentId, start_iso: startIso, end_iso: endIso, status: 'bevestigd' } };
+  });
 }
 
 async function resolveKnowledgeTargetRef(companyId: string, jobRow: any, scope: string): Promise<string> {
@@ -430,7 +945,8 @@ async function loadWhatsAppSchedulerInput(companyId: string, jobId: string, excl
     knowledgeItems: (knowledgeRows as any[]).map(mapKnowledge),
     rules: (ruleRows as any[]).map(mapRule),
     photos: (photoRows as any[]).map(mapPhoto),
-    existingAppointments: (appointmentRows as any[]).map(mapAppointment).filter((appointment) => !excluded.has(appointment.id)),
+    existingAppointments: (appointmentRows as any[]).map(mapAppointment).filter((appointment) =>
+      !excluded.has(appointment.id) && !(appointment.job_id === jobId && appointment.status === 'voorstel')),
     openQuestionsCount: (questionRow as any[]).filter((row) => !isWhatsAppInternalPlanningQuestion(String(row.question || ''))).length,
   };
 }
@@ -479,6 +995,7 @@ async function createWhatsAppDateOptions(companyId: string, jobId: string, exclu
   const confirmed = await db.prepare(`SELECT id FROM appointments WHERE company_id = ? AND job_id = ? AND status = 'bevestigd' LIMIT 1`).get(companyId, jobId);
   if (confirmed) throw new Error('Deze testopdracht heeft al een bevestigde afspraak; maak geen tweede voorstel.');
   const input = await loadWhatsAppSchedulerInput(companyId, jobId, excludedAppointmentIds);
+  if (input.photos.length === 0) throw new Error('Planning geblokkeerd: voeg minstens één werffoto toe waarop het leidingtraject is ingetekend. Zonder die foto kan WhatsApp geen datumvoorstel berekenen.');
   if (input.openQuestionsCount > 0) throw new Error('Deze testopdracht heeft nog open technische vragen. Beantwoord die eerst in OptiGrid voordat de datumtest start.');
   const options: Appointment[] = [];
   const virtualAppointments = [...input.existingAppointments];
@@ -671,13 +1188,14 @@ async function askWhatsAppCustomerQuestion(companyId: string, jobId: string, que
 async function storeWhatsAppCustomerAnswer(companyId: string, jobId: string, question: any, answer: string) {
   const value = answer.trim().slice(0, 4000);
   const ts = nowIso();
-  const duration = parseCustomerDuration(String(question.question || ''), value);
-  const teamMatch = /ploeg|team/i.test(String(question.question || '')) ? value.match(/\b([1-8])\b/) : null;
+  // Customer answers can provide preferences/facts, never installation duration or crew size.
+  const duration = null;
+  const teamMatch = null;
   const unitsMatch = /binnenunit|\bBU\b/i.test(String(question.question || '')) ? value.match(/\b([1-4])\b/) : null;
   const hasDatePreference = /wanneer|datum|dag|tijd/i.test(String(question.question || ''))
     && /\b(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|morgen|overmorgen|\d{1,2}[/-]\d{1,2})\b/i.test(value);
   const needsDuration = /duur|minuten|uren/i.test(String(question.question || ''));
-  const complete = needsDuration ? duration !== null : isWhatsAppCustomerAnswerComplete(String(question.question || ''), value);
+  const complete = needsDuration ? false : isWhatsAppCustomerAnswerComplete(String(question.question || ''), value);
   const savedAnswer = [String(question.answer || '').trim(), value].filter(Boolean).join('\n');
   await db.prepare(`UPDATE ai_questions SET answer = ?, status = ?, answered_at = ? WHERE id = ? AND company_id = ? AND job_id = ?`)
     .run(savedAnswer, complete ? 'beantwoord' : 'open', ts, question.id, companyId, jobId);
@@ -770,7 +1288,8 @@ async function confirmWhatsAppOption(companyId: string, jobId: string, option: W
     if (!lockedSelected || lockedSelected.status !== 'voorstel') throw new Error('Het gekozen testvoorstel is niet meer beschikbaar.');
     if (isWhatsAppSlotExpired(option.expires_at)) throw new Error('Het tijdelijke testvoorstel is verlopen.');
     const currentRows = await tx.prepare(`SELECT * FROM appointments WHERE company_id = ? FOR UPDATE`).all(companyId) as any[];
-    const currentInput = { ...input, existingAppointments: currentRows.map(mapAppointment).filter((appointment) => !allOwnIds.includes(appointment.id)) };
+    const currentInput = { ...input, existingAppointments: currentRows.map(mapAppointment).filter((appointment) =>
+      !allOwnIds.includes(appointment.id) && !(appointment.job_id === jobId && appointment.status === 'voorstel')) };
     const finalCheck = defaultScheduler.solveJobPlanning({
       ...currentInput,
       targetStartDate: String(selected.start_iso).slice(0, 10),
@@ -791,6 +1310,7 @@ async function confirmWhatsAppOption(companyId: string, jobId: string, option: W
       appointment.id !== option.appointment_id
       && !allOwnIds.includes(appointment.id)
       && !(appointment.created_by === 'OptiGrid WhatsApp' && appointment.status === 'voorstel')
+      && !(appointment.job_id === jobId && appointment.status === 'voorstel')
       && ['voorstel', 'gereserveerd', 'bevestigd'].includes(appointment.status)
       && appointment.technician_ids.some((id) => selectedTechIds.includes(id))
       && appointment.start_iso.slice(0, 10) === selectedStart.slice(0, 10)
@@ -2617,6 +3137,12 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
   const codexWarnings: string[] = [];
 
   for (let job of jobsToPlan) {
+    const runId = uid('run');
+    const runStartedAt = nowIso();
+    await db.prepare(`
+      INSERT INTO planning_runs (id, company_id, job_id, trigger_source, status, workflow_steps_json, candidates_json, team_combinations_json, events_json, proposals_json, summary_text, started_at, completed_at)
+      VALUES (?, ?, ?, ?, 'actief', '[]', '[]', '[]', '[]', '[]', ?, ?, NULL)
+    `).run(runId, company_id, job.id, trigger_source || 'OptiGrid Planner', 'Planningrun aangemaakt; analyse en constraintplanning worden uitgevoerd.', runStartedAt);
     let photos = (await db.prepare(`SELECT * FROM job_photos WHERE job_id = ?`).all(job.id) as any[]).map(mapPhoto);
     const docs = await db.prepare(`SELECT id FROM job_documents WHERE job_id = ?`).all(job.id) as any[];
     let codexNote: string | null = null;
@@ -2663,6 +3189,8 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
       simulationMode: Boolean(simulation_mode),
       triggerSource: trigger_source || 'OptiGrid Planner',
       targetStartDate: target_start_date,
+      runId,
+      startedAt: runStartedAt,
     });
 
     const usedKnowledgeIds = result.run.events.flatMap((event) => event.knowledge_item_id ? [event.knowledge_item_id] : []);
@@ -2686,15 +3214,10 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
       });
     }
 
-    // Persist run
+    // Complete the persistent run record created before analysis/solver work.
     await db.prepare(`
-      INSERT INTO planning_runs (id, company_id, job_id, trigger_source, status, workflow_steps_json, candidates_json, team_combinations_json, events_json, proposals_json, summary_text, started_at, completed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      UPDATE planning_runs SET status = ?, workflow_steps_json = ?, candidates_json = ?, team_combinations_json = ?, events_json = ?, proposals_json = ?, summary_text = ?, completed_at = ? WHERE id = ? AND company_id = ?
     `).run(
-      result.run.id,
-      company_id,
-      job.id,
-      result.run.trigger_source,
       result.run.status,
       JSON.stringify(result.run.workflow_steps),
       JSON.stringify(result.run.candidates),
@@ -2702,8 +3225,9 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
       JSON.stringify(result.run.events),
       JSON.stringify(result.run.proposals),
       result.run.summary_text,
-      result.run.started_at,
-      result.run.completed_at
+      result.run.completed_at,
+      runId,
+      company_id
     );
 
     const ts = nowIso();
@@ -2786,6 +3310,11 @@ apiRouter.get('/planner/runs', async (req: Request, res: Response) => {
 });
 
 // ---------------- APPOINTMENTS / CALENDAR ----------------
+async function hasRequiredPlanningPhoto(companyId: string, jobId: string): Promise<boolean> {
+  const photo = await db.prepare(`SELECT id FROM job_photos WHERE company_id = ? AND job_id = ? LIMIT 1`).get(companyId, jobId);
+  return Boolean(photo);
+}
+
 apiRouter.get('/appointments', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
   const rows = await db.prepare(`SELECT * FROM appointments WHERE company_id = ? ORDER BY start_iso ASC`).all(companyId) as any[];
@@ -2798,59 +3327,52 @@ apiRouter.post('/appointments', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Verplichte afspraakgegevens ontbreken.' });
   }
   const techIds: string[] = Array.isArray(b.technician_ids) ? b.technician_ids : [];
-  // Check conflict
-  const existing = (await db.prepare(`SELECT * FROM appointments WHERE company_id = ?`).all(b.company_id) as any[]).map(mapAppointment);
-  for (const ex of existing) {
-    if (b.start_iso < ex.end_iso && b.end_iso > ex.start_iso) {
-      const overlap = techIds.filter((tid) => ex.technician_ids.includes(tid));
-      if (overlap.length > 0) {
-        return res.status(409).json({ error: `Conflict: technieker is op dit tijdstip al ingepland voor "${ex.title}".` });
-      }
-    }
-  }
-  const id = uid('appt');
-  const ts = nowIso();
-  await db.prepare(`
-    INSERT INTO appointments (id, company_id, job_id, title, start_iso, end_iso, technician_ids_json, team_id, warehouse_id, status, is_simulation, assumptions_json, notes, created_by, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(id, b.company_id, b.job_id, b.title || 'Installatie', b.start_iso, b.end_iso, JSON.stringify(techIds), b.team_id || null, b.warehouse_id || null, b.status || 'gereserveerd', b.is_simulation ? 1 : 0, JSON.stringify(b.assumptions || []), b.notes || '', 'Planner', ts, ts);
-  await db.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ?`).run(b.status || 'gereserveerd', ts, b.job_id);
-  res.status(201).json(mapAppointment(await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(id)));
-});
+  const result = await db.transaction(async (tx) => {
+    await tx.prepare(`SELECT id FROM companies WHERE id = ? FOR UPDATE`).get(b.company_id);
+    const job = await tx.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(b.job_id, b.company_id);
+    if (!job) return { status: 'job' as const };
+    const photo = await tx.prepare(`SELECT id FROM job_photos WHERE company_id = ? AND job_id = ? LIMIT 1`).get(b.company_id, b.job_id);
+    if (!photo) return { status: 'photo' as const };
+    const existing = (await tx.prepare(`SELECT * FROM appointments WHERE company_id = ? FOR UPDATE`).all(b.company_id) as any[]).map(mapAppointment);
+    for (const ex of existing) if (b.start_iso < ex.end_iso && b.end_iso > ex.start_iso && techIds.some((tid) => ex.technician_ids.includes(tid))) return { status: 'conflict' as const, title: ex.title };
+    const id = uid('appt'); const ts = nowIso();
+    await tx.prepare(`INSERT INTO appointments (id, company_id, job_id, title, start_iso, end_iso, technician_ids_json, team_id, warehouse_id, status, is_simulation, assumptions_json, notes, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, b.company_id, b.job_id, b.title || 'Installatie', b.start_iso, b.end_iso, JSON.stringify(techIds), b.team_id || null, b.warehouse_id || null, b.status || 'gereserveerd', b.is_simulation ? 1 : 0, JSON.stringify(b.assumptions || []), b.notes || '', 'Planner', ts, ts);
+    await tx.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ? AND company_id = ?`).run(b.status || 'gereserveerd', ts, b.job_id, b.company_id);
+    return { status: 'ok' as const, id };
+  });
+  if (result.status === 'job') return res.status(404).json({ error: 'Werkbon niet gevonden.' });
+  if (result.status === 'photo') return res.status(409).json({ error: 'Voeg eerst een werffoto toe om de installatieroute te documenteren.', code: 'SITE_PHOTO_REQUIRED' });
+  if (result.status === 'conflict') return res.status(409).json({ error: `Conflict: technieker is op dit tijdstip al ingepland voor "${result.title}".` });
+  res.status(201).json(mapAppointment(await db.prepare(`SELECT * FROM appointments WHERE id = ? AND company_id = ?`).get(result.id, b.company_id)));});
 
 apiRouter.put('/appointments/:id', async (req: Request, res: Response) => {
   const b = req.body || {};
-  const ex = await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(req.params.id) as any;
-  if (!ex) return res.status(404).json({ error: 'Afspraak niet gevonden.' });
-
-  const startIso = b.start_iso ?? ex.start_iso;
-  const endIso = b.end_iso ?? ex.end_iso;
-  const techIds: string[] = b.technician_ids ?? safeJsonParse(ex.technician_ids_json, []);
-
-  // Conflict check against other appointments
-  const others = (await db.prepare(`SELECT * FROM appointments WHERE company_id = ? AND id != ?`).all(ex.company_id, req.params.id) as any[]).map(mapAppointment);
-  for (const other of others) {
-    if (startIso < other.end_iso && endIso > other.start_iso) {
-      const overlap = techIds.filter((tid) => other.technician_ids.includes(tid));
-      if (overlap.length > 0) {
-        return res.status(409).json({
-          error: `Dubbele boeking geweigerd: geselecteerde technieker werkt al aan "${other.title}" (${other.start_iso.slice(11, 16)}–${other.end_iso.slice(11, 16)}).`,
-        });
-      }
-    }
-  }
-
-  const nextStatus = b.status ?? ex.status;
-  const ts = nowIso();
-  await db.prepare(`
-    UPDATE appointments SET start_iso=?, end_iso=?, technician_ids_json=?, warehouse_id=?, status=?, is_simulation=?, notes=?, updated_at=? WHERE id=?
-  `).run(startIso, endIso, JSON.stringify(techIds), b.warehouse_id !== undefined ? b.warehouse_id : ex.warehouse_id, nextStatus, b.is_simulation !== undefined ? (b.is_simulation ? 1 : 0) : ex.is_simulation, b.notes ?? ex.notes, ts, req.params.id);
-
-  if (nextStatus === 'bevestigd' || nextStatus === 'gereserveerd' || nextStatus === 'voorstel') {
-    await db.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ?`).run(nextStatus, ts, ex.job_id);
-  }
-  await logActivity(ex.company_id, 'Planner', `Afspraak bijgewerkt (${nextStatus})`, 'appointment', req.params.id, `${ex.title} → ${startIso.slice(0, 16)}`);
-  res.json(mapAppointment(await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(req.params.id)));
+  const result = await db.transaction(async (tx) => {
+    const preliminary = await tx.prepare(`SELECT company_id FROM appointments WHERE id = ?`).get<any>(req.params.id);
+    if (!preliminary) return { status: 'missing' as const };
+    await tx.prepare(`SELECT id FROM companies WHERE id = ? FOR UPDATE`).get(preliminary.company_id);
+    const ex = await tx.prepare(`SELECT * FROM appointments WHERE id = ? AND company_id = ? FOR UPDATE`).get<any>(req.params.id, preliminary.company_id);
+    if (!ex) return { status: 'missing' as const };
+    const startIso = b.start_iso ?? ex.start_iso;
+    const endIso = b.end_iso ?? ex.end_iso;
+    const techIds: string[] = b.technician_ids ?? safeJsonParse(ex.technician_ids_json, []);
+    const photo = await tx.prepare(`SELECT id FROM job_photos WHERE company_id = ? AND job_id = ? LIMIT 1`).get(ex.company_id, ex.job_id);
+    if (!photo) return { status: 'photo' as const };
+    const others = (await tx.prepare(`SELECT * FROM appointments WHERE company_id = ? AND id != ? FOR UPDATE`).all(ex.company_id, req.params.id) as any[]).map(mapAppointment);
+    for (const other of others) if (startIso < other.end_iso && endIso > other.start_iso && techIds.some((tid) => other.technician_ids.includes(tid))) return { status: 'conflict' as const, other };
+    const nextStatus = b.status ?? ex.status; const ts = nowIso();
+    await tx.prepare(`UPDATE appointments SET start_iso=?, end_iso=?, technician_ids_json=?, warehouse_id=?, status=?, is_simulation=?, notes=?, updated_at=? WHERE id=? AND company_id=?`)
+      .run(startIso, endIso, JSON.stringify(techIds), b.warehouse_id !== undefined ? b.warehouse_id : ex.warehouse_id, nextStatus, b.is_simulation !== undefined ? (b.is_simulation ? 1 : 0) : ex.is_simulation, b.notes ?? ex.notes, ts, req.params.id, ex.company_id);
+    if (['bevestigd', 'gereserveerd', 'voorstel'].includes(nextStatus)) await tx.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ? AND company_id = ?`).run(nextStatus, ts, ex.job_id, ex.company_id);
+    await saveWorkflowEvent(ex.company_id, ex.job_id, 'appointment_updated', 'voltooid', 'Planner wijzigde afspraak via kalender.', { appointment_id: req.params.id, start_iso: startIso, end_iso: endIso }, null, tx);
+    return { status: 'ok' as const, companyId: ex.company_id, title: ex.title, startIso, nextStatus };
+  });
+  if (result.status === 'missing') return res.status(404).json({ error: 'Afspraak niet gevonden.' });
+  if (result.status === 'photo') return res.status(409).json({ error: 'Voeg eerst een werffoto toe om de installatieroute te documenteren.', code: 'SITE_PHOTO_REQUIRED' });
+  if (result.status === 'conflict') return res.status(409).json({ error: `Dubbele boeking geweigerd: geselecteerde technieker werkt al aan "${result.other.title}" (${result.other.start_iso.slice(11, 16)}–${result.other.end_iso.slice(11, 16)}).` });
+  await logActivity(result.companyId, 'Planner', `Afspraak bijgewerkt (${result.nextStatus})`, 'appointment', req.params.id, `${result.title} → ${result.startIso.slice(0, 16)}`);
+  res.json(mapAppointment(await db.prepare(`SELECT * FROM appointments WHERE id = ? AND company_id = ?`).get(req.params.id, result.companyId)));
 });
 
 apiRouter.delete('/appointments/:id', async (req: Request, res: Response) => {

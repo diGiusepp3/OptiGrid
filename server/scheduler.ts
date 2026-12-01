@@ -19,6 +19,7 @@ import type {
   WorkflowStepState,
 } from '../src/types.ts';
 import { db, nowIso, uid } from './db.ts';
+import { resolvePlanningBlocks } from './planning-blocks.ts';
 
 export interface SchedulingInput {
   companyId: string;
@@ -35,6 +36,8 @@ export interface SchedulingInput {
   simulationMode: boolean;
   triggerSource: string;
   targetStartDate?: string; // YYYY-MM-DD
+  runId?: string;
+  startedAt?: string;
 }
 
 export interface SchedulingResult {
@@ -134,6 +137,11 @@ function getRuleValue<T>(rules: BusinessRule[], key: string, fallback: T): T {
   return found.value as T;
 }
 
+function getIntegerRuleValue(rules: BusinessRule[], key: string, fallback: number, minimum: number): number {
+  const value = Number(getRuleValue<unknown>(rules, key, fallback));
+  return Number.isInteger(value) && value >= minimum && value <= 1440 ? value : fallback;
+}
+
 function inferIndoorUnitCount(job: Job): number | null {
   const text = [job.description || '', ...job.products.map((p) => p.name || '')].join('\n');
   const splitCount = text.match(/(?:single|multi)[\s-]*split\s*[-–:]\s*(\d+)\s*[-–:]/i);
@@ -179,8 +187,8 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
   public readonly adapterName = 'OptiGrid Deterministische Constraint-Solver (TypeScript)';
 
   public solveJobPlanning(input: SchedulingInput): SchedulingResult {
-    const runId = uid('run');
-    const startedAt = nowIso();
+    const runId = input.runId || uid('run');
+    const startedAt = input.startedAt || nowIso();
 
     const steps: WorkflowStepState[] = WORKFLOW_TEMPLATE.map((t) => ({
       id: t.id,
@@ -321,20 +329,47 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     // 4. Foto's analyseren
     const photoStatusDetail =
       input.photos.length === 0
-        ? "Geen foto's toegevoegd aan deze opdracht."
+        ? 'Planning geblokkeerd: voeg minstens één werffoto toe waarop het leidingtraject is ingetekend. Zonder die foto kan geen datumvoorstel worden berekend.'
         : job.ai_analysis
           ? `${input.photos.length} foto('s) geanalyseerd (${job.ai_analysis_validated ? 'gevalideerd door gebruiker' : 'voorlopige AI-analyse'}).`
           : `${input.photos.length} foto('s) aanwezig, maar nog niet geanalyseerd met Codex CLI.`;
 
     setStep(
       'fotos_analyseren',
-      'voltooid',
+      input.photos.length === 0 ? 'mislukt' : 'voltooid',
       photoStatusDetail,
       job.ai_analysis ? (job.ai_analysis_validated ? 'gevalideerde_analyse' : job.ai_analysis.source_type) : 'deterministische_regels'
     );
 
+    if (input.photos.length === 0) {
+      for (const step of WORKFLOW_TEMPLATE.slice(WORKFLOW_TEMPLATE.findIndex((item) => item.id === 'fotos_analyseren') + 1)) {
+        setStep(step.id, 'geblokkeerd', 'Geblokkeerd totdat een werffoto met ingetekend leidingtraject aan de opdracht is toegevoegd.');
+      }
+      exceptionReasons.push(photoStatusDetail);
+      return {
+        run: {
+          id: runId,
+          company_id: input.companyId,
+          job_id: job.id,
+          trigger_source: input.triggerSource,
+          status: 'uitzondering',
+          workflow_steps: steps,
+          candidates: [],
+          team_combinations: [],
+          events,
+          proposals: [],
+          summary_text: photoStatusDetail,
+          started_at: startedAt,
+          completed_at: nowIso(),
+        },
+        createdAppointments,
+        createdQuestions,
+        exceptionReasons,
+      };
+    }
+
     // 5. Technische vereisten bepalen
-    const maxIndoorUnits = Number(getRuleValue(input.rules, 'max_indoor_units', 2));
+    const maxIndoorUnits = Math.min(2, Number(getRuleValue(input.rules, 'max_indoor_units', 2)));
     const indoorUnits = job.indoor_unit_count ?? inferIndoorUnitCount(job);
     const complexitySkills = matchedDevices.some((device) => device.installation_complexity === 'hoog')
       ? ['Complexe installatie']
@@ -355,18 +390,31 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       technicalReqs.some((r) => /hoogte|dak|stelling|hoogtewerker/i.test(r)) ||
       job.ai_analysis?.potential_height_work === true;
 
+    const fallbackFixedMinutes = getIntegerRuleValue(input.rules, 'preliminary_duration_fixed_minutes', 60, 0);
+    const fallbackMinutesPerIndoorUnit = getIntegerRuleValue(input.rules, 'preliminary_duration_per_indoor_unit_minutes', 180, 1);
+    const fallbackTeamSize = getIntegerRuleValue(input.rules, 'preliminary_duration_team_size', 2, 1);
+    const fallbackUnitCount = indoorUnits !== null && indoorUnits <= 2 ? indoorUnits : null;
+
     let effectiveDuration =
       job.estimated_duration_minutes ??
       knowledgeDurationMinutes ??
       (deviceDuration > 0 ? deviceDuration : null) ??
       job.ai_analysis?.proposed_duration_minutes ??
       (indoorUnits && knowledgeDurationMinutesPerIndoorUnit ? Math.round(indoorUnits * knowledgeDurationMinutesPerIndoorUnit) : null) ??
-      null;
+      (fallbackUnitCount !== null ? fallbackFixedMinutes + fallbackMinutesPerIndoorUnit * fallbackUnitCount : null);
+
+    const usesPreliminaryFallback =
+      job.estimated_duration_minutes == null &&
+      knowledgeDurationMinutes == null &&
+      !(deviceDuration > 0) &&
+      job.ai_analysis?.proposed_duration_minutes == null &&
+      !(indoorUnits !== null && knowledgeDurationMinutesPerIndoorUnit !== null) &&
+      fallbackUnitCount !== null;
 
     let effectiveTeamSize =
       job.suggested_team_size ??
       knowledgeTeamSize ??
-      job.ai_analysis?.proposed_team_size ??
+      (usesPreliminaryFallback ? fallbackTeamSize : job.ai_analysis?.proposed_team_size) ??
       (indoorUnits && indoorUnits >= 2 ? 2 : 1);
 
     const assumptions: string[] = [];
@@ -381,8 +429,13 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
               ? 'AI-suggestie'
               : indoorUnits !== null && knowledgeDurationMinutesPerIndoorUnit !== null
                 ? 'bedrijfsrichtduur per binnenunit'
-                : 'scheduler fallback';
+                : 'configureerbare voorlopige fallback';
       assumptions.push(`Duurprovenance: ${effectiveDuration} minuten op basis van ${durationSource}; gebruik de broninformatie bij handmatige validatie.`);
+    }
+    if (usesPreliminaryFallback && effectiveDuration !== null && fallbackUnitCount !== null) {
+      assumptions.push(
+        `Voorlopige duurfallback: ${fallbackFixedMinutes} min vaste werkzaamheden + ${fallbackMinutesPerIndoorUnit} min per binnenunit × ${fallbackUnitCount} BU = ${effectiveDuration} min. Aanname: ervaren ploeg van ${fallbackTeamSize}; confidence onbekend, geen gemeten FavorCool-resultaat. Valideer deze voorwaarden vóór goedkeuring.`
+      );
     }
     const usedPerIndoorUnitEstimate = job.estimated_duration_minutes == null
       && knowledgeDurationMinutes == null
@@ -423,7 +476,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     setStep(
       'technische_vereisten_bepalen',
       'voltooid',
-      `Duur: ${effectiveDuration ? `${effectiveDuration} min` : 'onbekend'} · Ploeg: ${effectiveTeamSize} pers. · Competenties: ${requiredSkills.length > 0 ? requiredSkills.join(', ') : 'geen specifieke vereist'}${complexitySkills.length > 0 ? ' · Complexiteit: hoog' : ''}${requiresHeightWork ? ' · Hoogtewerk vereist' : ''}${job.ai_analysis?.proposed_skills?.length && !job.ai_analysis_validated ? ' · AI-competentiesuggesties nog niet gevalideerd; niet als harde uitsluiting toegepast' : ''}.`,
+      `Duur: ${effectiveDuration ? `${effectiveDuration} min` : 'onbekend'}${usesPreliminaryFallback ? ' (voorlopige fallback; confidence onbekend)' : ''} · Ploeg: ${effectiveTeamSize} pers.${usesPreliminaryFallback ? ' (ervaren ploeg-aanname)' : ''} · Competenties: ${requiredSkills.length > 0 ? requiredSkills.join(', ') : 'geen specifieke vereist'}${complexitySkills.length > 0 ? ' · Complexiteit: hoog' : ''}${requiresHeightWork ? ' · Hoogtewerk vereist' : ''}${job.ai_analysis?.proposed_skills?.length && !job.ai_analysis_validated ? ' · AI-competentiesuggesties nog niet gevalideerd; niet als harde uitsluiting toegepast' : ''}.`,
       'deterministische_regels'
     );
 
@@ -434,7 +487,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       createdQuestions.push({
         question: `Hoeveel tijd (in minuten) heeft een ploeg nodig voor opdracht ${job.reference_code}?`,
         reason: 'Er is nog geen installatieduur opgegeven en geen historische toestelduur gevonden.',
-        suggested_answer: indoorUnits && indoorUnits >= 2 ? '360' : '240',
+        suggested_answer: String(effectiveDuration ?? ''),
         scope: matchedDevices.length > 0 ? 'toestelmodel' : installationType ? 'installatietype' : 'opdracht',
         target_ref: matchedDevices[0]?.model || installationType || job.id,
       });
@@ -451,6 +504,31 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     }
     if (input.openQuestionsCount > 0) {
       missingItems.push(`${input.openQuestionsCount} openstaande AI-vraag/-vragen nog niet beantwoord`);
+    }
+
+    if (indoorUnits === null) {
+      const msg = `Planning gepauzeerd: ${missingItems.join('; ')}. Het aantal binnenunits moet bekend zijn om de scope te controleren en een voorlopige duur te berekenen.`;
+      setStep('ontbrekende_informatie_opvragen', 'geblokkeerd', msg, 'deterministische_regels');
+      return {
+        run: {
+          id: runId,
+          company_id: input.companyId,
+          job_id: job.id,
+          trigger_source: input.triggerSource,
+          status: 'wacht_op_info',
+          workflow_steps: steps,
+          candidates: [],
+          team_combinations: [],
+          events,
+          proposals: [],
+          summary_text: msg,
+          started_at: startedAt,
+          completed_at: nowIso(),
+        },
+        createdAppointments: [],
+        createdQuestions,
+        exceptionReasons: [],
+      };
     }
 
     const askBeforeGuessing = Boolean(getRuleValue(input.rules, 'ask_before_guessing_missing_data', true));
@@ -480,13 +558,8 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     }
 
     if (missingItems.length > 0 && input.simulationMode) {
-      if (effectiveDuration === null) {
-        effectiveDuration = indoorUnits && indoorUnits >= 2 ? 360 : 240;
-        assumptions.push(`Simulatie-aanname: installatieduur ingesteld op ${effectiveDuration} minuten.`);
-        assumptions.push(`Duurprovenance: ${effectiveDuration} minuten via de bestaande simulatie-fallback; dit is een interne planningsaanname, geen klantopgave of historische meting.`);
-      }
       if (indoorUnits === null) {
-        assumptions.push('Simulatie-aanname: aantal binnenunits niet bevestigd (verondersteld <= 2 BU).');
+        assumptions.push('Simulatie-aanname: aantal binnenunits niet bevestigd.');
       }
       if (input.openQuestionsCount > 0) {
         assumptions.push(`Simulatie-aanname: ${input.openQuestionsCount} openstaande AI-vraag/-vragen genegeerd.`);
@@ -533,7 +606,8 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     const requireLicense = Boolean(getRuleValue(input.rules, 'require_driving_license', false));
     const requireHeightCert = Boolean(getRuleValue(input.rules, 'height_work_requires_certification', false));
     const defaultCapHours = Number(getRuleValue(input.rules, 'default_daily_capacity_hours', 0));
-    const durationHours = (effectiveDuration || 240) / 60;
+    const resolvedDurationMinutes = effectiveDuration ?? fallbackFixedMinutes + fallbackMinutesPerIndoorUnit * indoorUnits;
+    const durationHours = resolvedDurationMinutes / 60;
 
     const candidates: CandidateEvaluation[] = activeTechs.map((tech) => {
       const wh = input.warehouses.find((w) => w.id === tech.main_warehouse_id);
@@ -692,7 +766,24 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
         if (excludedWeekdays.has(getDayKey(new Date(`${candidateDays[index]}T12:00:00`)))) candidateDays.splice(index, 1);
       }
     }
-    const candidateStartTimes = [480, 510, 750, 780].filter((startMin) => {
+    const asMinute = (key: string, fallback: number) => {
+      const value = getRuleValue<number | string>(input.rules, key, fallback);
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && /^\d{1,2}:\d{2}$/.test(value)) {
+        const [h, m] = value.split(':').map(Number);
+        return h * 60 + m;
+      }
+      return fallback;
+    };
+    const planningBlocks = resolvePlanningBlocks({
+      durationMinutes: effectiveDuration || 240,
+      morningStart: asMinute('planning_vm_start', 480),
+      morningEnd: asMinute('planning_vm_end', 720),
+      afternoonStart: asMinute('planning_nm_start', 750),
+      afternoonEnd: asMinute('planning_nm_end', 990),
+    });
+    const candidateEndByStart = new Map(planningBlocks.map((block) => [block.startMinute, block.endMinute]));
+    const candidateStartTimes = planningBlocks.map((block) => block.startMinute).filter((startMin) => {
       if (/\b(voormiddag|ochtend|voor de middag)\b/.test(whatsappPreferences) && startMin >= 720) return false;
       if (/\b(namiddag|na de middag)\b/.test(whatsappPreferences) && startMin < 720) return false;
       const minMatch = whatsappPreferences.match(/\b(?:na|vanaf)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(?:u|uur)?\b/);
@@ -710,7 +801,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     const appliedPreferenceDetails = [
       requiredWeekdays.size ? `voorkeursdagen ${Array.from(requiredWeekdays).join(', ')}` : '',
       excludedWeekdays.size ? `uitgesloten dagen ${Array.from(excludedWeekdays).join(', ')}` : '',
-      candidateStartTimes.length < 4 ? `voorkeurstijden ${candidateStartTimes.map((minutes) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`).join(', ') || 'geen passende starttijd'}` : '',
+      candidateStartTimes.length < planningBlocks.length ? `voorkeurstijden ${candidateStartTimes.map((minutes) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`).join(', ') || 'geen passend dagdeel'}` : '',
     ].filter(Boolean).join('; ');
 
     const preventOverlap = Boolean(getRuleValue(input.rules, 'prevent_double_booking', true));
@@ -908,7 +999,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     );
 
     // 11. Planning optimaliseren (find earliest feasible slot for each feasible combination, rank deterministically)
-    const durationMins = effectiveDuration || 240;
+    const durationMins = resolvedDurationMinutes;
     const slotCandidates: { comb: TeamCombination; startIso: string; endIso: string; score: number }[] = [];
 
     for (const comb of teamCombinations.filter((c) => c.feasible)) {
@@ -917,9 +1008,9 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
 
       for (let dIdx = 0; dIdx < candidateDays.length; dIdx++) {
         const ymd = candidateDays[dIdx];
-        // Test candidate start times: 08:00, 08:30, 12:30, 13:00
+        // Installaties reserveren een volledig dagdeel of een volledige werkdag.
         for (const startMin of candidateStartTimes) {
-          const endMin = startMin + durationMins;
+          const endMin = candidateEndByStart.get(startMin)!;
           const allOk = members.every((m) => isTechAvailableOnSlot(m, ymd, startMin, endMin).ok);
           if (allOk) {
             foundSlot = {
@@ -992,10 +1083,13 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       }
     }
 
+    const chosenStartMinute = timeToMinutes(best.startIso.slice(11, 16));
+    const chosenEndMinute = timeToMinutes(best.endIso.slice(11, 16));
+    const chosenBlock = planningBlocks.find((block) => block.startMinute === chosenStartMinute && block.endMinute === chosenEndMinute);
     setStep(
       'planning_optimaliseren',
       'voltooid',
-      `Optimaal voorstel gevonden: ${best.comb.label} op ${best.startIso.slice(0, 10)} (${best.startIso.slice(11, 16)}–${best.endIso.slice(11, 16)}).`,
+      `Optimaal voorstel gevonden: ${best.comb.label} op ${best.startIso.slice(0, 10)} (${best.startIso.slice(11, 16)}–${best.endIso.slice(11, 16)}). Blok ${chosenBlock?.kind || 'FLEX'}: technische schatting ${((effectiveDuration || 240) / 60).toFixed(1)}u; volledige blokcapaciteit gereserveerd.`,
       'deterministische_regels'
     );
 

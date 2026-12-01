@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict';
+﻿import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DeterministicConstraintScheduler, type SchedulingInput } from './scheduler.ts';
 
@@ -104,7 +104,11 @@ function makeInput(overrides: Partial<SchedulingInput> = {}): SchedulingInput {
   return {
     companyId,
     job,
-    photos: [],
+    photos: [{
+      id: 'photo_test', company_id: companyId, job_id: job.id, filename: 'werffoto-test.jpg',
+      mime_type: 'image/jpeg', file_hash: 'test-photo-hash', data_url: 'data:image/jpeg;base64,dGVzdA==',
+      analysis: null, analysis_source: null, validated: false, created_at: '2026-01-01T00:00:00.000Z',
+    }],
     technicians: [
       tech('lead_test', true, ['Airco-installatie', 'Single-split montage', 'Montage binnenunit']),
       tech('helper_test', false, ['Airco-installatie', 'Single-split montage', 'Montage binnenunit']),
@@ -133,6 +137,13 @@ function makeInput(overrides: Partial<SchedulingInput> = {}): SchedulingInput {
   };
 }
 
+test('blocks all planning when no site photo is attached', () => {
+  const result = new DeterministicConstraintScheduler().solveJobPlanning(makeInput({ photos: [] }));
+  assert.equal(result.run.status, 'uitzondering');
+  assert.equal(result.createdAppointments.length, 0);
+  assert.match(result.run.summary_text, /werffoto/i);
+});
+
 test('infers indoor unit count from Bonnen instruction lines', () => {
   const result = new DeterministicConstraintScheduler().solveJobPlanning(makeInput());
   assert.equal(result.createdQuestions.some((q) => /binnenunits/i.test(q.question)), false);
@@ -140,6 +151,16 @@ test('infers indoor unit count from Bonnen instruction lines', () => {
   assert.equal(result.run.status, 'voltooid');
   assert.equal(result.createdAppointments[0]?.title.startsWith('TESTVOORSTEL'), true);
   assert.equal(result.createdAppointments[0]?.team_id, 'team_test');
+});
+
+test('planner preserves a persisted run id and its pre-solver start timestamp', () => {
+  const startedAt = '2030-01-02T07:00:00.000Z';
+  const result = new DeterministicConstraintScheduler().solveJobPlanning(makeInput({
+    runId: 'run_persisted_before_solver',
+    startedAt,
+  }));
+  assert.equal(result.run.id, 'run_persisted_before_solver');
+  assert.equal(result.run.started_at, startedAt);
 });
 
 test('reuses device model knowledge and records a real knowledge event', () => {
@@ -175,6 +196,114 @@ test('applies the company duration estimate per indoor unit only when no stronge
   });
   assert.match(explicit.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '', /Duur: 180 min/);
   assert.doesNotMatch(explicit.createdAppointments[0]?.assumptions.join(' ') || '', /per binnenunit/);
+});
+
+test('uses the configurable provisional duration fallback when no reliable duration source exists', () => {
+  const base = makeInput();
+  const result = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, indoor_unit_count: 2, estimated_duration_minutes: null, suggested_team_size: null },
+    devices: base.devices.map((device) => ({ ...device, historical_duration_minutes: null })),
+    knowledgeItems: [],
+  });
+
+  assert.equal(result.createdAppointments[0]?.end_iso, '2030-01-02T16:30:00');
+  assert.match(result.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '', /Duur: 420 min.*Ploeg: 2 pers\./);
+  assert.match(result.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '', /voorlopige fallback; confidence onbekend/);
+  assert.match(result.createdAppointments[0]?.assumptions.join(' ') || '', /60 min vaste werkzaamheden \+ 180 min per binnenunit × 2 BU = 420 min/);
+  assert.match(result.createdAppointments[0]?.assumptions.join(' ') || '', /ervaren ploeg van 2; confidence onbekend, geen gemeten FavorCool-resultaat/);
+});
+
+test('reads tenant-configured fallback values without overriding known device duration', () => {
+  const base = makeInput();
+  const rule = (key: string, value: number) => ({
+    id: `rule_${key}`, company_id: base.companyId, category: 'Planning' as const, rule_key: key,
+    label: key, description: '', rule_type: 'numeriek' as const, value, enabled: true, updated_at: '2030-01-01T00:00:00.000Z',
+  });
+  const rules = [
+    rule('preliminary_duration_fixed_minutes', 45),
+    rule('preliminary_duration_per_indoor_unit_minutes', 150),
+    rule('preliminary_duration_team_size', 1),
+  ];
+  const noHistory = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, indoor_unit_count: 1, estimated_duration_minutes: null, suggested_team_size: null },
+    devices: base.devices.map((device) => ({ ...device, historical_duration_minutes: null })),
+    knowledgeItems: [],
+    rules,
+  });
+  assert.equal(noHistory.createdAppointments[0]?.end_iso, '2030-01-02T12:00:00');
+  assert.match(noHistory.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '', /Duur: 195 min.*Ploeg: 1 pers\./);
+  assert.match(noHistory.createdAppointments[0]?.assumptions.join(' ') || '', /45 min vaste werkzaamheden \+ 150 min per binnenunit × 1 BU = 195 min/);
+
+  const withDeviceHistory = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, indoor_unit_count: 1, estimated_duration_minutes: null, suggested_team_size: null },
+    devices: base.devices.map((device, index) => ({ ...device, historical_duration_minutes: index === 0 ? 300 : null })),
+    knowledgeItems: [],
+    rules,
+  });
+  assert.equal(withDeviceHistory.createdAppointments[0]?.end_iso, '2030-01-02T16:30:00');
+  assert.match(withDeviceHistory.createdAppointments[0]?.assumptions.join(' ') || '', /historische toestelduur/);
+  assert.doesNotMatch(withDeviceHistory.createdAppointments[0]?.assumptions.join(' ') || '', /Voorlopige duurfallback/);
+});
+
+test('one workday can hold separate VM and NM installs while a long install takes the full day', () => {
+  const base = makeInput();
+  const morning = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, customer_preferences: 'WhatsApp-test: voormiddag' },
+  });
+  assert.equal(morning.createdAppointments[0]?.start_iso, '2030-01-02T08:00:00');
+  assert.equal(morning.createdAppointments[0]?.end_iso, '2030-01-02T12:00:00');
+
+  const afternoon = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, id: 'job_afternoon', reference_code: 'SIM-AFTERNOON', customer_preferences: 'WhatsApp-test: namiddag' },
+    existingAppointments: morning.createdAppointments,
+  });
+  assert.equal(afternoon.createdAppointments[0]?.start_iso, '2030-01-02T12:30:00');
+  assert.equal(afternoon.createdAppointments[0]?.end_iso, '2030-01-02T16:30:00');
+
+  const fullDay = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, estimated_duration_minutes: 300 },
+  });
+  assert.equal(fullDay.createdAppointments[0]?.start_iso, '2030-01-02T08:00:00');
+  assert.equal(fullDay.createdAppointments[0]?.end_iso, '2030-01-02T16:30:00');
+});
+
+test('blocks planning when BU count is unknown even in simulation mode', () => {
+  const base = makeInput();
+  const result = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, description: 'Airco-installatie op werf', indoor_unit_count: null, estimated_duration_minutes: null },
+    devices: base.devices.map((device) => ({ ...device, historical_duration_minutes: null })),
+    knowledgeItems: [],
+    simulationMode: true,
+  });
+
+  assert.equal(result.run.status, 'wacht_op_info');
+  assert.equal(result.createdAppointments.length, 0);
+  assert.equal(result.run.proposals.length, 0);
+  assert.match(result.run.summary_text, /aantal binnenunits.*bekend/i);
+  assert.equal(result.createdQuestions.some((question) => /hoeveel binnenunits/i.test(question.question)), true);
+});
+
+test('keeps the initial scheduling scope capped at two BU even if tenant config is higher', () => {
+  const base = makeInput();
+  const result = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    job: { ...base.job, description: 'Multi-split - 3 - test', indoor_unit_count: 3, estimated_duration_minutes: null },
+    rules: [{
+      id: 'rule_max_indoor_units', company_id: base.companyId, category: 'Planning', rule_key: 'max_indoor_units',
+      label: 'Max binnenunits', description: '', rule_type: 'harde_beperking', value: 4, enabled: true, updated_at: '2030-01-01T00:00:00.000Z',
+    }],
+  });
+
+  assert.equal(result.run.status, 'uitzondering');
+  assert.match(result.run.summary_text, /maximaal 2 binnenunits/i);
+  assert.equal(result.createdAppointments.length, 0);
 });
 
 test('rejects a fixed team when one member lacks a required skill', () => {
@@ -269,8 +398,8 @@ test('uses multisplit indoor-unit capacity skills when checking a team', () => {
   const base = makeInput();
   const multiSplitJob = {
     ...base.job,
-    description: 'Multi-split - 3 - test buitenunit',
-    indoor_unit_count: 3,
+    description: 'Multi-split - 2 - test buitenunit',
+    indoor_unit_count: 2,
     required_skills: ['Airco-installatie', 'Multi-split montage'],
   };
   const multiSplitDevices = base.devices.map((device) => ({
@@ -286,7 +415,7 @@ test('uses multisplit indoor-unit capacity skills when checking a team', () => {
     label: 'Max binnenunits',
     description: 'Testregel',
     rule_type: 'harde_beperking' as const,
-    value: 4,
+    value: 2,
     enabled: true,
     updated_at: '2026-01-01T00:00:00.000Z',
   };
@@ -302,8 +431,8 @@ test('uses multisplit indoor-unit capacity skills when checking a team', () => {
     devices: multiSplitDevices,
     rules: [maxUnitRule],
     technicians: [
-      technicianWithCapacity(base.technicians[0], 3),
-      technicianWithCapacity(base.technicians[1], 2),
+      technicianWithCapacity(base.technicians[0], 2),
+      technicianWithCapacity(base.technicians[1], 1),
     ],
   });
   assert.equal(limited.run.status, 'uitzondering');
@@ -318,8 +447,8 @@ test('uses multisplit indoor-unit capacity skills when checking a team', () => {
     devices: multiSplitDevices,
     rules: [maxUnitRule],
     technicians: [
-      technicianWithCapacity(base.technicians[0], 3),
-      technicianWithCapacity(base.technicians[1], 3),
+      technicianWithCapacity(base.technicians[0], 2),
+      technicianWithCapacity(base.technicians[1], 2),
     ],
   });
   assert.equal(capable.run.status, 'voltooid');
@@ -456,5 +585,5 @@ test('applies stored WhatsApp customer weekday and time preferences to real slot
   assert.equal(result.createdAppointments[0]?.start_iso.startsWith('2030-01-04T12:30:00'), true);
   const availabilityEvent = result.run.events.find((event) => event.step_id === 'beschikbaarheid_controleren');
   assert.match(availabilityEvent?.message || '', /Klantvoorkeur toegepast: voorkeursdagen vr/);
-  assert.match(availabilityEvent?.message || '', /12:30, 13:00/);
+  assert.match(availabilityEvent?.message || '', /12:30/);
 });

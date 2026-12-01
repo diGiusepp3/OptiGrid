@@ -43,6 +43,8 @@ import type {
 
 interface OptiGridLiveViewProps {
   companyId: string;
+  initialJobId?: string | null;
+  workflowMode?: boolean;
   jobs: Job[];
   technicians: Technician[];
   warehouses: Warehouse[];
@@ -51,6 +53,7 @@ interface OptiGridLiveViewProps {
   activeRunId: string | null;
   onSelectRun: (runId: string) => void;
   onRunPlanning: (jobId: string, simulationMode: boolean) => Promise<void>;
+  onWorkflowAdviceComplete: (jobId: string, runId?: string) => Promise<void>;
   onConfirmAppointment: (appointmentId: string) => Promise<void>;
   onOpenJobDossier: (jobId: string) => void;
   onOpenWhatsApp: (jobId: string) => void;
@@ -148,6 +151,8 @@ const NODE_TYPES = {
 
 export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   companyId,
+  initialJobId,
+  workflowMode = false,
   jobs,
   technicians,
   warehouses,
@@ -156,6 +161,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   activeRunId,
   onSelectRun,
   onRunPlanning,
+  onWorkflowAdviceComplete,
   onConfirmAppointment,
   onOpenJobDossier,
   onOpenQuestions,
@@ -178,6 +184,15 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const [replayPlaying, setReplayPlaying] = useState(false);
   const [replaySpeed, setReplaySpeed] = useState<number>(1);
   const [whatsAppMessages, setWhatsAppMessages] = useState<WhatsAppMessage[]>([]);
+  const [workflowEvents, setWorkflowEvents] = useState<{ id: string; timestamp: string; step_id: string; status: string; message: string; source_type?: string }[]>([]);
+  const [workflowEventsError, setWorkflowEventsError] = useState('');
+  const [expandedWorkflowEvent, setExpandedWorkflowEvent] = useState<string | null>(null);
+  const [workflowAdviceRunning, setWorkflowAdviceRunning] = useState(false);
+  const [workflowAdviceError, setWorkflowAdviceError] = useState('');
+
+  useEffect(() => {
+    if (initialJobId) setSelectedJobId(initialJobId);
+  }, [initialJobId]);
 
   useEffect(() => {
     if (!companyId || !selectedJobId) { setWhatsAppMessages([]); return; }
@@ -196,12 +211,50 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   }, [runs, activeRunId]);
 
   useEffect(() => {
+    if (!companyId || !selectedJobId) { setWorkflowEvents([]); return; }
+    let active = true;
+    const runId = activeRun?.job_id === selectedJobId ? activeRun.id : '';
+    const suffix = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
+    fetch(`/api/workflow/jobs/${encodeURIComponent(selectedJobId)}/events${suffix}`, { credentials: 'same-origin', cache: 'no-store' })
+      .then(async (response) => {
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || `Gebeurtenissen laden mislukt (${response.status})`);
+        if (active) { setWorkflowEvents(Array.isArray(payload.events) ? payload.events : []); setWorkflowEventsError(''); }
+      })
+      .catch((error) => { if (active) { setWorkflowEvents([]); setWorkflowEventsError(error instanceof Error ? error.message : 'Gebeurtenissen niet beschikbaar.'); } });
+    return () => { active = false; };
+  }, [companyId, selectedJobId, activeRun?.id, activeRun?.job_id]);
+
+  useEffect(() => {
     if (!selectedJobId && jobs.length > 0) {
       const target =
         jobs.find((j) => ['ongepland', 'wacht_op_info', 'uitzondering'].includes(j.planning_status)) || jobs[0];
       setSelectedJobId(target.id);
     }
   }, [jobs, selectedJobId]);
+
+  const startWorkflowAdvice = async () => {
+    if (!selectedJobId || workflowAdviceRunning) return;
+    setWorkflowAdviceRunning(true);
+    setWorkflowAdviceError('');
+    try {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(selectedJobId)}/planning-advice`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ company_id: companyId }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `AI-advies uitvoeren mislukt (${response.status})`);
+      setWorkflowEvents(Array.isArray(payload.events) ? payload.events : []);
+      setWorkflowEventsError('');
+      await onWorkflowAdviceComplete(selectedJobId, payload.run_id);
+    } catch (error) {
+      setWorkflowAdviceError(error instanceof Error ? error.message : 'AI-advies kon niet worden uitgevoerd.');
+    } finally {
+      setWorkflowAdviceRunning(false);
+    }
+  };
 
   useEffect(() => {
     setReplayIndex(null);
@@ -433,6 +486,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           <select
             value={selectedJobId}
             onChange={(e) => setSelectedJobId(e.target.value)}
+            disabled={workflowMode}
             aria-label="Selecteer opdracht voor planning"
             className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-2.5 py-1.5 text-xs font-medium text-[#0B1220] dark:text-[#F0F5F9] max-w-[230px]"
           >
@@ -444,25 +498,21 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
             ))}
           </select>
 
-          <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220]">
-            <input
-              type="checkbox"
-              checked={simulationMode}
-              onChange={(e) => setSimulationMode(e.target.checked)}
-              className="accent-[#36D9AE]"
-            />
-            <span>Simulatiemodus</span>
-          </label>
-
-          <button
-            type="button"
-            disabled={!selectedJobId || running}
-            onClick={() => selectedJobId && onRunPlanning(selectedJobId, simulationMode)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#36D9AE] hover:bg-[#2cc49b] disabled:opacity-50 text-[#0B1220] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>{running ? 'Berekenen...' : 'Planning berekenen'}</span>
-          </button>
+          {workflowMode ? (
+            <button type="button" disabled={!selectedJobId || running || workflowAdviceRunning} onClick={() => void startWorkflowAdvice()} className="inline-flex items-center gap-1.5 rounded-lg bg-[#36D9AE] px-3.5 py-1.5 text-xs font-bold text-[#0B1220] transition-colors hover:bg-[#2cc49b] disabled:opacity-50">
+              <Play className="h-3.5 w-3.5 fill-current" />
+              <span>{workflowAdviceRunning ? 'Analyse wordt uitgevoerd…' : 'AI-advies uitvoeren'}</span>
+            </button>
+          ) : <>
+            <label className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-600 dark:border-slate-700 dark:bg-[#0B1220] dark:text-slate-300">
+              <input type="checkbox" checked={simulationMode} onChange={(e) => setSimulationMode(e.target.checked)} className="accent-[#36D9AE]" />
+              <span>Simulatiemodus</span>
+            </label>
+            <button type="button" disabled={!selectedJobId || running} onClick={() => selectedJobId && onRunPlanning(selectedJobId, simulationMode)} className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#36D9AE] px-3.5 py-1.5 text-xs font-bold text-[#0B1220] transition-colors hover:bg-[#2cc49b] disabled:opacity-50">
+              <Play className="h-3.5 w-3.5 fill-current" />
+              <span>{running ? 'Berekenen...' : 'Legacy-planning uitvoeren'}</span>
+            </button>
+          </>}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -549,6 +599,26 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           Nieuwe planningsrun bezig. De huidige backend levert tussen-events en kandidaatcontroles pas na afloop; zichtbare gegevens horen bij de geselecteerde opgeslagen run.
         </div>
       )}
+
+      {workflowAdviceError && <div role="alert" className="mx-4 mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">{workflowAdviceError}</div>}
+
+      <section className="mb-3 rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111C30]" aria-label="Werkbonworkflow-eventsnapshot">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+          <div><h2 className="text-xs font-bold">Opgeslagen workflow-events</h2><p className="mt-0.5 text-[10px] text-slate-500">Snapshot uit de backend. Tussenstappen verschijnen nadat de synchrone analyse klaar is; dit is geen live stream.</p></div>
+          <span className="rounded-full bg-slate-100 px-2 py-1 text-[10px] tabular-nums text-slate-600 dark:bg-[#17283E] dark:text-slate-300">{workflowEvents.length} events</span>
+        </div>
+        {workflowEventsError ? <p role="status" className="px-4 py-3 text-xs text-slate-500">{workflowEventsError}</p> : workflowEvents.length === 0 ? <p className="px-4 py-3 text-xs text-slate-500">Geen opgeslagen workflow-events voor deze werkbon.</p> : <ol className="max-h-48 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+          {workflowEvents.map((event) => <li key={event.id}>
+            <button type="button" onClick={() => setExpandedWorkflowEvent((current) => current === event.id ? null : event.id)} aria-expanded={expandedWorkflowEvent === event.id} className="flex w-full items-center gap-3 px-4 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-900/40">
+              <span className="min-w-24 text-[10px] font-mono text-slate-400">{formatTimeBE(event.timestamp)}</span>
+              <span className="min-w-0 flex-1 truncate text-xs font-semibold">{event.step_id.replaceAll('_', ' ')}</span>
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600 dark:bg-[#17283E] dark:text-slate-200">{event.status.replaceAll('_', ' ')}</span>
+              <ChevronDown className={`h-3.5 w-3.5 shrink-0 transition-transform ${expandedWorkflowEvent === event.id ? 'rotate-180' : ''}`} />
+            </button>
+            {expandedWorkflowEvent === event.id && <p className="px-4 pb-3 pl-32 text-xs leading-relaxed text-slate-600 dark:text-slate-300">{event.message || 'Geen aanvullende gebeurtenisdetails opgeslagen.'}{event.source_type && <span className="mt-1 block text-[10px] text-slate-400">Bron: {SOURCE_LABELS[event.source_type as keyof typeof SOURCE_LABELS] || event.source_type}</span>}</p>}
+          </li>)}
+        </ol>}
+      </section>
 
       {(activeRun || running) && (
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-slate-200 bg-white px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-[#0B1220]" aria-label="Samenvatting planningsrun">

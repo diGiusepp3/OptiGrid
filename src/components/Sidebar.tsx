@@ -1,4 +1,4 @@
-import {
+﻿import {
   Activity,
   AlertTriangle,
   BookOpen,
@@ -26,6 +26,7 @@ import {
   Wrench,
   Briefcase,
   Rocket,
+  Workflow,
 } from 'lucide-react';
 import React from 'react';
 import type { Company } from '../types';
@@ -36,6 +37,7 @@ export type NavRoute =
   | 'ai-planner'
   | 'kalender'
   | 'opdrachten'
+  | 'planning-workflow'
   | 'uitzonderingen'
   | 'techniekers'
   | 'teams'
@@ -54,7 +56,8 @@ export type NavRoute =
   | 'integraties'
   | 'ai-instellingen'
   | 'activiteitenlog'
-  | 'onboarding';
+  | 'onboarding'
+  | 'docs';
 
 interface SidebarProps {
   activeRoute: NavRoute;
@@ -100,6 +103,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'ai-planner', label: 'AI Planner', icon: Sparkles },
         { id: 'kalender', label: 'Kalender', icon: Calendar },
         { id: 'opdrachten', label: 'Opdrachten', icon: Briefcase },
+        { id: 'planning-workflow', label: 'Planning Workflow', icon: Workflow },
         { id: 'uitzonderingen', label: 'Uitzonderingen', icon: AlertTriangle, badgeCount: openExceptionsCount },
       ],
     },
@@ -134,6 +138,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'integraties', label: 'Integraties', icon: Plug },
         { id: 'ai-instellingen', label: 'AI-instellingen', icon: Sliders },
         { id: 'activiteitenlog', label: 'Activiteitenlog', icon: Activity },
+        { id: 'docs', label: 'Documentatie', icon: BookOpen },
       ],
     },
   ];
