@@ -231,22 +231,22 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-700">
                 <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Plannertelefoon</div>
-                <div className="mt-1 font-mono text-base font-semibold">{connection?.planner_number || '+32 456 20 73 54'}</div>
+                <div className="mt-1 font-mono text-base font-semibold">{connection?.planner_number || 'Niet geconfigureerd'}</div>
                 <div className="mt-1 text-xs text-slate-500">WhatsApp-account dat je met QR koppelt</div>
               </div>
               <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-700">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Toegestane klanttelefoon</div>
-                <div className="mt-1 font-mono text-base font-semibold">{connection?.client_number || '+32 478 11 84 30'}</div>
-                <div className="mt-1 text-xs text-slate-500">Andere ontvangers worden door de server geweigerd</div>
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Ontvangers</div>
+                <div className="mt-1 font-mono text-base font-semibold">{connection?.client_number || 'Volgens servermodus'}</div>
+                <div className="mt-1 text-xs text-slate-500">Test-, demo- en productienummers volgen serverconfiguratie en toestemming.</div>
               </div>
             </div>
 
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-900/70 dark:bg-emerald-950/20">
               <div className="flex items-center gap-2 text-sm font-semibold text-emerald-900 dark:text-emerald-100"><ShieldCheck className="h-4 w-4" /> Testbeveiliging</div>
               <div className="mt-2 flex flex-wrap gap-2">
-                {(connection?.allowed_numbers || ['+32456207354', '+32478118430']).map((number) => <span key={number} className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 font-mono text-xs text-emerald-900 dark:border-emerald-900 dark:bg-[#101C2E] dark:text-emerald-100">{number}</span>)}
+                {(connection?.allowed_numbers || []).map((number) => <span key={number} className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 font-mono text-xs text-emerald-900 dark:border-emerald-900 dark:bg-[#101C2E] dark:text-emerald-100">{number}</span>)}
               </div>
-              <p className="mt-2 text-xs leading-5 text-emerald-900/80 dark:text-emerald-100/80">Server-side allowlist: uitgaande WhatsApp-berichten kunnen alleen naar het klanttestnummer. Inkomende verwerking accepteert alleen dat nummer; eigen berichten en andere afzenders worden genegeerd.</p>
+              <p className="mt-2 text-xs leading-5 text-emerald-900/80 dark:text-emerald-100/80">Test gebruikt het geconfigureerde testnummer; demo gebruikt goedgekeurde nummers. Productie koppelt het klantnummer aan de werkbon en vereist geregistreerde toestemming.</p>
             </div>
 
             <div className="flex flex-wrap gap-2">
@@ -415,7 +415,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
       {confirmConnect && <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/60 p-4" role="dialog" aria-modal="true" aria-labelledby="whatsapp-connect-title">
         <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-[#101C2E]">
           <h3 id="whatsapp-connect-title" className="text-base font-bold">WhatsApp-planner koppelen?</h3>
-          <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">Dit start een niet-officiële WhatsApp Web-sessie. WhatsApp kan de koppeling verbreken of het nummer beperken. Na scannen kan OptiGrid inkomende berichten van {connection?.client_number || '+32478118430'} ontvangen en handmatige berichten namens de planner sturen.</p>
+          <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">Dit start een niet-officiële WhatsApp Web-sessie. WhatsApp kan de koppeling verbreken of het nummer beperken. Na scannen kan OptiGrid inkomende berichten van de geconfigureerde ontvanger ontvangen en handmatige berichten namens de planner sturen.</p>
           <p className="mt-2 text-xs leading-5 text-slate-500">De sessie wordt buiten de repository opgeslagen met beperkte serverbestandsrechten. Stoppen verbreekt OptiGrid, maar verwijder de gekoppelde sessie ook in WhatsApp zelf als je de toegang volledig wilt intrekken.</p>
           <label className="mt-4 flex cursor-pointer items-start gap-2 text-sm"><input type="checkbox" checked={riskAccepted} onChange={(event) => setRiskAccepted(event.target.checked)} className="mt-1 accent-[#36D9AE]" /><span>Ik begrijp het risico en wil de QR-code voor het plannernummer tonen.</span></label>
           <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => { setConfirmConnect(false); setRiskAccepted(false); }} className="rounded-xl border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">Annuleren</button><button type="button" onClick={handleConnect} disabled={!riskAccepted || busy} className="rounded-xl bg-[#17283E] px-4 py-2 text-sm font-semibold text-[#36D9AE] disabled:opacity-50">QR tonen</button></div>

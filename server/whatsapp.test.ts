@@ -1,4 +1,4 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppPhone, resolveWhatsAppPhoneJid, WhatsAppManager, whatsappManager, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
@@ -12,24 +12,25 @@ test('WhatsApp transport does not connect when the server module is imported', (
 });
 
 test('incoming customer allowlist accepts only the one approved client number', () => {
-  assert.equal(normalizeWhatsAppPhone('+32 478 11 84 30'), '32478118430');
-  assert.equal(isAllowedWhatsAppCustomerNumber('+32 478 11 84 30'), true);
+  process.env.WHATSAPP_TEST_NUMBER = '+999000000001';
+  assert.equal(normalizeWhatsAppPhone('+999 000 00 00 01'), '999000000001');
+  assert.equal(isAllowedWhatsAppCustomerNumber('+999 000 00 00 01'), true);
   assert.equal(isAllowedWhatsAppCustomerNumber(WHATSAPP_PLANNER_NUMBER), false);
-  assert.equal(isAllowedWhatsAppCustomerNumber('+32470000000'), false);
+  assert.equal(isAllowedWhatsAppCustomerNumber('+999000000002'), false);
 });
 
 test('phone allowlist resolution rejects LIDs and non-private JIDs unless a phone JID alias exists', () => {
   assert.equal(resolveWhatsAppPhoneJid('123456@lid'), null);
-  assert.equal(resolveWhatsAppPhoneJid('32478118430@g.us'), null);
-  assert.equal(resolveWhatsAppPhoneJid('123456@lid', '32478118430@s.whatsapp.net'), '32478118430');
-  assert.equal(resolveWhatsAppPhoneJid('32478118430:4@s.whatsapp.net'), '32478118430');
+  assert.equal(resolveWhatsAppPhoneJid('999000000001@g.us'), null);
+  assert.equal(resolveWhatsAppPhoneJid('123456@lid', '999000000001@s.whatsapp.net'), '999000000001');
+  assert.equal(resolveWhatsAppPhoneJid('999000000001:4@s.whatsapp.net'), '999000000001');
 });
 
 function fakeSocket() {
   const ev = new EventEmitter();
   const socket = {
     ev,
-    user: { id: `${normalizeWhatsAppPhone(WHATSAPP_PLANNER_NUMBER)}:1@s.whatsapp.net` },
+    user: { id: `${normalizeWhatsAppPhone('+999000000003')}:1@s.whatsapp.net` },
     logout: async () => undefined,
     end: async () => undefined,
     sendMessage: async () => ({ key: { id: 'sent' } }),
@@ -42,7 +43,7 @@ test('start is singleton and manual stop cancels pending reconnect', async () =>
   let openCount = 0;
   let persistedIntent: boolean | null = null;
   const scheduled: Array<{ callback: () => void; delay: number; cancelled: boolean }> = [];
-  const manager = new WhatsAppManager({
+  const manager = new WhatsAppManager({ plannerNumber: '+999000000003',
     openSocket: async () => { openCount++; return { socket: created.socket as never }; },
     persistConnectIntent: async (enabled) => { persistedIntent = enabled; },
     readConnectIntent: async () => false,
@@ -75,7 +76,7 @@ test('start is singleton and manual stop cancels pending reconnect', async () =>
 test('logged-out disconnect is distinct and does not reconnect automatically', async () => {
   const created = fakeSocket();
   let scheduled = 0;
-  const manager = new WhatsAppManager({
+  const manager = new WhatsAppManager({ plannerNumber: '+999000000003',
     openSocket: async () => ({ socket: created.socket as never }),
     persistConnectIntent: async () => undefined,
     readConnectIntent: async () => false,
@@ -93,7 +94,7 @@ test('logged-out disconnect is distinct and does not reconnect automatically', a
 test('reconnect delay grows exponentially and stops at the configured bound', async () => {
   const sockets: ReturnType<typeof fakeSocket>[] = [];
   const timers: Array<{ callback: () => void; delay: number }> = [];
-  const manager = new WhatsAppManager({
+  const manager = new WhatsAppManager({ plannerNumber: '+999000000003',
     openSocket: async () => {
       const created = fakeSocket();
       sockets.push(created);
@@ -123,7 +124,7 @@ test('reconnect delay grows exponentially and stops at the configured bound', as
 test('restart restoration requires a persisted opt-in', async () => {
   let storedIntent = false;
   let openCount = 0;
-  const notOptedIn = new WhatsAppManager({
+  const notOptedIn = new WhatsAppManager({ plannerNumber: '+999000000003',
     openSocket: async () => { openCount++; return { socket: fakeSocket().socket as never }; },
     persistConnectIntent: async (enabled) => { storedIntent = enabled; },
     readConnectIntent: async () => storedIntent,

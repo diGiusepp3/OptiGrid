@@ -189,10 +189,19 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const [expandedWorkflowEvent, setExpandedWorkflowEvent] = useState<string | null>(null);
   const [workflowAdviceRunning, setWorkflowAdviceRunning] = useState(false);
   const [workflowAdviceError, setWorkflowAdviceError] = useState('');
+  const [aiProviderStatus, setAIProviderStatus] = useState<any>(null);
 
   useEffect(() => {
     if (initialJobId) setSelectedJobId(initialJobId);
   }, [initialJobId]);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => api.getAdaptersStatus(companyId).then((status) => { if (active) setAIProviderStatus(status.ai_provider || null); }).catch(() => { if (active) setAIProviderStatus(null); });
+    void refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [companyId]);
 
   useEffect(() => {
     if (!companyId || !selectedJobId) { setWhatsAppMessages([]); return; }
@@ -481,6 +490,9 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="font-display font-bold text-sm text-[#0B1220] dark:text-[#F0F5F9] mr-1">
             OptiGrid Live
+          </div>
+          <div title="Providerstatus is serverconfiguratie; runs en workflow-events zijn persistent en worden gepolld, niet live gestreamd." className="rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-1 text-[10px] text-slate-500 dark:text-slate-300">
+            AI: {aiProviderStatus?.provider || 'status onbekend'} · {aiProviderStatus?.health || '—'}
           </div>
 
           <select

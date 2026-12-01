@@ -493,12 +493,16 @@ export const IntegrationsView: React.FC<{ companyId: string }> = ({ companyId })
 export const AISettingsView: React.FC<{ companyId: string }> = ({ companyId }) => {
   const [rules, setRules] = useState<any[]>([]);
   const [adapters, setAdapters] = useState<Record<string, any> | null>(null);
+  const [aiIntegration, setAiIntegration] = useState<any | null>(null);
+  const [providerSaving, setProviderSaving] = useState(false);
+  const [providerError, setProviderError] = useState('');
 
   useEffect(() => {
     api.getBusinessRules(companyId).then((all) => {
       setRules(all.filter((r) => ['AI-autonomie', 'Zelflerend systeem', 'Budgetten', 'Kwaliteit'].includes(r.category)));
     });
-    api.getAdaptersStatus().then(setAdapters).catch(() => {});
+    api.getAdaptersStatus(companyId).then(setAdapters).catch(() => {});
+    api.getIntegrations(companyId).then((rows) => setAiIntegration(rows.find((row: any) => row.provider === 'AI Provider Manager') || null)).catch(() => {});
   }, [companyId]);
 
   return (
@@ -506,7 +510,7 @@ export const AISettingsView: React.FC<{ companyId: string }> = ({ companyId }) =
       <div>
         <h1 className="font-display text-2xl font-bold text-[#0B1220] dark:text-[#F0F5F9]">AI-instellingen</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          Beheer server-side Codex CLI (1 request → 1 response), een lokaal multimodaal model voor localhost (46GB RAM) en de voorbereide backend-adapters.
+          Selecteer de AI-engine voor deze bedrijfsomgeving. Secrets en endpoints blijven server-side; de deterministische scheduler blijft eigenaar van planning en harde regels.
         </p>
       </div>
 
@@ -519,15 +523,10 @@ export const AISettingsView: React.FC<{ companyId: string }> = ({ companyId }) =
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-4 bg-slate-50/50 dark:bg-[#0B1220] space-y-1">
             <div className="text-slate-500">Multimodale analyse (primair)</div>
             <div className="font-mono font-bold text-sm text-[#0B1220] dark:text-[#F0F5F9]">
-              {adapters?.local_model?.configured
-                ? `Lokaal model (${adapters.local_model.model})`
-              : adapters?.codex_cli?.configured
-                  ? `${adapters.codex_cli.auth_method === 'api_key' ? 'OpenAI API' : 'Codex CLI'} (${adapters.codex_cli.model})`
-                  : 'Codex CLI (wacht op server-login)'}
+              {adapters?.ai_provider ? `${adapters.ai_provider.provider} (${adapters.ai_provider.model})` : 'Providerstatus laden…'}
             </div>
             <div className="text-slate-400">
-              {adapters?.codex_cli?.detail ||
-                '1-request → 1-response server-side uitvoering met SHA-256 caching en strikte path-isolatie.'}
+              {adapters?.ai_provider ? `Status: ${adapters.ai_provider.health} · Vision: ${adapters.ai_provider.capabilities?.vision ? 'aan' : 'uit'} · Externe fallback: ${adapters.ai_provider.external_fallback_allowed ? 'toegestaan' : 'uit'}` : adapters?.codex_cli?.detail || 'Providerstatus wordt geladen.'}
             </div>
           </div>
 
@@ -553,6 +552,31 @@ export const AISettingsView: React.FC<{ companyId: string }> = ({ companyId }) =
             </div>
           </div>
         </div>
+      </div>
+
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-6 space-y-3">
+        <div>
+          <h2 className="font-display text-base font-bold">Actieve AI-provider</h2>
+          <p className="mt-1 text-xs text-slate-500">De selectie wordt per bedrijf opgeslagen. API-sleutels en inference-endpoints blijven uitsluitend in de serveromgeving. De planner blijft deterministisch verantwoordelijk voor capaciteit en harde regels.</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <select aria-label="Actieve AI-provider" value={aiIntegration?.config?.active_provider || 'openai'} disabled={!aiIntegration || providerSaving}
+            onChange={async (event) => {
+              if (!aiIntegration) return;
+              setProviderSaving(true); setProviderError('');
+              try {
+                const updated = await api.updateIntegration(aiIntegration.id, { config: { ...aiIntegration.config, active_provider: event.target.value } });
+                setAiIntegration(updated);
+              } catch (error) { setProviderError(error instanceof Error ? error.message : 'Providerinstelling opslaan is mislukt.'); }
+              finally { setProviderSaving(false); }
+            }}
+            className="min-w-52 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2 text-sm">
+            <option value="dolphin">Dolphin (lokaal)</option><option value="openai">OpenAI</option><option value="hybrid">Hybrid</option><option value="codex_cli">Codex CLI</option><option value="n8n" disabled>n8n-runtime (contract voorbereid)</option>
+          </select>
+          <span className="text-xs text-slate-500">{providerSaving ? 'Opslaan…' : `Geselecteerd: ${aiIntegration?.config?.active_provider || 'openai'}`}</span>
+        </div>
+        {providerError && <p role="alert" className="text-xs text-rose-500">{providerError}</p>}
+        <p className="text-xs text-slate-500">OpenAI-fallback is standaard uit. Hybrid gebruikt die alleen wanneer `AI_ALLOW_EXTERNAL_FALLBACK=true` op de server is ingesteld. Dolphin-only stuurt geen verzoeken naar externe AI.</p>
       </div>
 
       <div className="space-y-3">

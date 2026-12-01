@@ -21,11 +21,19 @@ export function resolvePlanningBlocks(options: {
   const nm = { kind: 'NM' as const, startMinute: nmStart, endMinute: nmEnd };
   const vmCapacity = vmEnd - vmStart;
   const nmCapacity = nmEnd - nmStart;
+  const effectiveDayCapacity = vmCapacity + nmCapacity;
+  if (duration > effectiveDayCapacity) return [];
   if (duration <= vmCapacity && duration <= nmCapacity) return [vm, nm];
   if (duration <= vmCapacity) return [vm];
   if (duration <= nmCapacity) return [nm];
-  if (duration > nmEnd - vmStart) return [];
   return [{ kind: 'DAG', startMinute: vmStart, endMinute: nmEnd }];
+}
+
+/** Minutes occupied on the calendar minus the configured non-working lunch interval. */
+export function effectiveBlockMinutes(block: PlanningBlock, lunchStart = 720, lunchEnd = 750): number {
+  const reserved = Math.max(0, block.endMinute - block.startMinute);
+  const overlap = Math.max(0, Math.min(block.endMinute, lunchEnd) - Math.max(block.startMinute, lunchStart));
+  return Math.max(0, reserved - overlap);
 }
 
 export function uniqueTechnicianHours(technicianIds: string[], hoursPerTechnician: number): number {

@@ -295,13 +295,13 @@ export const ImportCenterView: React.FC<ImportCenterViewProps> = ({
         ],
         [
           [
-            'FC-2026-001',
-            'Familie Peeters',
-            'peeters@example.be',
-            '+32 470 00 00 00',
-            'Kerkstraat 14',
-            '3960',
-            'Bree',
+            'SAMPLE-001',
+            'Voorbeeldklant',
+            'klant@example.invalid',
+            '',
+            'Voorbeeldstraat 1',
+            '',
+            '',
             'Single-split woonkamer gelijkvloers, doorvoer buitenmuur',
             'Daikin Perfera FTXM35A',
             1,
@@ -318,25 +318,25 @@ export const ImportCenterView: React.FC<ImportCenterViewProps> = ({
       exportBelgianCsv(
         'optigrid_sjabloon_techniekers.csv',
         ['Naam', 'Statuut', 'Hoofdmagazijn', 'Startlocatie', 'Competenties', 'Merken', 'Dagcapaciteit', 'Ervaring'],
-        [['Koen Maes', 'werknemer', 'Bree', '3960 Bree', 'Koeltechnisch certificaat cat. I, Single-split', 'Daikin', 8, 6]]
+        [['Voorbeeldtechnieker', 'werknemer', '', '', 'Koeltechnisch certificaat cat. I, Single-split', 'Voorbeeldmerk', 8, 6]]
       );
     } else if (entityType === 'teams') {
       exportBelgianCsv(
         'optigrid_sjabloon_teams.csv',
         ['Teamnaam', 'Teamtype', 'Teamleider', 'Leden', 'Basismagazijn', 'Notities'],
-        [['Ploeg Limburg 1', 'vast', 'Koen Maes', 'Koen Maes, Tom Peeters', 'Bree', 'Standaard installatieploeg']]
+        [['Voorbeeldploeg', 'vast', 'Voorbeeldtechnieker A', 'Voorbeeldtechnieker A, Voorbeeldtechnieker B', '', 'Voorbeeldploeg']]
       );
     } else if (entityType === 'devices') {
       exportBelgianCsv(
         'optigrid_sjabloon_toestellen.csv',
         ['Merk', 'Model', 'Productcategorie', 'Unittype', 'Splittype', 'Vermogen_kW', 'Duur_min'],
-        [['Daikin', 'Perfera FTXM35A', 'Airco', 'set', 'single-split', '3.5', 240]]
+        [['Voorbeeldmerk', 'Voorbeeldmodel', 'Airco', 'set', 'single-split', '3.5', 240]]
       );
     } else if (entityType === 'vehicles') {
       exportBelgianCsv(
         'optigrid_sjabloon_voertuigen.csv',
         ['Voertuignaam', 'Nummerplaat', 'Voertuigtype', 'Magazijn', 'Ladderrek', 'Laadvermogen_kg'],
-        [['Mercedes Sprinter 01', '1-ABC-123', 'Bestelwagen', 'Bree', 'ja', 1200]]
+        [['Voorbeeldbestelwagen', 'TEST-VEHICLE', 'Bestelwagen', '', 'ja', 1200]]
       );
     } else if (entityType === 'tools') {
       exportBelgianCsv(
@@ -624,7 +624,7 @@ export const ImportCenterView: React.FC<ImportCenterViewProps> = ({
 
   const pastePlaceholder =
     entityType === 'jobs'
-      ? `Plak hier rechtstreeks cellen uit Excel / Google Sheets (Ctrl+V), CSV (; of ,), Markdown-tabel of JSON...\nVoorbeeld:\nReferentie\tKlantnaam\tAdres\tPostcode\tGemeente\tToestel\tDuur\nFC-001\tFamilie Peeters\tKerkstraat 14\t3960\tBree\tDaikin Perfera\t4u`
+      ? `Plak hier rechtstreeks cellen uit Excel / Google Sheets (Ctrl+V), CSV (; of ,), Markdown-tabel of JSON...\nVoorbeeld:\nReferentie\tKlantnaam\tAdres\tPostcode\tGemeente\tToestel\tDuur\nSAMPLE-001\tVoorbeeldklant\tVoorbeeldstraat 1\t\t\tVoorbeeldtoestel\t4u`
       : `Plak hier cellen rechtstreeks uit Excel / Google Sheets, CSV, TSV, Markdown of JSON...`;
 
   return (

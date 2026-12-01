@@ -161,6 +161,9 @@
       customer_name LONGTEXT NOT NULL,
       customer_email LONGTEXT NOT NULL DEFAULT (''),
       customer_phone LONGTEXT NOT NULL DEFAULT (''),
+      whatsapp_consent TINYINT NOT NULL DEFAULT 0,
+      whatsapp_consent_updated_at LONGTEXT,
+      whatsapp_consent_updated_by LONGTEXT,
       installation_address LONGTEXT NOT NULL DEFAULT (''),
       postal_code LONGTEXT NOT NULL DEFAULT (''),
       city LONGTEXT NOT NULL DEFAULT (''),
@@ -416,13 +419,36 @@
       source_type LONGTEXT NOT NULL,
       input_tokens INT NOT NULL DEFAULT 0,
       output_tokens INT NOT NULL DEFAULT 0,
-      estimated_cost_eur DOUBLE NOT NULL DEFAULT 0,
+      estimated_cost_eur DOUBLE NULL DEFAULT NULL,
       cached INT NOT NULL DEFAULT 0,
       duration_ms INT NOT NULL DEFAULT 0,
       created_at LONGTEXT NOT NULL,
       KEY idx_ai_usage_logs_job_id (job_id),
       CONSTRAINT fk_ai_usage_logs_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
       CONSTRAINT fk_ai_usage_logs_job_id FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+    CREATE TABLE IF NOT EXISTS ai_provider_observations (
+      id VARCHAR(191) PRIMARY KEY,
+      company_id VARCHAR(191) NOT NULL,
+      planning_run_id VARCHAR(191),
+      requested_provider VARCHAR(32) NOT NULL,
+      used_provider VARCHAR(32) NOT NULL,
+      model LONGTEXT NOT NULL,
+      operation LONGTEXT NOT NULL,
+      duration_ms INT NOT NULL DEFAULT 0,
+      token_kind VARCHAR(16) NOT NULL DEFAULT 'unknown',
+      input_tokens INT,
+      output_tokens INT,
+      cost_eur DOUBLE,
+      cache_hit INT NOT NULL DEFAULT 0,
+      fallback_reason LONGTEXT,
+      status VARCHAR(16) NOT NULL,
+      error_text LONGTEXT,
+      created_at LONGTEXT NOT NULL,
+      KEY idx_ai_provider_company_created (company_id, created_at),
+      KEY idx_ai_provider_run (planning_run_id),
+      CONSTRAINT fk_ai_provider_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
     CREATE TABLE IF NOT EXISTS import_profiles (

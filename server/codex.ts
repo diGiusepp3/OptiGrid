@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import type { JobAIAnalysis, KnowledgeItem, ResultSourceType } from '../src/types.ts';
 import { doclingAdapter, sqliteVecAdapter } from './adapters.ts';
+import { planAIRequest, resolveAIProviderConfig, resolveOpenAICompatibleChatEndpoint, validateCanonicalAIObject } from './ai-provider-manager.ts';
 import { db, nowIso, uid } from './db.ts';
 import {
   interpretWhatsAppMessage,
@@ -40,8 +41,8 @@ async function getMonthlyBudgetStatus(companyId: string): Promise<{ spentEur: nu
   };
 }
 
-function estimateCostEur(inputTokens: number, outputTokens: number, isLocal = false): number {
-  if (isLocal) return 0;
+function estimateCostEur(inputTokens: number, outputTokens: number, isLocal = false): number | null {
+  if (isLocal) return null;
   return Number(((inputTokens * 0.00000125 + outputTokens * 0.00001) * 0.92).toFixed(6));
 }
 
@@ -202,7 +203,7 @@ async function runLocalModelSingleShot(params: {
     throw new Error('LOCAL_MODEL_URL is niet ingesteld.');
   }
 
-  const endpoint = rawUrl.endsWith('/chat/completions') ? rawUrl : `${rawUrl.replace(/\/$/, '')}/v1/chat/completions`;
+  const endpoint = resolveOpenAICompatibleChatEndpoint(rawUrl);
   const modelName = (process.env.LOCAL_MODEL_NAME || 'qwen2.5-vl:7b').trim();
 
   const contentParts: any[] = [
@@ -335,26 +336,69 @@ async function runCodexSingleShot(params: {
   schema: Record<string, unknown>;
   images?: { mimeType: string; base64: string }[];
   timeoutMs?: number;
+  companyId?: string;
+  operation?: string;
+  planningRunId?: string | null;
 }): Promise<{ data: any; inputTokens: number; outputTokens: number; modelLabel: string; isLocal: boolean; sourceType: ResultSourceType }> {
-  const apiKey = (process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY || '').trim();
+  let selectedProvider: string | undefined;
+  if (params.companyId) {
+    const row = await db.prepare(`SELECT config_json FROM integrations WHERE company_id = ? AND provider = 'AI Provider Manager' LIMIT 1`).get(params.companyId) as { config_json?: string } | undefined;
+    try { selectedProvider = JSON.parse(row?.config_json || '{}').active_provider; } catch { selectedProvider = undefined; }
+  }
+  const config = resolveAIProviderConfig(process.env, selectedProvider);
+  const plan = planAIRequest(config, Boolean(params.images?.length));
+  const recordObservation = async (entry: {
+    usedProvider: string; model: string; durationMs: number; status: 'success' | 'error'; error?: string; fallbackReason?: string | null;
+  }) => {
+    if (!params.companyId) return;
+    await db.prepare(`INSERT INTO ai_provider_observations
+      (id, company_id, planning_run_id, requested_provider, used_provider, model, operation, duration_ms, token_kind, input_tokens, output_tokens, cost_eur, cache_hit, fallback_reason, status, error_text, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, NULL, NULL, 0, ?, ?, ?, ?)`)
+      .run(uid('aip'), params.companyId, params.planningRunId || null, config.provider, entry.usedProvider, entry.model,
+        params.operation || 'AI single-shot', Math.max(0, entry.durationMs), entry.fallbackReason || null, entry.status,
+        entry.error?.slice(0, 1000) || null, nowIso()).catch(() => undefined);
+  };
+  const validate = (result: Awaited<ReturnType<typeof runLocalModelSingleShot>>) => {
+    const required = Array.isArray(params.schema.required) ? params.schema.required.map(String) : [];
+    return { ...result, data: validateCanonicalAIObject(result.data, required) };
+  };
+  let lastError: unknown;
+  for (const provider of plan.providers) {
+    const attemptStarted = Date.now();
+    try {
+      if (provider === 'dolphin') {
+        const result = validate(await runLocalModelSingleShot({ ...params, timeoutMs: params.timeoutMs ?? config.timeoutMs }));
+        await recordObservation({ usedProvider: provider, model: result.modelLabel, durationMs: Date.now() - attemptStarted, status: 'success' });
+        return result;
+      }
+      if (provider === 'openai') {
+        const result = validate(await runOpenAIResponsesSingleShot({ ...params, timeoutMs: params.timeoutMs ?? config.timeoutMs }));
+        await recordObservation({ usedProvider: provider, model: result.modelLabel, durationMs: Date.now() - attemptStarted, status: 'success', fallbackReason: config.provider === 'hybrid' ? plan.fallbackReason : null });
+        return result;
+      }
+      if (provider === 'codex_cli') {
+        const status = getCodexServerAuthStatus();
+        if (!status.configured || status.auth_method === 'api_key') {
+          if (status.auth_method === 'api_key') throw new Error('codex_cli is geselecteerd, maar alleen een API-sleutel is geconfigureerd. Kies expliciet openai of configureer Codex CLI-login.');
+          throw new Error('Codex CLI is geselecteerd maar niet ingelogd.');
+        }
+        break;
+      }
+    } catch (error) {
+      lastError = error;
+      await recordObservation({ usedProvider: provider, model: config.model, durationMs: Date.now() - attemptStarted, status: 'error', error: error instanceof Error ? error.message : String(error), fallbackReason: config.provider === 'hybrid' ? `Vorige provider faalde: ${error instanceof Error ? error.message : String(error)}` : null });
+      if (provider === plan.providers[plan.providers.length - 1]) throw error;
+    }
+  }
+  if (lastError && config.provider !== 'codex_cli' && plan.providers.length === 1) throw lastError;
+  if (config.provider !== 'codex_cli' && plan.providers.includes('codex_cli') === false && !lastError) {
+    throw new Error('Geen uitvoerbare AI-provider beschikbaar.');
+  }
   const authStatus = getCodexServerAuthStatus();
-  const hasCodexAuth = authStatus.configured;
-  const hasLocalModel = Boolean((process.env.LOCAL_MODEL_URL || '').trim());
+  const apiKey = (process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY || '').trim();
+  if (!authStatus.configured || authStatus.auth_method !== 'codex_login') throw lastError || new Error('Codex CLI is niet beschikbaar.');
 
-  if (apiKey && apiKey !== 'MY_OPENAI_API_KEY') {
-    return runOpenAIResponsesSingleShot(params);
-  }
-
-  if (!hasCodexAuth && hasLocalModel) {
-    return runLocalModelSingleShot(params);
-  }
-
-  if (!hasCodexAuth) {
-    throw new Error(
-      'Codex CLI is nog niet ingelogd op de server. Voer `codex login` uit op de server of stel OPENAI_API_KEY / LOCAL_MODEL_URL in.'
-    );
-  }
-
+  const cliStartedAt = Date.now();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'optigrid-codex-'));
   try {
     const schemaPath = assertInsideDir(tmpDir, path.join(tmpDir, 'schema.json'));
@@ -404,7 +448,7 @@ async function runCodexSingleShot(params: {
     args.push('-');
 
     const { bin } = resolveCodexBinary();
-    const timeoutMs = params.timeoutMs ?? 90_000;
+    const timeoutMs = params.timeoutMs ?? config.timeoutMs;
 
     const result = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
       const child = spawn(bin, args, {
@@ -448,11 +492,8 @@ async function runCodexSingleShot(params: {
 
     if (result.code !== 0) {
       const errSnippet = (result.stderr || result.stdout || '').trim().slice(0, 400);
-      if (hasLocalModel) {
-        return runLocalModelSingleShot(params);
-      }
       throw new Error(
-        `Codex CLI gaf foutcode ${result.code ?? 'onbekend'}: ${errSnippet || 'controleer OPENAI_API_KEY op de server.'}`
+        `Codex CLI gaf foutcode ${result.code ?? 'onbekend'}: ${errSnippet || 'controleer de Codex CLI-serverlogin.'}`
       );
     }
 
@@ -485,10 +526,12 @@ async function runCodexSingleShot(params: {
       throw new Error('Codex CLI gaf geen gestructureerde uitvoer terug.');
     }
 
-    const data = extractJsonObject(rawOutput);
+    const data = validateCanonicalAIObject(extractJsonObject(rawOutput), Array.isArray(params.schema.required) ? params.schema.required.map(String) : []);
     if (!outputTokens) {
       outputTokens = Math.ceil(rawOutput.length / 4);
     }
+
+    await recordObservation({ usedProvider: 'codex_cli', model: configuredModel || 'codex-cli-default', durationMs: Date.now() - cliStartedAt, status: 'success' });
 
     return {
       data,
@@ -498,6 +541,9 @@ async function runCodexSingleShot(params: {
       isLocal: false,
       sourceType: 'codex_cli',
     };
+  } catch (error) {
+    await recordObservation({ usedProvider: 'codex_cli', model: (process.env.CODEX_MODEL || '').trim() || 'codex-cli-default', durationMs: Date.now() - cliStartedAt, status: 'error', error: error instanceof Error ? error.message : String(error) });
+    throw error;
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -571,6 +617,7 @@ export async function analyzeJobWithCodexCLI(params: {
   companyId: string;
   jobId: string;
   forceRefresh?: boolean;
+  planningRunId?: string | null;
 }): Promise<{ analysis: JobAIAnalysis; cached: boolean; sourceType: ResultSourceType }> {
   const startMs = Date.now();
 
@@ -629,8 +676,12 @@ export async function analyzeJobWithCodexCLI(params: {
   const photoHashes = photos.map((p) => p.file_hash).join(',');
   const docHashes = docs.map((d) => d.file_hash).join(',');
   const knowledgeHash = sha256(JSON.stringify(knowledge.map((k) => `${k.id}:${k.answer_text}`)));
+  const providerSetting = await db.prepare(`SELECT config_json FROM integrations WHERE company_id = ? AND provider = 'AI Provider Manager' LIMIT 1`).get(params.companyId) as { config_json?: string } | undefined;
+  let selectedProvider = process.env.AI_PROVIDER || 'openai';
+  try { selectedProvider = JSON.parse(providerSetting?.config_json || '{}').active_provider || selectedProvider; } catch { /* use server default */ }
+  const selectedModel = selectedProvider === 'openai' ? process.env.OPENAI_API_MODEL || 'gpt-4.1-mini' : process.env.LOCAL_MODEL_NAME || 'dolphin';
   const contentHash = sha256(
-    `${jobRow.description}|${jobRow.products_json}|${jobRow.indoor_unit_count}|${jobRow.outdoor_unit_count}|${photoHashes}|${docHashes}|${knowledgeHash}`
+    `${jobRow.description}|${jobRow.products_json}|${jobRow.indoor_unit_count}|${jobRow.outdoor_unit_count}|${photoHashes}|${docHashes}|${knowledgeHash}|provider=${selectedProvider}|model=${selectedModel}|prompt=v1|schema=v1`
   );
 
   const useCacheRule = rules.find((r) => r.rule_key === 'reuse_cached_and_validated_knowledge');
@@ -706,6 +757,9 @@ TECHNIEKERS: ${JSON.stringify(techSummary.slice(0, 15))}`;
     prompt,
     schema: JOB_ANALYSIS_SCHEMA,
     images: attachedImages,
+    companyId: params.companyId,
+    operation: 'job-vision-analysis',
+    planningRunId: params.planningRunId,
   });
 
   const normalizedComplexity = ['laag', 'gemiddeld', 'hoog', 'onbekend'].includes(parsed.visible_complexity)
@@ -815,7 +869,11 @@ export async function extractDeviceSpecsWithCodexCLI(params: {
   base64Data?: string;
 }): Promise<{ extracted: Record<string, any>; cached: boolean; sourceType: ResultSourceType }> {
   const startMs = Date.now();
-  const contentHash = sha256(`${params.filename}|${params.textContent || ''}|${params.base64Data?.slice(0, 4000) || ''}`);
+  const providerSetting = await db.prepare(`SELECT config_json FROM integrations WHERE company_id = ? AND provider = 'AI Provider Manager' LIMIT 1`).get(params.companyId) as { config_json?: string } | undefined;
+  let selectedProvider = process.env.AI_PROVIDER || 'openai';
+  try { selectedProvider = JSON.parse(providerSetting?.config_json || '{}').active_provider || selectedProvider; } catch { /* use server default */ }
+  const selectedModel = selectedProvider === 'openai' ? process.env.OPENAI_API_MODEL || 'gpt-4.1-mini' : process.env.LOCAL_MODEL_NAME || 'dolphin';
+  const contentHash = sha256(`${params.filename}|${params.textContent || ''}|${params.base64Data?.slice(0, 4000) || ''}|provider=${selectedProvider}|model=${selectedModel}|prompt=v1|schema=device-v1`);
 
   const cachedRow = await db
     .prepare(`SELECT * FROM ai_cache WHERE company_id = ? AND cache_type = 'device_doc_extract' AND content_hash = ?`)
@@ -863,6 +921,8 @@ ${decodedText ? `\nDOCUMENTINHOUD:\n${decodedText.slice(0, 10000)}` : ''}`;
     prompt,
     schema: DEVICE_EXTRACT_SCHEMA,
     images,
+    companyId: params.companyId,
+    operation: 'device-document-extraction',
   });
 
   await logUsage({
@@ -929,6 +989,8 @@ VOORBEELDRIJEN: ${JSON.stringify(params.sampleRows.slice(0, 3))}`;
     prompt,
     schema,
     timeoutMs: 45_000,
+    companyId: params.companyId,
+    operation: 'import-column-mapping',
   });
 
   const out: Record<string, string> = {};
@@ -977,7 +1039,7 @@ export async function interpretWhatsAppMessageWithCodex(params: {
       knowledge: params.context?.knowledge ?? params.knowledge,
     },
     provider: async (prompt, schema) => {
-      const result = await runCodexSingleShot({ prompt, schema, timeoutMs: 45_000 });
+      const result = await runCodexSingleShot({ prompt, schema, timeoutMs: 45_000, companyId: params.companyId, operation: 'whatsapp-message-interpretation' });
       usage.current = {
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,

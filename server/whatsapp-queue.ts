@@ -1,6 +1,6 @@
 ﻿import { createHash, randomUUID } from 'node:crypto';
 import { db } from './db.ts';
-import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppPhone, WhatsAppNotDispatchedError, type IncomingWhatsAppMessage } from './whatsapp.ts';
+import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppE164, normalizeWhatsAppPhone, resolveWhatsAppRecipient, WhatsAppNotDispatchedError, type IncomingWhatsAppMessage, type WhatsAppSendMode } from './whatsapp.ts';
 
 export type WhatsAppOutboundMessage = {
   id?: string;
@@ -8,6 +8,8 @@ export type WhatsAppOutboundMessage = {
   jobId?: string | null;
   recipient: string;
   text: string;
+  mode?: WhatsAppSendMode;
+  consent?: boolean;
 };
 
 type WhatsAppQueueRow = {
@@ -21,7 +23,7 @@ type WhatsAppQueueRow = {
 };
 
 type InboundPayload = Pick<IncomingWhatsAppMessage, 'id' | 'sender' | 'text' | 'timestamp'>;
-type OutboundPayload = Pick<WhatsAppOutboundMessage, 'recipient' | 'text'>;
+type OutboundPayload = Pick<WhatsAppOutboundMessage, 'recipient' | 'text' | 'mode' | 'consent'>;
 
 export function staleWhatsAppProcessingStatus(direction: 'inbound' | 'outbound'): 'pending' | 'uncertain' {
   return direction === 'inbound' ? 'pending' : 'uncertain';
@@ -33,6 +35,8 @@ export type QueuedWhatsAppOutbound = {
   jobId: string | null;
   recipient: string;
   text: string;
+  mode: WhatsAppSendMode;
+  consent: boolean;
 };
 
 export type WhatsAppConversationTarget = { companyId: string; jobId: string };
@@ -64,14 +68,18 @@ export async function enqueueWhatsAppInbound(message: IncomingWhatsAppMessage): 
 
 /** Persist an outbound event. Supply a stable id when callers may retry enqueueing the same business action. */
 export async function enqueueWhatsAppOutbound(message: WhatsAppOutboundMessage): Promise<string> {
-  if (!isAllowedWhatsAppCustomerNumber(message.recipient)) throw new Error('Ontvanger staat niet op de WhatsApp-allowlist.');
-  const recipient = `+${normalizeWhatsAppPhone(message.recipient)}`;
+  const mode = message.mode || 'SIMULATIE';
+  const consent = message.consent === true;
+  const resolution = resolveWhatsAppRecipient({ mode, requested: message.recipient, customerPhone: message.recipient, consent });
+  if (!resolution.recipient) throw new Error(resolution.reason);
+  if (mode !== 'PRODUCTIE' && !isAllowedWhatsAppCustomerNumber(resolution.recipient)) throw new Error('Ontvanger staat niet op de geconfigureerde test-/demo-allowlist.');
+  const recipient = resolution.recipient;
   const id = message.id || `wa_out_${randomUUID()}`;
   await db.prepare(`
     INSERT IGNORE INTO whatsapp_messages
       (id, company_id, job_id, provider_message_id, direction, payload_json, status, attempts, available_at, created_at, updated_at, error_text)
     VALUES (?, ?, ?, NULL, 'outbound', ?, 'pending', 0, DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ'), DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ'), DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ'), NULL)
-  `).run(id, message.companyId || null, message.jobId || null, JSON.stringify({ recipient, text: message.text }));
+  `).run(id, message.companyId || null, message.jobId || null, JSON.stringify({ recipient, text: message.text, mode, consent }));
   return id;
 }
 
@@ -145,7 +153,10 @@ export async function processNextWhatsAppOutbound(send: (message: QueuedWhatsApp
   let message: OutboundPayload;
   try {
     message = parsePayload<OutboundPayload>(row.payload_json);
-    if (!isAllowedWhatsAppCustomerNumber(message.recipient) || !message.text.trim() || message.text.length > 4000) {
+    const mode = message.mode || 'SIMULATIE';
+    const recipient = resolveWhatsAppRecipient({ mode, requested: message.recipient, customerPhone: message.recipient, consent: message.consent === true }).recipient;
+    const allowed = mode === 'PRODUCTIE' ? message.consent === true : isAllowedWhatsAppCustomerNumber(message.recipient);
+    if (!recipient || !allowed || !message.text.trim() || message.text.length > 4000) {
       throw new Error('Outboxbericht heeft een ongeldige ontvanger of berichttekst.');
     }
   } catch (error) {
@@ -161,6 +172,8 @@ export async function processNextWhatsAppOutbound(send: (message: QueuedWhatsApp
       jobId: row.job_id,
       recipient: `+${normalizeWhatsAppPhone(message.recipient)}`,
       text: message.text,
+      mode: message.mode || 'SIMULATIE',
+      consent: message.consent === true,
     });
     const providerMessageId = (result as { key?: { id?: string | null } } | null)?.key?.id || null;
     await finish(row.id, 'sent', providerMessageId);

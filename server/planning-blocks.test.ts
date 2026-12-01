@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolvePlanningBlocks, uniqueTechnicianHours } from './planning-blocks.ts';
+import { effectiveBlockMinutes, resolvePlanningBlocks, uniqueTechnicianHours } from './planning-blocks.ts';
 
 test('half-day installations reserve complete VM and NM blocks, not leftover time', () => {
   assert.deepEqual(resolvePlanningBlocks({ durationMinutes: 180 }), [
@@ -24,4 +24,12 @@ test('VM and NM times are configurable and FLEX remains duration-based', () => {
 
 test('individual technician hours count unique crew members only', () => {
   assert.equal(uniqueTechnicianHours(['a', 'b', 'a'], 8), 16);
+});
+
+test('a full effective workday excludes lunch from installation capacity but reserves both calendar blocks', () => {
+  const [day] = resolvePlanningBlocks({ durationMinutes: 480 });
+  assert.deepEqual(day, { kind: 'DAG', startMinute: 480, endMinute: 990 });
+  assert.equal(day.endMinute - day.startMinute, 510, 'calendar reservation includes the 30-minute lunch gap');
+  assert.equal(effectiveBlockMinutes(day), 480, 'effective installation time excludes the lunch gap');
+  assert.deepEqual(resolvePlanningBlocks({ durationMinutes: 481 }), [], 'more than 8 effective hours cannot fit in this day');
 });

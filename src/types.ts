@@ -212,6 +212,9 @@ export interface Job {
   customer_name: string;
   customer_email: string;
   customer_phone: string;
+  whatsapp_consent: boolean;
+  whatsapp_consent_updated_at: string | null;
+  whatsapp_consent_updated_by: string | null;
   installation_address: string;
   postal_code: string;
   city: string;
@@ -486,8 +489,8 @@ export interface ImportHistoryEntry {
 export interface IntegrationConfig {
   id: string;
   company_id: string;
-  provider: 'BLOX' | 'Exact Online' | 'Bullswap' | 'WhatsApp' | 'Clearvox';
-  mode: 'simulatie' | 'uitgeschakeld';
+  provider: 'BLOX' | 'Exact Online' | 'Bullswap' | 'WhatsApp' | 'Clearvox' | 'AI Provider Manager';
+  mode: 'simulatie' | 'uitgeschakeld' | 'actief';
   config: Record<string, unknown>;
   last_sync_at: string | null;
   simulation_logs: { id: string; action: string; payload_summary: string; timestamp: string }[];

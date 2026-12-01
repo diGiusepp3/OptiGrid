@@ -24,10 +24,11 @@ import {
   interpretWhatsAppMessageWithCodex,
   suggestImportColumnMappingWithCodex,
 } from './codex.ts';
+import { resolveAIProviderConfig } from './ai-provider-manager.ts';
 import { defaultScheduler } from './scheduler.ts';
 import { authRoutes, requestOriginIsSame, requirePasswordChangeComplete, requireSameOrigin, requireSession } from './auth.ts';
 import { hashPassword } from './auth-crypto.ts';
-import { isAllowedWhatsAppCustomerNumber, whatsappManager, WHATSAPP_CLIENT_NUMBER, WHATSAPP_PLANNER_NUMBER } from './whatsapp.ts';
+import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppE164, resolveWhatsAppRecipient, whatsappManager, WHATSAPP_PLANNER_NUMBER, WHATSAPP_TEST_NUMBER, type WhatsAppSendMode } from './whatsapp.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
 import { validatedPhotoQuestionHash } from './photo-question-cache.ts';
 import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWorkers } from './whatsapp-queue.ts';
@@ -161,7 +162,18 @@ apiRouter.post('/public/booking/:token/confirm', async (req: Request, res: Respo
   if (publicBookingError(res, found)) return;
   try {
     const result = await confirmCustomerBooking(found!, token, idempotencyKey, startIso, endIso);
-    res.status(201).json(result);
+    let confirmationStatus: 'queued' | 'simulation' | 'failed' = 'simulation';
+    let confirmationError: string | null = null;
+    try {
+      const slotLabel = `${new Intl.DateTimeFormat('nl-BE', { dateStyle: 'long', timeZone: 'Europe/Brussels' }).format(new Date(startIso))} (${new Intl.DateTimeFormat('nl-BE', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Brussels' }).format(new Date(startIso))})`;
+      const queuedId = await sendWhatsAppConversationMessage(found!.link.company_id, found!.link.job_id, `FavorCool bevestigt uw installatieafspraak op ${slotLabel}.`);
+      confirmationStatus = queuedId ? 'queued' : 'simulation';
+    } catch (error) {
+      confirmationStatus = 'failed';
+      confirmationError = error instanceof Error ? error.message : 'Afspraakbevestiging kon niet in de outbox.';
+      await logActivity(found!.link.company_id, 'OptiGrid', 'Afspraak vastgelegd; WhatsApp-bevestiging mislukt', 'job', found!.link.job_id, confirmationError, 'handmatige_invoer');
+    }
+    res.status(201).json({ ...result, confirmation_status: confirmationStatus, confirmation_error: confirmationError });
   } catch (error: any) {
     if (error?.code === 'BOOKING_ALREADY_CONFIRMED') return res.status(409).json({ error: 'Deze werkbon is al geboekt.', code: 'BOOKING_ALREADY_CONFIRMED' });
     if (error?.code === 'BOOKING_SLOT_UNAVAILABLE') {
@@ -178,8 +190,22 @@ apiRouter.post('/public/booking/:token/confirm', async (req: Request, res: Respo
 });
 
 async function handleIncomingWhatsAppMessage(message: { id: string; sender: string; text: string; timestamp: string }): Promise<{ companyId: string; jobId: string } | void> {
-  if (!isAllowedWhatsAppCustomerNumber(message.sender)) return;
-  const target = await resolveActiveWhatsAppTarget();
+  const sender = normalizeWhatsAppE164(message.sender);
+  if (!sender) return;
+  let target: { companyId: string; jobId: string } | null = null;
+  if (isAllowedWhatsAppCustomerNumber(sender)) {
+    target = await resolveActiveWhatsAppTarget();
+  } else {
+    const activeJobs = (await db.prepare(`SELECT id, company_id, customer_phone FROM jobs WHERE archived = 0 AND whatsapp_consent = 1 AND workflow_status IN ('in_afwachting', 'ingepland')`).all() as any[])
+      .filter((job) => normalizeWhatsAppE164(job.customer_phone || '') === sender);
+    if (activeJobs.length === 1) target = { companyId: activeJobs[0].company_id, jobId: activeJobs[0].id };
+    else if (activeJobs.length > 1) {
+      for (const companyId of new Set(activeJobs.map((job) => job.company_id))) {
+        await logActivity(companyId, 'OptiGrid WhatsApp', 'Inkomend gesprek ambigu', 'whatsapp_conversation', 'unresolved', 'Er zijn meerdere actieve werkbonnen met toestemming voor hetzelfde afzendernummer; bericht is niet gekoppeld.', 'handmatige_invoer');
+      }
+      return;
+    }
+  }
   if (!target) return;
   const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(target.jobId, target.companyId);
   if (!job) return;
@@ -211,7 +237,7 @@ export function startWhatsAppBackgroundWorkers() {
   stopWhatsAppWorkers = startWhatsAppQueueWorkers({
     handleInbound: handleIncomingWhatsAppMessage,
     sendOutbound: async (item) => {
-      const sent = await whatsappManager.sendToApprovedClient(item.text);
+      const sent = await whatsappManager.sendToRecipient(item.recipient, item.text, item.mode === 'PRODUCTIE' && item.consent);
       if (item.companyId && item.jobId) {
         await recordWhatsAppMessage(item.companyId, item.jobId, 'uitgaand', WHATSAPP_PLANNER_NUMBER, item.text);
       }
@@ -562,7 +588,20 @@ apiRouter.post('/jobs/:id/planning-advice/:adviceId/decision', async (req: Reque
   if (result.status !== 'ok') return res.status(409).json({ error: 'Werkbon of advies is gewijzigd. Vernieuw het dossier.', code: 'WORKFLOW_VERSION_CONFLICT' });
   const origin = String(process.env.PUBLIC_APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
   const bookingUrl = result.rawToken ? `${origin}/boeken/${result.rawToken}` : null;
-  res.json({ advice: { id: req.params.adviceId, version: adviceRow.version, status: decision === 'approve' ? 'approved' : 'rejected' }, workflow_status: result.nextWorkflow, booking_url: bookingUrl, expires_at: result.expiresAt });
+  let invitationStatus: 'not_applicable' | 'simulation' | 'queued' | 'failed' = 'not_applicable';
+  let invitationError: string | null = null;
+  if (decision === 'approve' && bookingUrl) {
+    try {
+      const queuedId = await sendWhatsAppConversationMessage(companyId, req.params.id,
+        `FavorCool: kies uw beschikbare installatiemoment via uw persoonlijke boekingslink: ${bookingUrl}`);
+      invitationStatus = queuedId ? 'queued' : 'simulation';
+    } catch (error) {
+      invitationStatus = 'failed';
+      invitationError = error instanceof Error ? error.message : 'Communicatie niet ingepland.';
+      await logActivity(companyId, 'OptiGrid', 'Boekingsuitnodiging niet verzonden', 'job', req.params.id, invitationError, 'handmatige_invoer');
+    }
+  }
+  res.json({ advice: { id: req.params.adviceId, version: adviceRow.version, status: decision === 'approve' ? 'approved' : 'rejected' }, workflow_status: result.nextWorkflow, booking_url: bookingUrl, expires_at: result.expiresAt, invitation_status: invitationStatus, invitation_error: invitationError });
 });
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -794,6 +833,7 @@ function mapDevice(r: any): Device {
 function mapJob(r: any): Job {
   return {
     ...r,
+    whatsapp_consent: Boolean(r.whatsapp_consent),
     products: safeJsonParse(r.products_json, []),
     technical_requirements: safeJsonParse(r.technical_requirements_json, []),
     required_skills: safeJsonParse(r.required_skills_json, []),
@@ -1068,12 +1108,21 @@ async function recordWhatsAppMessage(companyId: string, jobId: string, direction
   const existing = await db.prepare(`SELECT id FROM job_communications WHERE id = ?`).get(id);
   if (existing) return null;
   await db.prepare(`INSERT INTO job_communications (id, company_id, job_id, channel, sender, message, direction, created_at) VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, ?)`).run(id, companyId, jobId, sender, message, direction, timestamp);
-  await logActivity(companyId, direction === 'inkomend' ? 'WhatsApp-klant' : 'OptiGrid WhatsApp', `WhatsApp-bericht ${direction}`, 'job', jobId, `${direction === 'inkomend' ? 'Bericht ontvangen van' : 'Bericht verzonden naar'} ${direction === 'inkomend' ? sender : WHATSAPP_CLIENT_NUMBER}.`, 'handmatige_invoer');
+  await logActivity(companyId, direction === 'inkomend' ? 'WhatsApp-klant' : 'OptiGrid WhatsApp', `WhatsApp-bericht ${direction}`, 'job', jobId, `${direction === 'inkomend' ? 'Bericht ontvangen van' : 'Bericht verzonden naar'} ${sender}.`, 'handmatige_invoer');
   return id;
 }
 
-async function sendWhatsAppConversationMessage(companyId: string, jobId: string, message: string) {
-  await enqueueWhatsAppOutbound({ companyId, jobId, recipient: WHATSAPP_CLIENT_NUMBER, text: message });
+async function sendWhatsAppConversationMessage(companyId: string, jobId: string, message: string): Promise<string | null> {
+  const row = await db.prepare(`SELECT customer_phone, whatsapp_consent FROM jobs WHERE company_id = ? AND id = ?`).get<{ customer_phone: string; whatsapp_consent: number }>(companyId, jobId);
+  const mode = ((process.env.WHATSAPP_SEND_MODE || 'SIMULATIE').toUpperCase() as WhatsAppSendMode);
+  const resolvedMode: WhatsAppSendMode = ['SIMULATIE', 'TEST', 'DEMO', 'PRODUCTIE'].includes(mode) ? mode : 'SIMULATIE';
+  const consent = Boolean(row?.whatsapp_consent);
+  const target = resolveWhatsAppRecipient({ mode: resolvedMode, requested: process.env.WHATSAPP_DEMO_RECIPIENT, customerPhone: row?.customer_phone, consent });
+  if (!target.recipient) {
+    await logActivity(companyId, 'OptiGrid WhatsApp', 'WhatsApp-bericht niet verzonden', 'job', jobId, target.reason, 'handmatige_invoer');
+    return null;
+  }
+  return enqueueWhatsAppOutbound({ companyId, jobId, recipient: target.recipient, text: message, mode: resolvedMode, consent });
 }
 
 async function deleteWhatsAppProposals(companyId: string, jobId: string, appointmentIds: string[]) {
@@ -1692,7 +1741,7 @@ apiRouter.get('/whatsapp/status', async (req: Request, res: Response) => {
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
   if (!company || company.name !== 'FavorCool') return res.status(403).json({ error: 'WhatsApp-test is uitsluitend beschikbaar voor FavorCool.' });
   const conversation = await loadWhatsAppConversation(companyId);
-  res.json({ ...whatsappManager.getStatus(), allowed_numbers: [WHATSAPP_PLANNER_NUMBER, WHATSAPP_CLIENT_NUMBER], conversation });
+  res.json({ ...whatsappManager.getStatus(), allowed_numbers: [WHATSAPP_PLANNER_NUMBER, WHATSAPP_TEST_NUMBER].filter(Boolean), conversation });
 });
 
 apiRouter.get('/whatsapp/test-jobs', async (req: Request, res: Response) => {
@@ -1722,14 +1771,14 @@ apiRouter.post('/whatsapp/connect', async (req: Request, res: Response) => {
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
   if (!company || company.name !== 'FavorCool') return res.status(403).json({ error: 'WhatsApp-test is uitsluitend beschikbaar voor FavorCool.' });
   const status = whatsappManager.getStatus().state === 'connected' ? whatsappManager.getStatus() : await whatsappManager.start();
-  res.json({ ...status, allowed_numbers: [WHATSAPP_PLANNER_NUMBER, WHATSAPP_CLIENT_NUMBER], conversation: await loadWhatsAppConversation(companyId) });
+  res.json({ ...status, allowed_numbers: [WHATSAPP_PLANNER_NUMBER, WHATSAPP_TEST_NUMBER].filter(Boolean), conversation: await loadWhatsAppConversation(companyId) });
 });
 
 apiRouter.post('/whatsapp/disconnect', async (req: Request, res: Response) => {
   const companyId = String(req.body?.company_id || '');
   const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
   if (!company || company.name !== 'FavorCool') return res.status(403).json({ error: 'WhatsApp-test is uitsluitend beschikbaar voor FavorCool.' });
-  res.json({ ...(await whatsappManager.stop()), allowed_numbers: [WHATSAPP_PLANNER_NUMBER, WHATSAPP_CLIENT_NUMBER], conversation: await loadWhatsAppConversation(companyId) });
+  res.json({ ...(await whatsappManager.stop()), allowed_numbers: [WHATSAPP_PLANNER_NUMBER, WHATSAPP_TEST_NUMBER].filter(Boolean), conversation: await loadWhatsAppConversation(companyId) });
 });
 
 apiRouter.post('/whatsapp/select-job', async (req: Request, res: Response) => {
@@ -1869,17 +1918,44 @@ apiRouter.post('/whatsapp/send', async (req: Request, res: Response) => {
     if (whatsappManager.getStatus().state !== 'connected') return res.status(409).json({ error: 'WhatsApp is niet verbonden.' });
     ensureWhatsAppWorkers();
     const ts = nowIso();
-    const id = await enqueueWhatsAppOutbound({ companyId, jobId, recipient: WHATSAPP_CLIENT_NUMBER, text: message });
+    const mode: WhatsAppSendMode = req.body?.mode === 'DEMO' ? 'DEMO' : 'TEST';
+    const target = resolveWhatsAppRecipient({ mode, requested: String(req.body?.recipient || ''), customerPhone: '', consent: false });
+    if (!target.recipient) return res.status(400).json({ error: target.reason });
+    const id = await enqueueWhatsAppOutbound({ companyId, jobId, recipient: target.recipient, text: message, mode, consent: false });
     res.json({ id, channel: 'whatsapp', sender: WHATSAPP_PLANNER_NUMBER, message, direction: 'uitgaand', created_at: ts, status: 'pending' });
   } catch (error: any) {
     res.status(400).json({ error: error?.message || 'WhatsApp-bericht verzenden is mislukt.' });
   }
 });
 
-apiRouter.get('/adapters/status', async (_req: Request, res: Response) => {
+apiRouter.get('/adapters/status', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  if (companyId && req.authUser?.role !== 'platform_admin' && req.authUser?.companyId !== companyId) return res.status(403).json({ error: 'Geen toegang tot deze bedrijfsconfiguratie.' });
+  const selection = companyId
+    ? await db.prepare(`SELECT config_json FROM integrations WHERE company_id = ? AND provider = 'AI Provider Manager' LIMIT 1`).get(companyId) as { config_json?: string } | undefined
+    : undefined;
+  let selectedProvider: string | undefined;
+  try { selectedProvider = JSON.parse(selection?.config_json || '{}').active_provider; } catch { /* use env default */ }
+  const ai = resolveAIProviderConfig(process.env, selectedProvider);
+  const apiKeyConfigured = Boolean((process.env.OPENAI_API_KEY || '').trim() && process.env.OPENAI_API_KEY !== 'MY_OPENAI_API_KEY');
+  const codex = getCodexServerAuthStatus();
+  const configured = ai.provider === 'dolphin' ? Boolean(ai.endpoint)
+    : ai.provider === 'openai' ? apiKeyConfigured
+      : ai.provider === 'hybrid' ? Boolean(ai.endpoint) && (!ai.fallbackEnabled || apiKeyConfigured)
+        : ai.provider === 'codex_cli' ? codex.configured
+          : false;
   res.json({
     ...getAdapterStatusSummary(),
-    codex_cli: getCodexServerAuthStatus(),
+    codex_cli: codex,
+    ai_provider: {
+      provider: ai.provider,
+      model: ai.model,
+      endpoint_configured: Boolean(ai.endpoint),
+      timeout_ms: ai.timeoutMs,
+      capabilities: ai.capabilities,
+      external_fallback_allowed: ai.fallbackEnabled,
+      health: ai.provider === 'n8n' ? 'planned' : configured ? 'configured' : 'missing_configuration',
+    },
   });
 });
 
@@ -2656,7 +2732,7 @@ apiRouter.put('/jobs/:id', async (req: Request, res: Response) => {
       description=?, products_json=?, indoor_unit_count=?, outdoor_unit_count=?,
       technical_requirements_json=?, required_skills_json=?, required_resources_json=?,
       estimated_duration_minutes=?, suggested_team_size=?, customer_preferences=?,
-      planning_status=?, priority=?, archived=?, updated_at=?
+      planning_status=?, priority=?, archived=?, whatsapp_consent=?, whatsapp_consent_updated_at=?, whatsapp_consent_updated_by=?, updated_at=?
     WHERE id=?
   `).run(
     b.customer_name ?? ex.customer_name,
@@ -2678,9 +2754,15 @@ apiRouter.put('/jobs/:id', async (req: Request, res: Response) => {
     b.planning_status ?? ex.planning_status,
     b.priority ?? ex.priority,
     b.archived !== undefined ? (b.archived ? 1 : 0) : ex.archived,
+    b.whatsapp_consent !== undefined ? (b.whatsapp_consent ? 1 : 0) : ex.whatsapp_consent,
+    b.whatsapp_consent !== undefined ? (b.whatsapp_consent ? ts : null) : ex.whatsapp_consent_updated_at,
+    b.whatsapp_consent !== undefined ? (b.whatsapp_consent ? (req.authUser?.displayName || req.authUser?.username || 'Gebruiker') : null) : ex.whatsapp_consent_updated_by,
     ts,
     req.params.id
   );
+  if (b.whatsapp_consent !== undefined && Boolean(b.whatsapp_consent) !== Boolean(ex.whatsapp_consent)) {
+    await logActivity(ex.company_id, req.authUser?.displayName || req.authUser?.username || 'Gebruiker', b.whatsapp_consent ? 'WhatsApp-toestemming bevestigd' : 'WhatsApp-toestemming ingetrokken', 'job', req.params.id, b.whatsapp_consent ? 'Medewerker bevestigde dat de klant toestemming gaf voor WhatsApp-contact.' : 'WhatsApp-toestemming is ingetrokken.', 'handmatige_invoer');
+  }
   res.json(mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id)));
 });
 
@@ -2783,7 +2865,7 @@ apiRouter.post('/jobs/:id/communications', async (req: Request, res: Response) =
 });
 
 // ---------------- CODEX CLI MULTIMODAL JOB ANALYSIS ----------------
-async function persistJobCodexAnalysis(jobId: string, forceRefresh = false) {
+async function persistJobCodexAnalysis(jobId: string, forceRefresh = false, planningRunId: string | null = null) {
   const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(jobId) as any;
   if (!jobRow) throw new Error('Opdracht niet gevonden.');
 
@@ -2791,6 +2873,7 @@ async function persistJobCodexAnalysis(jobId: string, forceRefresh = false) {
     companyId: jobRow.company_id,
     jobId,
     forceRefresh,
+    planningRunId,
   });
 
   const ts = nowIso();
@@ -3150,7 +3233,7 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
     // Trigger multimodal Codex CLI request (1 request -> 1 response) when job has unanalyzed photos/specs or missing analysis
     if (!job.ai_analysis_validated && (photos.length > 0 || docs.length > 0)) {
       try {
-        const analysisRes = await persistJobCodexAnalysis(job.id, false);
+        const analysisRes = await persistJobCodexAnalysis(job.id, false, runId);
         job = mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(job.id));
         codexNote = analysisRes.cached
           ? 'Bestaande Codex CLI-analyse uit cache hergebruikt.'
@@ -4447,6 +4530,12 @@ apiRouter.put('/business-rules/:id', async (req: Request, res: Response) => {
 
 apiRouter.get('/integrations', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
+  if (req.authUser?.role !== 'platform_admin' && req.authUser?.companyId !== companyId) return res.status(403).json({ error: 'Geen toegang tot deze bedrijfsintegraties.' });
+  if (companyId) {
+    const aiManager = await db.prepare(`SELECT id FROM integrations WHERE company_id = ? AND provider = 'AI Provider Manager' LIMIT 1`).get(companyId);
+    if (!aiManager) await db.prepare(`INSERT INTO integrations (id, company_id, provider, mode, config_json, last_sync_at, simulation_logs_json) VALUES (?, ?, 'AI Provider Manager', 'actief', ?, NULL, '[]')`)
+      .run(uid('int'), companyId, JSON.stringify({ active_provider: process.env.AI_PROVIDER || 'openai' }));
+  }
   const rows = await db.prepare(`SELECT * FROM integrations WHERE company_id = ?`).all(companyId) as any[];
   res.json(rows.map((r) => ({ ...r, config: safeJsonParse(r.config_json, {}), simulation_logs: safeJsonParse(r.simulation_logs_json, []) })));
 });
@@ -4473,8 +4562,16 @@ apiRouter.put('/integrations/:id', async (req: Request, res: Response) => {
   const { mode, config } = req.body || {};
   const ex = await db.prepare(`SELECT * FROM integrations WHERE id = ?`).get(req.params.id) as any;
   if (!ex) return res.status(404).json({ error: 'Integratie niet gevonden.' });
+  if (ex.provider === 'AI Provider Manager' && req.authUser?.role !== 'platform_admin' && req.authUser?.companyId !== ex.company_id) return res.status(404).json({ error: 'Integratie niet gevonden.' });
+  let nextConfig = config || safeJsonParse(ex.config_json, {});
+  if (ex.provider === 'AI Provider Manager') {
+    const allowed = ['dolphin', 'openai', 'hybrid', 'codex_cli', 'n8n'];
+    const selected = String(config?.active_provider || '').toLowerCase();
+    if (!allowed.includes(selected)) return res.status(400).json({ error: 'Ongeldige AI-providerselectie.' });
+    nextConfig = { active_provider: selected };
+  }
   await db.prepare(`UPDATE integrations SET mode = ?, config_json = ? WHERE id = ?`)
-    .run(mode ?? ex.mode, config ? JSON.stringify(config) : ex.config_json, req.params.id);
+    .run(mode ?? ex.mode, JSON.stringify(nextConfig), req.params.id);
   const row = await db.prepare(`SELECT * FROM integrations WHERE id = ?`).get(req.params.id) as any;
   res.json({ ...row, config: safeJsonParse(row.config_json, {}), simulation_logs: safeJsonParse(row.simulation_logs_json, []) });
 });

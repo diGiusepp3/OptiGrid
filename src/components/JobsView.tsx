@@ -103,6 +103,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [uploadingPhotos, setUploadingPhotos] = useState(false);
+  const [whatsappConsentSaving, setWhatsAppConsentSaving] = useState(false);
 
   // Validation edits
   const [valDuration, setValDuration] = useState<string>('');
@@ -382,6 +383,27 @@ export const JobsView: React.FC<JobsViewProps> = ({
                             <div className="text-[#0B1220] dark:text-[#F0F5F9] mt-0.5">{job.customer_email || '—'}</div>
                             <div className="text-slate-600 dark:text-slate-300 font-mono text-xs">{job.customer_phone || '—'}</div>
                           </div>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 flex items-start gap-3">
+                          <input type="checkbox" id={`whatsapp-consent-${job.id}`} checked={Boolean(dossier?.job.whatsapp_consent)} disabled={whatsappConsentSaving}
+                            onChange={async (event) => {
+                              const consent = event.target.checked;
+                              setWhatsAppConsentSaving(true);
+                              try {
+                                const updated = await api.updateJob(job.id, { whatsapp_consent: consent });
+                                setDossier((current) => current ? { ...current, job: updated } : current);
+                                await onRefresh();
+                              } catch (error) {
+                                setAnalyzeError(error instanceof Error ? error.message : 'Toestemming opslaan is mislukt.');
+                              } finally { setWhatsAppConsentSaving(false); }
+                            }}
+                            className="mt-0.5 accent-[#36D9AE]" />
+                          <label htmlFor={`whatsapp-consent-${job.id}`} className="text-xs cursor-pointer">
+                            <span className="font-semibold">Klant gaf toestemming voor WhatsApp-contact</span>
+                            <span className="block text-slate-500 mt-0.5">Dit wordt geregistreerd met medewerker en tijdstip. Zonder vinkje blijft productieverzending geblokkeerd.</span>
+                            {dossier?.job.whatsapp_consent_updated_at && <span className="block text-slate-500 mt-1">Bevestigd door {dossier.job.whatsapp_consent_updated_by || 'medewerker'} · {formatDateBE(dossier.job.whatsapp_consent_updated_at)}</span>}
+                          </label>
                         </div>
 
                         <div className="pt-4 border-t border-slate-100 dark:border-slate-800">

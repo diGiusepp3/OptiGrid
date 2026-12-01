@@ -17,6 +17,7 @@ type SocketLike = Pick<WASocket, 'ev' | 'user' | 'logout' | 'end' | 'sendMessage
 type OpenSocket = () => Promise<{ socket: SocketLike; saveCreds?: () => Promise<void> }>;
 type Timer = ReturnType<typeof setTimeout>;
 type WhatsAppManagerOptions = {
+  plannerNumber?: string;
   openSocket?: OpenSocket;
   resetLoggedOutSession?: () => Promise<void>;
   persistConnectIntent?: (enabled: boolean) => Promise<void>;
@@ -30,9 +31,45 @@ type WhatsAppManagerOptions = {
 };
 
 export const normalizeWhatsAppPhone = (value: string) => value.replace(/\D/g, '').replace(/^00/, '');
-export const WHATSAPP_PLANNER_NUMBER = process.env.WHATSAPP_PLANNER_NUMBER || '+32456207354';
-export const WHATSAPP_CLIENT_NUMBER = process.env.WHATSAPP_CLIENT_NUMBER || '+32478118430';
-export const isAllowedWhatsAppCustomerNumber = (value: string) => normalizeWhatsAppPhone(value) === normalizeWhatsAppPhone(WHATSAPP_CLIENT_NUMBER);
+export const WHATSAPP_PLANNER_NUMBER = process.env.WHATSAPP_PLANNER_NUMBER || '';
+export const WHATSAPP_TEST_NUMBER = process.env.WHATSAPP_TEST_NUMBER || '';
+export type WhatsAppSendMode = 'SIMULATIE' | 'TEST' | 'DEMO' | 'PRODUCTIE';
+
+export function normalizeWhatsAppE164(value: string, defaultCountry = 'BE'): string | null {
+  let digits = normalizeWhatsAppPhone(String(value || '').trim());
+  if (defaultCountry === 'BE' && digits.startsWith('0') && digits.length === 10) digits = `32${digits.slice(1)}`;
+  if (!digits || digits.length < 8 || digits.length > 15 || digits.startsWith('0')) return null;
+  return `+${digits}`;
+}
+
+export function resolveWhatsAppRecipient(params: {
+  mode: WhatsAppSendMode;
+  requested?: string;
+  customerPhone?: string;
+  consent?: boolean;
+}): { recipient: string | null; reason: string } {
+  if (params.mode === 'SIMULATIE') return { recipient: null, reason: 'Simulatie: er wordt niets verzonden.' };
+  if (params.mode === 'TEST') {
+    const recipient = normalizeWhatsAppE164(process.env.WHATSAPP_TEST_NUMBER || '');
+    return recipient ? { recipient, reason: 'Geconfigureerd testnummer.' } : { recipient: null, reason: 'WHATSAPP_TEST_NUMBER ontbreekt of is ongeldig.' };
+  }
+  const demos = (process.env.WHATSAPP_DEMO_APPROVED_NUMBERS || '').split(',').map((phone) => normalizeWhatsAppE164(phone)).filter((phone): phone is string => Boolean(phone));
+  if (params.mode === 'DEMO') {
+    const requested = normalizeWhatsAppE164(params.requested || '');
+    return requested && demos.includes(requested) ? { recipient: requested, reason: 'Goedgekeurd demo-nummer.' } : { recipient: null, reason: 'Demo-ontvanger staat niet op WHATSAPP_DEMO_APPROVED_NUMBERS.' };
+  }
+  const recipient = normalizeWhatsAppE164(params.customerPhone || '');
+  if (!recipient || params.consent !== true) return { recipient: null, reason: 'Productieverzending vereist een geldig klantnummer en expliciete WhatsApp-toestemming.' };
+  return { recipient, reason: 'Klantnummer met expliciete toestemming.' };
+}
+
+export function isAllowedWhatsAppCustomerNumber(value: string): boolean {
+  const normalized = normalizeWhatsAppE164(value);
+  if (!normalized) return false;
+  const testNumber = normalizeWhatsAppE164(process.env.WHATSAPP_TEST_NUMBER || '');
+  if (testNumber && normalized === testNumber) return true;
+  return (process.env.WHATSAPP_DEMO_APPROVED_NUMBERS || '').split(',').some((phone) => normalizeWhatsAppE164(phone) === normalized);
+}
 
 /** Indicates the provider call was not made, so an outbox row is safe to retry. */
 export class WhatsAppNotDispatchedError extends Error {
@@ -159,8 +196,10 @@ export class WhatsAppManager {
   private readonly retryBaseMs: number;
   private readonly retryMaxMs: number;
   private readonly maxReconnectAttempts: number;
+  private readonly plannerNumber: string;
 
   public constructor(options: WhatsAppManagerOptions = {}) {
+    this.plannerNumber = options.plannerNumber ?? WHATSAPP_PLANNER_NUMBER;
     this.openSocket = options.openSocket || openBaileysSocket;
     this.resetLoggedOutSession = options.resetLoggedOutSession || resetBaileysSession;
     this.persistConnectIntent = options.persistConnectIntent || persistDefaultConnectIntent;
@@ -182,8 +221,8 @@ export class WhatsAppManager {
       state: this.state,
       detail: this.detail,
       qr_data_url: this.qrDataUrl,
-      planner_number: WHATSAPP_PLANNER_NUMBER,
-      client_number: WHATSAPP_CLIENT_NUMBER,
+      planner_number: this.plannerNumber,
+      client_number: WHATSAPP_TEST_NUMBER,
       connected_number: this.connectedNumber,
     };
   }
@@ -248,7 +287,7 @@ export class WhatsAppManager {
         if (connection === 'open') {
           const rawNumber = String(socket.user?.id || '').split('@')[0].split(':')[0];
           const connected = normalizeWhatsAppPhone(rawNumber);
-          const expected = normalizeWhatsAppPhone(WHATSAPP_PLANNER_NUMBER);
+          const expected = normalizeWhatsAppPhone(this.plannerNumber);
           if (!connected || connected !== expected) {
             this.state = 'error';
             this.detail = 'De gekoppelde WhatsApp is niet het toegestane plannernummer; sessie wordt gesloten.';
@@ -352,11 +391,14 @@ export class WhatsAppManager {
     return this.getStatus();
   }
 
-  public async sendToApprovedClient(text: string) {
+  public async sendToRecipient(recipient: string, text: string, explicitlyConsentedProduction = false) {
     if (!this.socket || this.state !== 'connected') throw new WhatsAppNotDispatchedError('WhatsApp is niet verbonden.');
     const normalizedText = text.trim();
     if (!normalizedText || normalizedText.length > 4000) throw new WhatsAppNotDispatchedError('Bericht moet 1 tot 4000 tekens bevatten.');
-    const jid = `${normalizeWhatsAppPhone(WHATSAPP_CLIENT_NUMBER)}@s.whatsapp.net`;
+    if (!explicitlyConsentedProduction && !isAllowedWhatsAppCustomerNumber(recipient)) throw new WhatsAppNotDispatchedError('Ontvanger is niet vooraf goedgekeurd voor test- of demoverzending.');
+    const normalizedRecipient = normalizeWhatsAppE164(recipient);
+    if (!normalizedRecipient) throw new WhatsAppNotDispatchedError('Ontvanger is geen geldig E.164-nummer.');
+    const jid = `${normalizedRecipient.slice(1)}@s.whatsapp.net`;
     return this.socket.sendMessage(jid, { text: normalizedText });
   }
 }

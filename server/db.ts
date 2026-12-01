@@ -178,6 +178,10 @@ export async function initDatabase(): Promise<void> {
   await ensureCompanyColumn('tenant_slug', "VARCHAR(191) NOT NULL DEFAULT ''");
   await ensureCompanyColumn('access_token_hash', "VARCHAR(128) NOT NULL DEFAULT ''");
   await ensureCompanyColumn('status', "VARCHAR(64) NOT NULL DEFAULT 'actief'");
+  await ensureJobColumn('whatsapp_consent', 'TINYINT NOT NULL DEFAULT 0');
+  await ensureJobColumn('whatsapp_consent_updated_at', 'LONGTEXT NULL');
+  await ensureJobColumn('whatsapp_consent_updated_by', 'LONGTEXT NULL');
+  await ensureAICostColumnNullable();
   let favorCool = await db.prepare('SELECT id FROM companies WHERE id = ?').get<{ id: string }>('comp_favorcool');
   if (!favorCool) {
     const companyId = 'comp_favorcool';
@@ -271,6 +275,18 @@ async function ensureCompanyColumn(name: string, definition: string): Promise<vo
   if (!column) await db.exec(`ALTER TABLE companies ADD COLUMN ${name} ${definition}`);
 }
 
+async function ensureJobColumn(name: string, definition: string): Promise<void> {
+  const column = await db.prepare(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs' AND COLUMN_NAME = ?`
+  ).get<{ COLUMN_NAME: string }>(name);
+  if (!column) await db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
+}
+
+async function ensureAICostColumnNullable(): Promise<void> {
+  const column = await db.prepare(`SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ai_usage_logs' AND COLUMN_NAME = 'estimated_cost_eur'`).get<{ IS_NULLABLE: 'YES' | 'NO' }>();
+  if (column?.IS_NULLABLE === 'NO') await db.exec('ALTER TABLE ai_usage_logs MODIFY COLUMN estimated_cost_eur DOUBLE NULL DEFAULT NULL');
+}
+
 async function ensureTechnicianCalendarColor(): Promise<void> {
   let column = await db.prepare(
     `SELECT IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'technicians' AND COLUMN_NAME = 'calendar_color'`
@@ -339,6 +355,13 @@ export async function seedDefaultCompanyConfig(companyId: string, maxIndoorUnits
         INSERT INTO integrations (id, company_id, provider, mode, config_json, last_sync_at, simulation_logs_json)
         VALUES (?, ?, ?, 'simulatie', ?, NULL, '[]')
       `).run(uid('int'), companyId, provider, JSON.stringify({ environment: 'simulatie', auto_sync: false }));
+    }
+    const aiManager = await tx.prepare(`SELECT id FROM integrations WHERE company_id = ? AND provider = 'AI Provider Manager' LIMIT 1`).get(companyId);
+    if (!aiManager) {
+      await tx.prepare(`
+        INSERT INTO integrations (id, company_id, provider, mode, config_json, last_sync_at, simulation_logs_json)
+        VALUES (?, ?, 'AI Provider Manager', 'actief', ?, NULL, '[]')
+      `).run(uid('int'), companyId, JSON.stringify({ active_provider: process.env.AI_PROVIDER || 'openai' }));
     }
   });
 }

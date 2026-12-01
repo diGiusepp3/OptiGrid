@@ -370,7 +370,7 @@ export const api = {
     req<IntegrationConfig>(`/api/integrations/${id}/simulate`, { method: 'POST', body: JSON.stringify(body) }),
 
   getActivityLogs: (companyId: string) => req<ActivityLog[]>(`/api/activity-logs?companyId=${encodeURIComponent(companyId)}`),
-  getAdaptersStatus: () => req<Record<string, any>>('/api/adapters/status'),
+  getAdaptersStatus: (companyId?: string) => req<Record<string, any>>(`/api/adapters/status${companyId ? `?companyId=${encodeURIComponent(companyId)}` : ''}`),
   getWhatsAppStatus: (companyId: string) => req<WhatsAppConnection>(`/api/whatsapp/status?companyId=${encodeURIComponent(companyId)}`),
   getWhatsAppTestJobs: (companyId: string) => req<WhatsAppTestJob[]>(`/api/whatsapp/test-jobs?companyId=${encodeURIComponent(companyId)}`),
   connectWhatsApp: (company_id: string) => req<WhatsAppConnection>('/api/whatsapp/connect', { method: 'POST', body: JSON.stringify({ company_id }) }),
