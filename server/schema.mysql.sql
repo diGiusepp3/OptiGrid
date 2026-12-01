@@ -30,7 +30,7 @@
       validation_status LONGTEXT NOT NULL DEFAULT ('gevalideerd'),
       source LONGTEXT NOT NULL DEFAULT ('handmatige_invoer'),
       archived INT NOT NULL DEFAULT 0,
-      created_at LONGTEXT NOT NULL,
+      created_at VARCHAR(64) NOT NULL,
       updated_at LONGTEXT NOT NULL,
       UNIQUE KEY uq_warehouses_company_id (company_id, id),
       CONSTRAINT fk_warehouses_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE
