@@ -210,7 +210,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
 
   return (
     <div className="space-y-5">
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#101C2E]">
+      <section className="og-bento rounded-2xl p-5 shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
@@ -323,7 +323,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
         </div>
       </section>}
 
-      {connection && <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#101C2E]" aria-labelledby="customer-date-flow-title">
+      {connection && <section className="og-bento rounded-2xl p-5 shadow-sm" aria-labelledby="customer-date-flow-title">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-teal-700 dark:text-teal-300">Klantdatumcommunicatie</div>
@@ -374,7 +374,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
         </div> : null}
       </section>}
 
-      <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-[#101C2E]">
+      <section className="og-bento overflow-hidden rounded-2xl shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
           <div><h3 className="text-sm font-bold">Testconversatie</h3><p className="mt-1 text-xs text-slate-500">Werkelijke berichten van de gekoppelde testnummers worden in MySQL bewaard.</p></div>
           <select value={selectedJobId} onChange={(event) => { setSelectedJobId(event.target.value); setStartPreviewOpen(false); setOutreachApproved(false); }} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-[#0B1423]" aria-label="Testopdracht kiezen">
@@ -413,7 +413,7 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
       </section>
 
       {confirmConnect && <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/60 p-4" role="dialog" aria-modal="true" aria-labelledby="whatsapp-connect-title">
-        <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-[#101C2E]">
+        <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-white/12 dark:bg-[#0E111C]">
           <h3 id="whatsapp-connect-title" className="text-base font-bold">WhatsApp-planner koppelen?</h3>
           <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">Dit start een niet-officiële WhatsApp Web-sessie. WhatsApp kan de koppeling verbreken of het nummer beperken. Na scannen kan OptiGrid inkomende berichten van de geconfigureerde ontvanger ontvangen en handmatige berichten namens de planner sturen.</p>
           <p className="mt-2 text-xs leading-5 text-slate-500">De sessie wordt buiten de repository opgeslagen met beperkte serverbestandsrechten. Stoppen verbreekt OptiGrid, maar verwijder de gekoppelde sessie ook in WhatsApp zelf als je de toegang volledig wilt intrekken.</p>

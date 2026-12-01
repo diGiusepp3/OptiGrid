@@ -2,22 +2,43 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
-  Bot,
+  BookOpen,
+  Briefcase,
+  Calendar,
   Camera,
   CheckCircle2,
   Clock,
   Cpu,
   FileSpreadsheet,
   HelpCircle,
-  Loader2,
   Play,
   Plus,
+  Radar,
+  ShieldCheck,
+  Sparkles,
   Users,
+  Workflow,
 } from 'lucide-react';
 import React from 'react';
-import { formatDateTimeBE, formatEur, SOURCE_LABELS } from '../lib/format';
-import type { Company, DashboardSummary } from '../types';
+import { formatDateBE, formatDateTimeBE, formatEur } from '../lib/format';
+import type {
+  Appointment,
+  Company,
+  DashboardSummary,
+  Job,
+  WorkflowJob,
+  WorkflowStatus,
+} from '../types';
+import { AIOrb, type AIOrbStatus } from './AIOrb';
 import type { NavRoute } from './Sidebar';
+import {
+  BentoCard,
+  CapacityMeter,
+  HeroCard,
+  LoadingSkeleton,
+  MetricCard,
+  StatusIndicator,
+} from './ui/OptiGridUI';
 
 interface DashboardViewProps {
   company: Company | undefined;
@@ -27,7 +48,21 @@ interface DashboardViewProps {
   onStartPlanning: () => void;
   onNavigate: (route: NavRoute) => void;
   onQuickAction: (action: 'new-tech' | 'new-job' | 'new-device' | 'analyze-photos' | 'import-csv' | 'open-live') => void;
+  jobs?: Job[];
+  appointments?: Appointment[];
+  workflowJobs?: WorkflowJob[];
+  activeProvider?: string;
+  reducedMotion?: boolean;
+  previewMode?: boolean;
 }
+
+const KANBAN_SUMMARY_META: { key: WorkflowStatus; label: string; accent: string }[] = [
+  { key: 'nieuw_binnengekomen', label: 'Nieuw', accent: 'text-slate-600 dark:text-[#A7B0C5]' },
+  { key: 'in_voorbereiding', label: 'Voorbereiding', accent: 'text-[#0284C7] dark:text-[#36C9F5]' },
+  { key: 'ai_planner', label: 'AI Planner', accent: 'text-[#635BFF] dark:text-[#8275FF]' },
+  { key: 'in_afwachting', label: 'In afwachting', accent: 'text-[#D97706] dark:text-[#F5B942]' },
+  { key: 'ingepland', label: 'Ingepland', accent: 'text-[#0EA57A] dark:text-[#54E1B5]' },
+];
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   company,
@@ -37,385 +72,545 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onStartPlanning,
   onNavigate,
   onQuickAction,
+  jobs = [],
+  appointments = [],
+  workflowJobs = [],
+  activeProvider = 'openai',
+  reducedMotion = false,
+  previewMode = false,
 }) => {
-  const aiStatus = planningRunning ? 'bezig' : summary?.ai_status || 'gereed';
+  if (loading && !summary) {
+    return (
+      <div className="space-y-6">
+        <div className="h-44 rounded-3xl bg-slate-200/70 dark:bg-[#151927] animate-pulse" />
+        <LoadingSkeleton rows={3} />
+      </div>
+    );
+  }
+
+  const aiOrbStatus: AIOrbStatus = previewMode
+    ? 'simulatie'
+    : planningRunning || summary?.ai_status === 'bezig'
+      ? 'bezig'
+      : summary?.ai_status === 'uitzondering'
+        ? 'uitzondering'
+        : summary?.ai_status === 'wacht_op_info'
+          ? 'wacht_op_info'
+          : 'gereed';
 
   const statusMeta = {
-    gereed: {
-      label: 'Gereed / Voltooid',
-      desc: 'Geen lopende berekeningen. Klaar om nieuwe of ongeplande opdrachten te optimaliseren.',
-      color: 'text-emerald-700 dark:text-[#36D9AE]',
-      border: 'border-emerald-200 dark:border-[#36D9AE]/30',
-      bg: 'bg-emerald-50/70 dark:bg-[#36D9AE]/10',
-      icon: CheckCircle2,
-    },
-    bezig: {
-      label: 'AI is bezig',
-      desc: 'Beperkingen, competenties, reistijden en ploegcombinaties worden doorgerekend.',
-      color: 'text-sky-700 dark:text-sky-300',
-      border: 'border-sky-200 dark:border-sky-500/30',
-      bg: 'bg-sky-50/70 dark:bg-sky-500/10',
-      icon: Loader2,
-    },
-    wacht_op_info: {
-      label: 'Wacht op informatie',
-      desc: 'Er staan openstaande AI-vragen klaar voor bevestiging door een expert.',
-      color: 'text-amber-700 dark:text-amber-300',
-      border: 'border-amber-200 dark:border-amber-500/30',
-      bg: 'bg-amber-50/70 dark:bg-amber-500/10',
-      icon: Clock,
-    },
-    uitzondering: {
-      label: 'Uitzondering gedetecteerd',
-      desc: 'Minstens één opdracht kon niet haalbaar ingepland worden en vraagt manuele opvolging.',
-      color: 'text-rose-700 dark:text-rose-300',
-      border: 'border-rose-200 dark:border-rose-500/30',
-      bg: 'bg-rose-50/70 dark:bg-rose-500/10',
-      icon: AlertTriangle,
-    },
-  }[aiStatus];
+    gereed: { label: 'Systeem gereed', tone: 'mint' as const },
+    bezig: { label: 'AI-berekening actief', tone: 'violet' as const },
+    wacht_op_info: { label: 'Wacht op validering', tone: 'amber' as const },
+    uitzondering: { label: 'Uitzondering open', tone: 'danger' as const },
+  }[summary?.ai_status || 'gereed'];
 
-  const StatusIcon = statusMeta.icon;
+  // Real capacity calculation over upcoming 5 workdays based on confirmed/reserved appointments
+  const next5Days = Array.from({ length: 5 }).map((_, offset) => {
+    const d = new Date();
+    d.setDate(d.getDate() + offset);
+    const ymd = d.toISOString().slice(0, 10);
+    const dayAppts = appointments.filter((a) => a.start_iso.startsWith(ymd));
+    const minutesBooked = dayAppts.reduce((acc, a) => {
+      const diff = (Date.parse(a.end_iso) - Date.parse(a.start_iso)) / 60000;
+      return acc + (Number.isFinite(diff) && diff > 0 ? diff : 0);
+    }, 0);
+    return {
+      ymd,
+      label: new Intl.DateTimeFormat('nl-BE', { weekday: 'short', day: '2-digit', month: '2-digit' }).format(d),
+      appointments: dayAppts,
+      hoursBooked: minutesBooked / 60,
+    };
+  });
+
+  const dailyCapacity = summary?.total_daily_capacity_hours ?? 0;
+  const weekBookedHours = next5Days.reduce((acc, d) => acc + d.hoursBooked, 0);
+  const weekTotalCapacity = dailyCapacity * 5;
+  const todayBookedHours = next5Days[0]?.hoursBooked ?? 0;
+
+  const kanbanCounts: Record<WorkflowStatus, number> = {
+    nieuw_binnengekomen: 0,
+    in_voorbereiding: 0,
+    ai_planner: 0,
+    in_afwachting: 0,
+    ingepland: 0,
+  };
+  for (const w of workflowJobs) {
+    if (w.workflow_status in kanbanCounts) kanbanCounts[w.workflow_status] += 1;
+  }
 
   return (
-    <div className="space-y-8">
-      {/* Hero Mission Control Header */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-6 lg:p-8">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
-          <div className="space-y-2 max-w-2xl">
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>{company?.name || 'Werkruimte'}</span>
-              <span aria-hidden="true">·</span>
-              <span>{company?.sector || 'HVAC en airco-installaties'}</span>
-              <span aria-hidden="true">·</span>
-              <span>Europe/Brussels</span>
-            </div>
-            <h1 className="font-display text-2xl lg:text-3xl font-bold tracking-tight text-[#0B1220] dark:text-[#F0F5F9]">
-              Planningscentrum
-            </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              Combineer werffoto’s, toestelspecificaties, techniekercompetenties en bedrijfsregels tot realistische, conflict-vrije installatievoorstellen.
-            </p>
+    <div className="space-y-6">
+      {/* Welcome & Workspace Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-[#A7B0C5]">
+            <span className="font-semibold text-[#0EA57A] dark:text-[#54E1B5]">
+              {company?.name || 'FavorCool'}
+            </span>
+            <span>·</span>
+            <span>{company?.sector || 'HVAC & Airco'}</span>
+            <span>·</span>
+            <span className="font-mono">
+              {new Intl.DateTimeFormat('nl-BE', {
+                timeZone: 'Europe/Brussels',
+                weekday: 'long',
+                day: '2-digit',
+                month: 'long',
+                year: 'numeric',
+              }).format(new Date())}
+            </span>
           </div>
-
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={onStartPlanning}
-              disabled={planningRunning || loading}
-              className="inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-xl bg-[#36D9AE] hover:bg-[#2cc49b] disabled:opacity-60 text-[#0B1220] font-display font-bold text-sm tracking-tight transition-colors cursor-pointer whitespace-nowrap"
-            >
-              {planningRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
-              <span>{planningRunning ? 'Planning berekenen...' : 'Start intelligente planning'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onQuickAction('open-live')}
-              className="inline-flex items-center justify-center gap-2 px-4 py-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#17283E]/70 hover:bg-slate-50 dark:hover:bg-[#17283E] text-[#0B1220] dark:text-[#F0F5F9] text-sm font-semibold transition-colors whitespace-nowrap"
-            >
-              <Activity className="w-4 h-4 text-[#36D9AE]" />
-              <span>Open OptiGrid Live</span>
-            </button>
-          </div>
+          <h1 className="font-display text-2xl sm:text-[26px] font-bold tracking-tight text-slate-900 dark:text-[#F3F5FF] mt-1">
+            Planning Control Center
+          </h1>
         </div>
 
-        {/* AI Operational Status Bar */}
-        <div className={`mt-6 rounded-lg border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${statusMeta.border} ${statusMeta.bg}`}>
-          <div className="flex items-center gap-3">
-            <StatusIcon className={`w-4 h-4 shrink-0 ${statusMeta.color} ${aiStatus === 'bezig' ? 'animate-spin' : ''}`} />
-            <div className="text-sm">
-              <span className={`font-semibold ${statusMeta.color}`}>{statusMeta.label}</span>
-              <span className="mx-2 text-slate-400">·</span>
-              <span className="text-slate-700 dark:text-slate-300">{statusMeta.desc}</span>
-            </div>
-          </div>
-          {summary?.latest_run && (
-            <button
-              type="button"
-              onClick={() => onNavigate('optigrid-live')}
-              className="text-xs font-semibold text-[#17283E] dark:text-[#36D9AE] hover:underline flex items-center gap-1 whitespace-nowrap shrink-0"
-            >
-              <span>Laatste run bekijken</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Quick Actions */}
-      <div>
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">
-          Snelle acties
-        </h2>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-          {[
-            { id: 'new-tech' as const, label: 'Nieuwe technieker', icon: Users },
-            { id: 'new-job' as const, label: 'Nieuwe opdracht', icon: Plus },
-            { id: 'new-device' as const, label: 'Toestel toevoegen', icon: Cpu },
-            { id: 'analyze-photos' as const, label: "Foto's analyseren", icon: Camera },
-            { id: 'import-csv' as const, label: 'CSV importeren', icon: FileSpreadsheet },
-            { id: 'open-live' as const, label: 'Open OptiGrid Live', icon: Activity },
-          ].map((qa) => {
-            const Icon = qa.icon;
-            return (
-              <button
-                key={qa.id}
-                type="button"
-                onClick={() => onQuickAction(qa.id)}
-                className="flex items-center gap-2.5 px-3.5 py-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] hover:border-[#36D9AE]/70 dark:hover:border-[#36D9AE]/50 text-left text-xs font-semibold text-[#0B1220] dark:text-[#F0F5F9] transition-colors cursor-pointer"
-              >
-                <Icon className="w-4 h-4 text-[#17283E] dark:text-[#36D9AE] shrink-0" />
-                <span className="truncate">{qa.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Real Operational Metrics Grid (no invented statistics) */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-        {[
-          {
-            label: 'Ongeplande opdrachten',
-            value: summary?.unplanned_jobs ?? 0,
-            sub: `${summary?.waiting_info_jobs ?? 0} wachtend op info`,
-            onClick: () => onNavigate('opdrachten'),
-          },
-          {
-            label: 'Geplande opdrachten',
-            value: summary?.planned_jobs ?? 0,
-            sub: 'Voorstel / gereserveerd / bevestigd',
-            onClick: () => onNavigate('kalender'),
-          },
-          {
-            label: 'Beschikbare techniekers',
-            value: summary?.available_technicians ?? 0,
-            sub: `${summary?.knowledge_stats.teams ?? 0} ploeg(en)`,
-            onClick: () => onNavigate('techniekers'),
-          },
-          {
-            label: 'Dagcapaciteit',
-            value: `${summary?.total_daily_capacity_hours ?? 0} u`,
-            sub: 'Gezamenlijke capaciteit/dag',
-            onClick: () => onNavigate('kalender'),
-          },
-          {
-            label: 'Openstaande AI-vragen',
-            value: summary?.open_ai_questions ?? 0,
-            sub: 'Wachtend op expertantwoord',
-            onClick: () => onNavigate('ai-vragen'),
-            highlight: (summary?.open_ai_questions ?? 0) > 0 ? 'text-amber-600 dark:text-amber-400' : undefined,
-          },
-          {
-            label: 'Planningsuitzonderingen',
-            value: summary?.open_exceptions ?? 0,
-            sub: 'Manuele controle vereist',
-            onClick: () => onNavigate('uitzonderingen'),
-            highlight: (summary?.open_exceptions ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : undefined,
-          },
-        ].map((kpi) => (
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            key={kpi.label}
             type="button"
-            onClick={kpi.onClick}
-            className="text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-4 hover:border-slate-300 dark:hover:border-slate-700 transition-colors cursor-pointer"
+            onClick={() => onNavigate('mission-control')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] text-xs font-semibold text-slate-700 dark:text-[#F3F5FF] hover:border-[#54E1B5]/40 whitespace-nowrap"
           >
-            <div className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">{kpi.label}</div>
-            <div className={`mt-2 font-display text-2xl font-bold tabular-nums ${kpi.highlight || 'text-[#0B1220] dark:text-[#F0F5F9]'}`}>
-              {loading ? '—' : kpi.value}
-            </div>
-            <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">{kpi.sub}</div>
+            <Radar className="w-3.5 h-3.5 text-[#0EA57A] dark:text-[#54E1B5]" />
+            Mission Control
           </button>
-        ))}
+          <button
+            type="button"
+            onClick={() => onNavigate('planning-workflow')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] text-xs font-semibold text-slate-700 dark:text-[#F3F5FF] hover:border-[#54E1B5]/40 whitespace-nowrap"
+          >
+            <Workflow className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8275FF]" />
+            Kanban Workflow
+          </button>
+        </div>
       </div>
 
-      {/* Onboarding hint when clean FavorCool workspace has 0 technicians, 0 jobs, or incomplete boss onboarding */}
-      {summary &&
-        (!company?.onboarding_completed ||
-          summary.knowledge_stats.technicians === 0 ||
-          (summary.unplanned_jobs === 0 && summary.planned_jobs === 0)) && (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-6">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div>
-                <h3 className="font-display text-base font-bold text-[#0B1220] dark:text-[#F0F5F9]">
-                  Werkruimte {company?.name} is klaar voor uw bedrijfsinrichting
-                </h3>
-                <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-                  Doorloop de begeleide bedrijfs-onboarding voor zaakvoerders of voeg rechtstreeks uw techniekers, toestellen en eerste opdracht toe.
+      {/* Onboarding CTA Banner if needed */}
+      {company && !company.onboarding_completed && (
+        <BentoCard className="p-4 flex flex-wrap items-center justify-between gap-4 border-[#0EA57A]/35 dark:border-[#54E1B5]/35">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-[#54E1B5]/15 flex items-center justify-center text-[#0EA57A] dark:text-[#54E1B5]">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF]">
+                Bedrijfs-onboarding afronden (stap {company.onboarding_step || 1}/7)
+              </div>
+              <div className="text-xs text-slate-500 dark:text-[#A7B0C5]">
+                Vervolledig magazijnen, techniekers en toestelkennis voor nauwkeurige teamvoorstellen.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('onboarding')}
+            className="px-4 py-2 rounded-xl bg-[#0EA57A] dark:bg-[#54E1B5] text-[#080B14] text-xs font-bold whitespace-nowrap"
+          >
+            Onboarding openen
+          </button>
+        </BentoCard>
+      )}
+
+      {/* ASYMMETRIC HERO + CAPACITEIT BENTO GRID */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* Hero Control Card (8 cols) */}
+        <HeroCard className="xl:col-span-8 flex flex-col justify-between gap-6">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
+            <div className="flex items-start gap-5">
+              <AIOrb status={aiOrbStatus} size="lg" reducedMotion={reducedMotion} />
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusIndicator
+                    label={previewMode ? 'Voorbeeldmodus actief' : statusMeta.label}
+                    tone={previewMode ? 'violet' : statusMeta.tone}
+                    pulse={planningRunning || summary?.ai_status === 'bezig'}
+                    compact
+                  />
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-[#758096]">
+                    Actieve provider: {activeProvider}
+                  </span>
+                </div>
+                <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-[#F3F5FF]">
+                  Deterministische & AI-ondersteunde planning
+                </h2>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-[#A7B0C5] max-w-2xl leading-relaxed">
+                  {summary?.latest_run?.summary_text ||
+                    'Klaar om ongeplande airco- en HVAC-opdrachten door te rekenen op basis van uw werkelijke certificaten, ploegen, magazijnen en bedrijfsregels.'}
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                {!company?.onboarding_completed && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('onboarding')}
-                    className="px-4 py-2 rounded-lg bg-[#36D9AE] text-[#0B1220] text-xs font-bold hover:bg-[#2cc49b] transition-colors"
-                  >
-                    Start bedrijfs-onboarding
-                  </button>
-                )}
-                {summary.knowledge_stats.technicians === 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onQuickAction('new-tech')}
-                    className="px-4 py-2 rounded-lg bg-[#17283E] text-[#F0F5F9] text-xs font-semibold hover:bg-[#1f3552] transition-colors"
-                  >
-                    + Technieker toevoegen
-                  </button>
-                )}
-                {summary.knowledge_stats.devices === 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onQuickAction('new-device')}
-                    className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-[#0B1220] dark:text-[#F0F5F9] hover:bg-slate-50 dark:hover:bg-slate-800"
-                  >
-                    + Toestel toevoegen
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => onQuickAction('new-job')}
-                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-[#0B1220] dark:text-[#F0F5F9] hover:border-[#36D9AE] transition-colors"
-                >
-                  + Eerste opdracht aanmaken
-                </button>
-              </div>
             </div>
           </div>
-        )}
 
-      {/* Lower 3-column operational overview */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Knowledge Base Status */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="font-display text-sm font-bold text-[#0B1220] dark:text-[#F0F5F9]">Status kennisbanken</h2>
+          <div className="flex flex-wrap items-center justify-between gap-4 pt-4 border-t border-slate-200/70 dark:border-white/10">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onStartPlanning}
+                disabled={planningRunning}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] text-[#080B14] text-xs font-bold shadow-sm hover:opacity-95 disabled:opacity-50 whitespace-nowrap"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                {planningRunning ? 'Planning draait...' : 'Start AI Planner'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onQuickAction('open-live')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-white/12 bg-white/80 dark:bg-[#151927]/80 text-xs font-semibold text-slate-800 dark:text-[#F3F5FF] hover:border-[#54E1B5]/40 whitespace-nowrap"
+              >
+                <Activity className="w-3.5 h-3.5 text-[#0EA57A] dark:text-[#54E1B5]" />
+                OptiGrid Live
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('decision-explorer')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-white/12 bg-white/80 dark:bg-[#151927]/80 text-xs font-semibold text-slate-800 dark:text-[#F3F5FF] hover:border-[#8275FF]/40 whitespace-nowrap"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8275FF]" />
+                Decision Explorer
+              </button>
+            </div>
+
+            {summary?.latest_run && (
+              <div className="text-[11px] font-mono text-slate-500 dark:text-[#758096]">
+                Laatste run: {formatDateTimeBE(summary.latest_run.started_at)}
+              </div>
+            )}
+          </div>
+        </HeroCard>
+
+        {/* Capacity Meter Bento Card (4 cols) */}
+        <BentoCard className="xl:col-span-4 p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF]">
+                Capaciteitsbalans
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-[#758096]">
+                Berekend op werkelijke techniekeruren & afspraken
+              </p>
+            </div>
             <button
               type="button"
-              onClick={() => onNavigate('technische-kennis')}
-              className="text-xs font-medium text-[#17283E] dark:text-[#36D9AE] hover:underline"
+              onClick={() => onNavigate('kalender')}
+              className="text-xs font-semibold text-[#0EA57A] dark:text-[#54E1B5] hover:underline"
             >
-              Beheren
+              Kalender →
             </button>
           </div>
-          <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-sm">
-            {[
-              { label: 'Techniekers', count: summary?.knowledge_stats.technicians ?? 0, route: 'techniekers' as NavRoute },
-              { label: 'Teams & ploegen', count: summary?.knowledge_stats.teams ?? 0, route: 'teams' as NavRoute },
-              { label: 'Toestellen', count: summary?.knowledge_stats.devices ?? 0, route: 'toestellen' as NavRoute },
-              { label: 'Magazijnen', count: summary?.knowledge_stats.warehouses ?? 0, route: 'magazijnen' as NavRoute },
-              { label: 'Voertuigen & gereedschap', count: (summary?.knowledge_stats.vehicles ?? 0) + (summary?.knowledge_stats.tools ?? 0), route: 'voertuigen' as NavRoute },
-              { label: 'Geleerde kennisregels', count: summary?.knowledge_stats.knowledge_items ?? 0, route: 'technische-kennis' as NavRoute },
-            ].map((row) => (
+
+          <div className="space-y-4">
+            <CapacityMeter
+              label="Vandaag ingeboekt"
+              used={todayBookedHours}
+              total={dailyCapacity}
+              unit="u"
+              subtitle={`${summary?.available_technicians ?? 0} actieve technieker(s) · ${dailyCapacity.toFixed(1)} u/dag totaal`}
+            />
+            <CapacityMeter
+              label="Komende 5 werkdagen"
+              used={weekBookedHours}
+              total={weekTotalCapacity}
+              unit="u"
+              subtitle={`${appointments.length} geregistreerde kalenderafspraken in totaal`}
+            />
+          </div>
+
+          <div className="pt-2 border-t border-slate-200/70 dark:border-white/8 flex items-center justify-between text-[11px] text-slate-500 dark:text-[#A7B0C5]">
+            <span>Max binnenunits (scope): {company?.max_indoor_units ?? 2} BU</span>
+            <span className="font-mono text-[#0EA57A] dark:text-[#54E1B5]">
+              {summary?.knowledge_stats.knowledge_items ?? 0} geleerde regels
+            </span>
+          </div>
+        </BentoCard>
+      </div>
+
+      {/* 4 REAL KPI METRIC CARDS */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <MetricCard
+          label="Ongeplande opdrachten"
+          value={summary?.unplanned_jobs ?? 0}
+          meta={`${summary?.waiting_info_jobs ?? 0} wachtend op info`}
+          icon={Briefcase}
+          tone="amber"
+          onClick={() => onNavigate('opdrachten')}
+        />
+        <MetricCard
+          label="Ingeplande opdrachten"
+          value={summary?.planned_jobs ?? 0}
+          meta={`Op ${jobs.length} actieve werkbonnen`}
+          icon={CheckCircle2}
+          tone="mint"
+          onClick={() => onNavigate('kalender')}
+        />
+        <MetricCard
+          label="Open AI-vragen"
+          value={summary?.open_ai_questions ?? 0}
+          meta="Wacht op vakinhoudelijke input"
+          icon={HelpCircle}
+          tone={summary?.open_ai_questions ? 'violet' : 'neutral'}
+          onClick={() => onNavigate('ai-vragen')}
+        />
+        <MetricCard
+          label="Planningsuitzonderingen"
+          value={summary?.open_exceptions ?? 0}
+          meta="Handmatige interventie nodig"
+          icon={AlertTriangle}
+          tone={summary?.open_exceptions ? 'danger' : 'mint'}
+          onClick={() => onNavigate('uitzonderingen')}
+        />
+      </div>
+
+      {/* WEEK OVERVIEW + KANBAN SUMMARY */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* Compact Week Planning Overview */}
+        <BentoCard className="xl:col-span-7 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-[#0EA57A] dark:text-[#54E1B5]" />
+                Weekoverzicht planning (komende 5 dagen)
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-[#758096]">
+                Klik op een dag om het Dispatch Center te openen
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('kalender')}
+              className="text-xs font-semibold text-[#0EA57A] dark:text-[#54E1B5] hover:underline whitespace-nowrap"
+            >
+              Volledige kalender →
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
+            {next5Days.map((day) => (
               <button
-                key={row.label}
+                key={day.ymd}
                 type="button"
-                onClick={() => onNavigate(row.route)}
-                className="w-full py-2.5 flex items-center justify-between text-left hover:text-[#17283E] dark:hover:text-[#36D9AE] transition-colors"
+                onClick={() => onNavigate('kalender')}
+                className="rounded-xl border border-slate-200/80 dark:border-white/8 bg-slate-50/70 dark:bg-[#151927]/75 hover:border-[#0EA57A]/40 dark:hover:border-[#54E1B5]/40 p-3 text-left transition-all flex flex-col justify-between gap-2 min-h-[108px]"
               >
-                <span className="text-slate-600 dark:text-slate-300">{row.label}</span>
-                <span className="font-mono font-semibold tabular-nums text-[#0B1220] dark:text-[#F0F5F9]">{row.count}</span>
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-slate-800 dark:text-[#F3F5FF] capitalize">
+                    {day.label}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-400 dark:text-[#758096]">
+                    {day.hoursBooked.toFixed(1)}u
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {day.appointments.length === 0 ? (
+                    <div className="text-[10px] text-slate-400 dark:text-[#758096]">Vrij</div>
+                  ) : (
+                    day.appointments.slice(0, 2).map((a) => (
+                      <div
+                        key={a.id}
+                        className="text-[10px] px-1.5 py-1 rounded bg-white dark:bg-[#0E111C] border border-slate-200/80 dark:border-white/8 truncate text-slate-700 dark:text-[#A7B0C5]"
+                      >
+                        {a.title}
+                      </div>
+                    ))
+                  )}
+                  {day.appointments.length > 2 && (
+                    <div className="text-[10px] font-mono text-[#0EA57A] dark:text-[#54E1B5]">
+                      +{day.appointments.length - 2} meer
+                    </div>
+                  )}
+                </div>
               </button>
             ))}
           </div>
-        </div>
+        </BentoCard>
 
-        {/* AI API Costs & Self-learning */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="font-display text-sm font-bold text-[#0B1220] dark:text-[#F0F5F9]">AI API-kosten & hergebruik</h2>
+        {/* Kanban Workflow 5-Column Summary */}
+        <BentoCard className="xl:col-span-5 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] flex items-center gap-2">
+                <Workflow className="w-4 h-4 text-[#635BFF] dark:text-[#8275FF]" />
+                Kanban Workflow Status
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-[#758096]">
+                5 verplichte fasen van offerte tot installatie
+              </p>
+            </div>
             <button
               type="button"
-              onClick={() => onNavigate('zelflerend-systeem')}
-              className="text-xs font-medium text-[#17283E] dark:text-[#36D9AE] hover:underline"
+              onClick={() => onNavigate('planning-workflow')}
+              className="text-xs font-semibold text-[#635BFF] dark:text-[#8275FF] hover:underline whitespace-nowrap"
             >
-              Details
+              Open bord →
             </button>
           </div>
-          <div className="space-y-4">
-            <div>
-              <div className="flex items-baseline justify-between">
-                <span className="text-xs text-slate-500 dark:text-slate-400">Verbruik deze maand</span>
-                <span className="font-display text-xl font-bold tabular-nums text-[#0B1220] dark:text-[#F0F5F9]">
-                  {formatEur(summary?.ai_costs.month_eur ?? 0)}
+
+          <div className="grid grid-cols-5 gap-2">
+            {KANBAN_SUMMARY_META.map((col) => (
+              <button
+                key={col.key}
+                type="button"
+                onClick={() => onNavigate('planning-workflow')}
+                className="rounded-xl border border-slate-200/80 dark:border-white/8 bg-slate-50/70 dark:bg-[#151927]/75 hover:border-[#8275FF]/40 p-2.5 text-center transition-colors"
+              >
+                <div className={`font-display text-xl font-bold tabular-nums ${col.accent}`}>
+                  {kanbanCounts[col.key]}
+                </div>
+                <div className="text-[10px] font-medium text-slate-500 dark:text-[#A7B0C5] truncate mt-1">
+                  {col.label}
+                </div>
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => onQuickAction('new-job')}
+              className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] text-xs font-semibold text-slate-700 dark:text-[#F3F5FF] hover:border-[#54E1B5]/40"
+            >
+              <Plus className="w-3.5 h-3.5 text-[#0EA57A] dark:text-[#54E1B5]" />
+              Nieuwe werkbon
+            </button>
+            <button
+              type="button"
+              onClick={() => onQuickAction('analyze-photos')}
+              className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] text-xs font-semibold text-slate-700 dark:text-[#F3F5FF] hover:border-[#54E1B5]/40"
+            >
+              <Camera className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#36C9F5]" />
+              Foto analyseren
+            </button>
+          </div>
+        </BentoCard>
+      </div>
+
+      {/* LOWER BENTO ROW: KNOWLEDGEBASE / AI COSTS / RECENT ACTIVITY */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        {/* Knowledgebase Readiness */}
+        <BentoCard className="p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] flex items-center gap-2">
+              <BookOpen className="w-4 h-4 text-[#0EA57A] dark:text-[#54E1B5]" />
+              Bedrijfskennisbanken
+            </h3>
+            <button
+              type="button"
+              onClick={() => onQuickAction('import-csv')}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-[#0EA57A] dark:text-[#54E1B5] hover:underline"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              Import
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 text-xs">
+            {[
+              { label: 'Techniekers', val: summary?.knowledge_stats.technicians ?? 0, route: 'techniekers' as NavRoute, icon: Users },
+              { label: 'Teams', val: summary?.knowledge_stats.teams ?? 0, route: 'teams' as NavRoute, icon: Users },
+              { label: 'Toestellen', val: summary?.knowledge_stats.devices ?? 0, route: 'toestellen' as NavRoute, icon: Cpu },
+              { label: 'Magazijnen', val: summary?.knowledge_stats.warehouses ?? 0, route: 'magazijnen' as NavRoute, icon: Briefcase },
+            ].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => onNavigate(item.route)}
+                className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50/80 dark:bg-[#151927]/80 border border-slate-200/70 dark:border-white/8 hover:border-[#54E1B5]/40 text-left"
+              >
+                <span className="text-slate-600 dark:text-[#A7B0C5]">{item.label}</span>
+                <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-[#F3F5FF]">
+                  {item.val}
                 </span>
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-[#758096] pt-1">
+            <span>Voertuigen: {summary?.knowledge_stats.vehicles ?? 0}</span>
+            <span>Gereedschappen: {summary?.knowledge_stats.tools ?? 0}</span>
+            <span>Kennisregels: {summary?.knowledge_stats.knowledge_items ?? 0}</span>
+          </div>
+        </BentoCard>
+
+        {/* AI Provider & Costs Card */}
+        <BentoCard className="p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-[#635BFF] dark:text-[#8275FF]" />
+              AI Provider & Kostenbewaking
+            </h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('ai-instellingen')}
+              className="text-xs font-semibold text-[#635BFF] dark:text-[#8275FF] hover:underline"
+            >
+              Instellingen →
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50/80 dark:bg-[#151927]/80 border border-slate-200/70 dark:border-white/8">
+              <div className="text-[11px] text-slate-500 dark:text-[#758096]">Maandverbruik</div>
+              <div className="font-mono font-bold text-base tabular-nums text-slate-900 dark:text-[#F3F5FF] mt-0.5">
+                {formatEur(summary?.ai_costs.month_eur ?? 0)}
               </div>
-              <div className="mt-2 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className="h-full bg-[#36D9AE] rounded-full transition-all"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      summary?.ai_costs.monthly_budget_eur
-                        ? (summary.ai_costs.month_eur / summary.ai_costs.monthly_budget_eur) * 100
-                        : 0
-                    )}%`,
-                  }}
-                />
-              </div>
-              <div className="mt-1 flex justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                <span>Gem. per opdracht: {formatEur(summary?.ai_costs.avg_cost_per_job_eur ?? 0)}</span>
-                <span>Budget: {formatEur(summary?.ai_costs.monthly_budget_eur ?? 25)}</span>
+              <div className="text-[10px] text-slate-400">
+                Plafond: {formatEur(summary?.ai_costs.monthly_budget_eur ?? 0)}
               </div>
             </div>
-
-            <div className="pt-3 border-t border-slate-100 dark:border-slate-800/80 grid grid-cols-2 gap-3 text-sm">
-              <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">Codex CLI / AI-calls</div>
-                <div className="font-mono font-semibold tabular-nums text-[#0B1220] dark:text-[#F0F5F9] mt-0.5">
-                  {summary?.ai_costs.codex_calls ?? 0}
-                </div>
+            <div className="p-3 rounded-xl bg-slate-50/80 dark:bg-[#151927]/80 border border-slate-200/70 dark:border-white/8">
+              <div className="text-[11px] text-slate-500 dark:text-[#758096]">Lokale kennis-hits</div>
+              <div className="font-mono font-bold text-base tabular-nums text-[#0EA57A] dark:text-[#54E1B5] mt-0.5">
+                {summary?.ai_costs.local_hits ?? 0}×
               </div>
-              <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">Lokaal / Cache hits</div>
-                <div className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-[#36D9AE] mt-0.5">
-                  {summary?.ai_costs.local_hits ?? 0}
-                </div>
+              <div className="text-[10px] text-slate-400">
+                Externe calls: {summary?.ai_costs.codex_calls ?? 0}×
               </div>
-            </div>
-
-            <div className="text-xs text-slate-500 dark:text-slate-400 flex items-start gap-2 pt-1">
-              <Bot className="w-4 h-4 text-[#36D9AE] shrink-0 mt-0.5" />
-              <span>OptiGrid raadpleegt eerst lokale kennis, cache en deterministische regels vóór Codex CLI of een lokaal model.</span>
             </div>
           </div>
-        </div>
+          <div className="text-[11px] text-slate-500 dark:text-[#A7B0C5] flex items-center justify-between pt-1 border-t border-slate-200/70 dark:border-white/8">
+            <span>Geselecteerde provider: <strong className="text-slate-800 dark:text-[#F3F5FF]">{activeProvider}</strong></span>
+            <span>Gem./job: {formatEur(summary?.ai_costs.avg_cost_per_job_eur ?? 0)}</span>
+          </div>
+        </BentoCard>
 
-        {/* Recent AI Activity */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="font-display text-sm font-bold text-[#0B1220] dark:text-[#F0F5F9]">Recente activiteit</h2>
+        {/* Recent Activity Feed */}
+        <BentoCard className="p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] flex items-center gap-2">
+              <Clock className="w-4 h-4 text-[#0284C7] dark:text-[#36C9F5]" />
+              Recente activiteit
+            </h3>
             <button
               type="button"
               onClick={() => onNavigate('activiteitenlog')}
-              className="text-xs font-medium text-[#17283E] dark:text-[#36D9AE] hover:underline"
+              className="text-xs font-semibold text-[#0EA57A] dark:text-[#54E1B5] hover:underline"
             >
-              Volledig logboek
+              Alles →
             </button>
           </div>
-          {!summary?.recent_activity?.length ? (
-            <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              Nog geen recente activiteiten geregistreerd.
-            </div>
-          ) : (
-            <div className="space-y-3 max-h-[260px] overflow-y-auto pr-1">
-              {summary.recent_activity.slice(0, 7).map((act) => (
-                <div key={act.id} className="text-xs border-b border-slate-100 dark:border-slate-800/70 pb-2.5 last:border-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[#0B1220] dark:text-[#F0F5F9] truncate">{act.action}</span>
-                    <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
-                      {formatDateTimeBE(act.created_at)}
-                    </span>
-                  </div>
-                  <div className="text-slate-600 dark:text-slate-300 mt-0.5 line-clamp-2">{act.details}</div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    {act.actor} · {SOURCE_LABELS[act.source_type] || act.source_type}
-                  </div>
+          <div className="space-y-2 max-h-48 overflow-y-auto og-scrollbar pr-1">
+            {(summary?.recent_activity || []).slice(0, 6).map((act) => (
+              <div
+                key={act.id}
+                className="p-2.5 rounded-xl bg-slate-50/75 dark:bg-[#151927]/75 border border-slate-200/60 dark:border-white/6 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900 dark:text-[#F3F5FF] truncate">
+                    {act.action}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                    {formatDateBE(act.created_at)}
+                  </span>
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
+                <div className="text-[11px] text-slate-500 dark:text-[#A7B0C5] truncate mt-0.5">
+                  {act.actor} · {act.details}
+                </div>
+              </div>
+            ))}
+            {(!summary?.recent_activity || summary.recent_activity.length === 0) && (
+              <div className="py-6 text-center text-xs text-slate-400 dark:text-[#758096]">
+                Nog geen recente logboekregels.
+              </div>
+            )}
+          </div>
+        </BentoCard>
       </div>
     </div>
   );

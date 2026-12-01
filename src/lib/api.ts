@@ -1,4 +1,4 @@
-﻿import type {
+import type {
   ActivityLog,
   AIQuestion,
   Appointment,
@@ -14,6 +14,7 @@
   JobDocument,
   JobPhoto,
   KnowledgeItem,
+  PlanningAdviceDecisionResult,
   PlanningException,
   PlanningRun,
   Team,
@@ -21,6 +22,11 @@
   ToolItem,
   Vehicle,
   Warehouse,
+  WorkflowAdviceDetail,
+  WorkflowEventRecord,
+  WorkflowJob,
+  WorkflowStatus,
+  WorkflowStepState,
 } from '../types';
 
 export type AuthSession = {
@@ -132,7 +138,12 @@ export const api = {
     cache: 'no-store',
   }),
   confirmPublicBooking: (token: string, body: { start_iso: string; end_iso: string; idempotency_key: string }) =>
-    req<{ confirmed: true; appointment: { id: string; start_iso: string; end_iso: string; status: 'bevestigd' } }>(
+    req<{
+      confirmed: true;
+      appointment: { id: string; start_iso: string; end_iso: string; status: 'bevestigd' };
+      confirmation_status?: 'queued' | 'simulation' | 'failed';
+      confirmation_error?: string | null;
+    }>(
       `/api/public/booking/${encodeURIComponent(token)}/confirm`,
       { method: 'POST', body: JSON.stringify(body), cache: 'no-store' },
     ),
@@ -382,4 +393,47 @@ export const api = {
   startWhatsAppAutomation: (company_id: string, job_id: string) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/automation/start', { method: 'POST', body: JSON.stringify({ company_id, job_id }) }),
   stopWhatsAppAutomation: (company_id: string) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/automation/stop', { method: 'POST', body: JSON.stringify({ company_id }) }),
   setWhatsAppHandoff: (company_id: string, active: boolean) => req<{ ok: boolean; conversation: WhatsAppConnection['conversation'] }>('/api/whatsapp/handoff', { method: 'POST', body: JSON.stringify({ company_id, active }) }),
+
+  getWorkflowJobs: (companyId: string) =>
+    req<{ jobs: WorkflowJob[] }>(`/api/workflow/jobs?companyId=${encodeURIComponent(companyId)}`),
+  getWorkflowJobEvents: (jobId: string, companyId: string, runId?: string) =>
+    req<{ events: WorkflowEventRecord[] }>(
+      `/api/workflow/jobs/${encodeURIComponent(jobId)}/events?companyId=${encodeURIComponent(companyId)}${runId ? `&run_id=${encodeURIComponent(runId)}` : ''}`,
+    ),
+  transitionJobWorkflow: (
+    jobId: string,
+    body: { company_id: string; to_status: WorkflowStatus; expected_version: number },
+  ) =>
+    req<{ job: Job; workflow_status: WorkflowStatus; workflow_version: number }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/workflow`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  startJobPlanningAdvice: (jobId: string, company_id: string) =>
+    req<{
+      advice: WorkflowAdviceDetail;
+      run_id: string;
+      workflow_steps: WorkflowStepState[];
+      events: WorkflowEventRecord[];
+    }>(`/api/jobs/${encodeURIComponent(jobId)}/planning-advice`, {
+      method: 'POST',
+      body: JSON.stringify({ company_id }),
+    }),
+  submitPlanningAdviceDecision: (
+    jobId: string,
+    adviceId: string,
+    body: {
+      company_id: string;
+      decision: 'approve' | 'reject' | 'return' | 'adjust';
+      expected_version: number;
+      notes?: string;
+      adjustments?: {
+        duration_minutes?: number;
+        approved_teams?: { team_id: string | null; technician_ids: string[] }[];
+      };
+    },
+  ) =>
+    req<PlanningAdviceDecisionResult>(
+      `/api/jobs/${encodeURIComponent(jobId)}/planning-advice/${encodeURIComponent(adviceId)}/decision`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
 };

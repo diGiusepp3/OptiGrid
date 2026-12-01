@@ -1,35 +1,33 @@
-import { AlertCircle, ArrowRight, CheckCircle2, Clock3, Filter, RefreshCw, Search } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Clock3,
+  Columns3,
+  Copy,
+  ExternalLink,
+  Filter,
+  GitCommitHorizontal,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Table2,
+} from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { api } from '../lib/api';
+import { formatDateTimeBE } from '../lib/format';
+import type { WorkflowJob, WorkflowStatus } from '../types';
+import { CustomerJourneyTimeline } from './CustomerJourneyTimeline';
+import { BentoCard, DetailDrawer, StatusIndicator, type StatusTone } from './ui/OptiGridUI';
 
-type WorkflowStatus = 'nieuw_binnengekomen' | 'in_voorbereiding' | 'ai_planner' | 'in_afwachting' | 'ingepland';
-
-interface WorkflowJob {
-  id: string;
-  company_id: string;
-  reference_code: string;
-  customer_name: string;
-  city: string;
-  description?: string;
-  products?: { name?: string; quantity?: number }[];
-  installation_type?: string;
-  indoor_unit_count: number | null;
-  estimated_duration_minutes: number | null;
-  workflow_status: WorkflowStatus;
-  workflow_version: number;
-  proposed_team_name?: string | null;
-  missing_information?: string[];
-  next_action?: string;
-  latest_advice_status?: string | null;
-  latest_advice_id?: string | null;
-  updated_at?: string;
-}
-
-const COLUMNS: { id: WorkflowStatus; label: string; hint: string }[] = [
-  { id: 'nieuw_binnengekomen', label: 'Nieuw binnengekomen', hint: 'Wacht op manuele voorbereiding' },
-  { id: 'in_voorbereiding', label: 'In voorbereiding', hint: 'Dossiergegevens controleren' },
-  { id: 'ai_planner', label: 'AI-planner', hint: 'Analyse en interne beoordeling' },
-  { id: 'in_afwachting', label: 'In afwachting', hint: 'Wacht op klantkeuze' },
-  { id: 'ingepland', label: 'Ingepland', hint: 'Bevestigde afspraak' },
+const COLUMNS: { id: WorkflowStatus; label: string; hint: string; tone: StatusTone }[] = [
+  { id: 'nieuw_binnengekomen', label: 'Nieuw binnengekomen', hint: 'Wacht op voorbereiding', tone: 'neutral' },
+  { id: 'in_voorbereiding', label: 'In voorbereiding', hint: 'Dossiergegevens & werffoto', tone: 'cyan' },
+  { id: 'ai_planner', label: 'AI-planner', hint: 'Analyse & adviesbeoordeling', tone: 'violet' },
+  { id: 'in_afwachting', label: 'In afwachting', hint: 'Wacht op klantkeuze', tone: 'amber' },
+  { id: 'ingepland', label: 'Ingepland', hint: 'Bevestigde afspraak', tone: 'mint' },
 ];
 
 const STATUS_LABELS: Record<WorkflowStatus, string> = {
@@ -40,7 +38,8 @@ const STATUS_LABELS: Record<WorkflowStatus, string> = {
   ingepland: 'Ingepland',
 };
 
-const fmtDuration = (minutes: number | null) => minutes == null ? 'Nog onbekend' : `${Math.floor(minutes / 60)}u ${minutes % 60}m`;
+const fmtDuration = (minutes: number | null) =>
+  minutes == null ? 'Nog onbekend' : `${Math.floor(minutes / 60)}u ${minutes % 60}m`;
 
 interface PlanningWorkflowViewProps {
   companyId: string;
@@ -48,70 +47,111 @@ interface PlanningWorkflowViewProps {
   onOpenLive: (jobId: string) => void;
   onStartAdvice: (jobId: string) => Promise<void>;
   onWorkflowChanged: (jobId: string, showLive?: boolean) => Promise<void>;
+  previewJobs?: WorkflowJob[] | null;
 }
 
-export const PlanningWorkflowView: React.FC<PlanningWorkflowViewProps> = ({ companyId, onOpenJob, onOpenLive, onStartAdvice, onWorkflowChanged }) => {
+export const PlanningWorkflowView: React.FC<PlanningWorkflowViewProps> = ({
+  companyId,
+  onOpenJob,
+  onOpenLive,
+  onStartAdvice,
+  onWorkflowChanged,
+  previewJobs = null,
+}) => {
   const [jobs, setJobs] = useState<WorkflowJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<WorkflowStatus | 'alle'>('alle');
+  const [sortBy, setSortBy] = useState<'updated' | 'reference' | 'customer'>('updated');
+  const [viewMode, setViewMode] = useState<'board' | 'table'>('board');
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
   const [transitioning, setTransitioning] = useState<string | null>(null);
   const [decisionJob, setDecisionJob] = useState<string | null>(null);
   const [decisionNotes, setDecisionNotes] = useState('');
   const [adjustedDuration, setAdjustedDuration] = useState('');
-  const [bookingLinks, setBookingLinks] = useState<Record<string, { url: string; expiresAt?: string }>>({});
+  const [bookingLinks, setBookingLinks] = useState<
+    Record<string, { url: string; expiresAt?: string; invitationStatus?: string; invitationError?: string | null }>
+  >({});
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
+  const [journeyJob, setJourneyJob] = useState<WorkflowJob | null>(null);
 
-  const loadJobs = useCallback(async (background = false) => {
-    if (!companyId) { setJobs([]); setLoading(false); return; }
-    if (background) setRefreshing(true); else setLoading(true);
-    try {
-      const response = await fetch(`/api/workflow/jobs?companyId=${encodeURIComponent(companyId)}`, { credentials: 'same-origin', cache: 'no-store' });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Werkbonnen laden mislukt (${response.status})`);
-      const items: WorkflowJob[] = payload.jobs;
-      if (!Array.isArray(items)) throw new Error('De server gaf geen geldige workflowlijst terug.');
-      // The server list should already be unique; dedupe defensively by stable job id.
-      setJobs([...new Map(items.map((job) => [job.id, job])).values()]);
-      setError('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Workflow kon niet worden geladen.');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [companyId]);
+  const loadJobs = useCallback(
+    async (background = false) => {
+      if (previewJobs) {
+        setJobs(previewJobs);
+        setLoading(false);
+        setError('');
+        return;
+      }
+      if (!companyId) {
+        setJobs([]);
+        setLoading(false);
+        return;
+      }
+      if (background) setRefreshing(true);
+      else setLoading(true);
+      try {
+        const payload = await api.getWorkflowJobs(companyId);
+        const items = payload.jobs;
+        if (!Array.isArray(items)) throw new Error('De server gaf geen geldige workflowlijst terug.');
+        setJobs([...new Map(items.map((job) => [job.id, job])).values()]);
+        setError('');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Workflow kon niet worden geladen.');
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [companyId, previewJobs],
+  );
 
   useEffect(() => {
     setJobs([]);
     setError('');
     void loadJobs();
   }, [loadJobs]);
+
   useEffect(() => {
+    if (previewJobs) return;
     const timer = window.setInterval(() => void loadJobs(true), 10000);
     return () => window.clearInterval(timer);
-  }, [loadJobs]);
+  }, [loadJobs, previewJobs]);
 
-  const filteredJobs = useMemo(() => jobs.filter((job) => {
-    if (statusFilter !== 'alle' && job.workflow_status !== statusFilter) return false;
-    const q = query.trim().toLocaleLowerCase('nl-BE');
-    return !q || [job.reference_code, job.customer_name, job.city, job.installation_type].some((value) => value?.toLocaleLowerCase('nl-BE').includes(q));
-  }), [jobs, query, statusFilter]);
+  const filteredJobs = useMemo(() => {
+    const base = jobs.filter((job) => {
+      if (statusFilter !== 'alle' && job.workflow_status !== statusFilter) return false;
+      const q = query.trim().toLocaleLowerCase('nl-BE');
+      return (
+        !q ||
+        [job.reference_code, job.customer_name, job.city, job.description, job.proposed_team_name || ''].some((value) =>
+          value?.toLocaleLowerCase('nl-BE').includes(q),
+        )
+      );
+    });
+    return [...base].sort((a, b) => {
+      if (sortBy === 'reference') return a.reference_code.localeCompare(b.reference_code);
+      if (sortBy === 'customer') return a.customer_name.localeCompare(b.customer_name);
+      return (b.updated_at || '').localeCompare(a.updated_at || '');
+    });
+  }, [jobs, query, sortBy, statusFilter]);
 
   const requestTransition = async (job: WorkflowJob, toStatus: WorkflowStatus) => {
+    if (previewJobs) {
+      setError('Voorbeeldmodus is alleen-lezen voor statusovergangen.');
+      return;
+    }
     setTransitioning(job.id);
     setError('');
     try {
-      const response = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/workflow`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ company_id: companyId, to_status: toStatus, expected_version: job.workflow_version }),
+      await api.transitionJobWorkflow(job.id, {
+        company_id: companyId,
+        to_status: toStatus,
+        expected_version: job.workflow_version,
       });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Statusovergang geweigerd (${response.status})`);
       await loadJobs(true);
       await onWorkflowChanged(job.id);
     } catch (err) {
@@ -122,6 +162,10 @@ export const PlanningWorkflowView: React.FC<PlanningWorkflowViewProps> = ({ comp
   };
 
   const startAdvice = async (job: WorkflowJob) => {
+    if (previewJobs) {
+      onOpenLive(job.id);
+      return;
+    }
     setTransitioning(job.id);
     setError('');
     try {
@@ -135,24 +179,34 @@ export const PlanningWorkflowView: React.FC<PlanningWorkflowViewProps> = ({ comp
   };
 
   const submitDecision = async (job: WorkflowJob, decision: 'approve' | 'reject' | 'return' | 'adjust') => {
-    if (!job.latest_advice_id) { setError('Er is geen opgeslagen planningsadvies om te beoordelen.'); return; }
+    if (previewJobs) {
+      setError('Voorbeeldmodus is alleen-lezen voor adviesbeslissingen.');
+      return;
+    }
+    if (!job.latest_advice_id) {
+      setError('Er is geen opgeslagen planningsadvies om te beoordelen.');
+      return;
+    }
     setTransitioning(job.id);
     setError('');
     try {
-      const response = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/planning-advice/${encodeURIComponent(job.latest_advice_id)}/decision`, {
-        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          company_id: companyId,
-          decision,
-          expected_version: job.workflow_version,
-          notes: decisionNotes.trim() || undefined,
-          ...(decision === 'adjust' ? { adjustments: { duration_minutes: Number(adjustedDuration) } } : {}),
-        }),
+      const payload = await api.submitPlanningAdviceDecision(job.id, job.latest_advice_id, {
+        company_id: companyId,
+        decision,
+        expected_version: job.workflow_version,
+        notes: decisionNotes.trim() || undefined,
+        ...(decision === 'adjust' ? { adjustments: { duration_minutes: Number(adjustedDuration) } } : {}),
       });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Beoordeling geweigerd (${response.status})`);
       if (decision === 'approve' && typeof payload.booking_url === 'string') {
-        setBookingLinks((previous) => ({ ...previous, [job.id]: { url: payload.booking_url, expiresAt: payload.expires_at } }));
+        setBookingLinks((previous) => ({
+          ...previous,
+          [job.id]: {
+            url: payload.booking_url!,
+            expiresAt: payload.expires_at || undefined,
+            invitationStatus: payload.invitation_status,
+            invitationError: payload.invitation_error,
+          },
+        }));
       }
       setDecisionJob(null);
       setDecisionNotes('');
@@ -172,115 +226,516 @@ export const PlanningWorkflowView: React.FC<PlanningWorkflowViewProps> = ({ comp
     try {
       await navigator.clipboard.writeText(link);
       setCopiedJobId(jobId);
-      window.setTimeout(() => setCopiedJobId((current) => current === jobId ? null : current), 2000);
+      window.setTimeout(() => setCopiedJobId((current) => (current === jobId ? null : current)), 2000);
     } catch {
       setError('Kopiëren is niet beschikbaar. Open de link en kopieer deze handmatig.');
     }
   };
 
   return (
-    <div className="space-y-5">
-      <header className="flex flex-wrap items-end justify-between gap-3">
+    <div
+      className={`space-y-5 ${
+        isFullscreen
+          ? 'fixed inset-0 z-50 bg-[#F4F6FB] dark:bg-[#080B14] p-5 overflow-y-auto og-scrollbar'
+          : ''
+      }`}
+    >
+      {/* Header */}
+      <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#16856D] dark:text-[#36D9AE]">Werkbonproces</p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight">Planning Workflow</h1>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">Eén kaart per werkbon. Status en aantallen komen uit de tenantgebonden workflow-API.</p>
+          <p className="text-[11px] font-mono font-semibold uppercase tracking-[0.16em] text-[#0EA57A] dark:text-[#54E1B5]">
+            Werkbonproces · 5 fasen
+          </p>
+          <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-[#F3F5FF]">
+            Planning Workflow
+          </h1>
+          <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-[#A7B0C5]">
+            Eén werkbonkaart per opdracht met versiegecontroleerde overgangen, adviesbeoordeling en klantboekingslink.
+          </p>
         </div>
-        <button type="button" onClick={() => void loadJobs(true)} disabled={refreshing} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-[#111C30] dark:hover:bg-slate-800">
-          <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} /> Vernieuwen
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] p-1">
+            <button
+              type="button"
+              onClick={() => setViewMode('board')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                viewMode === 'board'
+                  ? 'bg-[#0EA57A]/15 dark:bg-[#54E1B5]/15 text-[#0B7A5A] dark:text-[#54E1B5]'
+                  : 'text-slate-500 dark:text-[#A7B0C5]'
+              }`}
+            >
+              <Columns3 className="w-3.5 h-3.5" />
+              Bord
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                viewMode === 'table'
+                  ? 'bg-[#0EA57A]/15 dark:bg-[#54E1B5]/15 text-[#0B7A5A] dark:text-[#54E1B5]'
+                  : 'text-slate-500 dark:text-[#A7B0C5]'
+              }`}
+            >
+              <Table2 className="w-3.5 h-3.5" />
+              Tabel
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void loadJobs(true)}
+            disabled={refreshing}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-[#F3F5FF] hover:border-[#54E1B5]/40 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            Vernieuwen
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsFullscreen((v) => !v)}
+            title={isFullscreen ? 'Volledig scherm sluiten' : 'Volledig scherm'}
+            className="p-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] text-slate-600 dark:text-[#A7B0C5]"
+          >
+            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          </button>
+        </div>
       </header>
 
-      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-[#111C30]">
+      {/* Filter Toolbar */}
+      <BentoCard className="p-3.5 flex flex-wrap items-center gap-3">
         <label className="relative min-w-[220px] flex-1">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Zoek werkbon, klant of plaats" className="w-full rounded-lg border border-slate-200 bg-transparent py-2 pl-9 pr-3 text-sm outline-none focus:border-[#36D9AE] dark:border-slate-700" />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Zoek werkbon, klant, gemeente of ploeg..."
+            className="w-full rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#151927] py-2 pl-9 pr-3 text-xs text-slate-900 dark:text-[#F3F5FF] outline-none focus:border-[#54E1B5]"
+          />
         </label>
-        <label className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
-          <Filter className="h-4 w-4" />
-          <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as WorkflowStatus | 'alle')} className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm text-slate-800 outline-none dark:border-slate-700 dark:bg-[#0B1220] dark:text-slate-100">
-            <option value="alle">Alle statussen</option>
-            {COLUMNS.map((column) => <option key={column.id} value={column.id}>{column.label}</option>)}
+        <label className="flex items-center gap-2 text-xs text-slate-500 dark:text-[#A7B0C5]">
+          <Filter className="h-3.5 w-3.5" />
+          <select
+            value={statusFilter}
+            onChange={(event) => setStatusFilter(event.target.value as WorkflowStatus | 'alle')}
+            className="rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] px-2.5 py-2 text-xs text-slate-800 dark:text-[#F3F5FF] outline-none"
+          >
+            <option value="alle">Alle fasen ({jobs.length})</option>
+            {COLUMNS.map((column) => (
+              <option key={column.id} value={column.id}>
+                {column.label}
+              </option>
+            ))}
           </select>
         </label>
-        <span className="text-xs tabular-nums text-slate-500">{filteredJobs.length} werkbonnen</span>
-      </div>
+        <select
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as any)}
+          aria-label="Sortering"
+          className="rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] px-2.5 py-2 text-xs text-slate-800 dark:text-[#F3F5FF]"
+        >
+          <option value="updated">Laatst bijgewerkt</option>
+          <option value="reference">Referentiecode</option>
+          <option value="customer">Klantnaam</option>
+        </select>
+        <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-[#758096]">
+          {filteredJobs.length} werkbon(nen)
+        </span>
+      </BentoCard>
 
-      {error && <div role="alert" className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200"><AlertCircle className="h-4 w-4 shrink-0" />{error}</div>}
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-[#F46B6B]/30 dark:bg-[#F46B6B]/10 dark:text-[#F3F5FF]"
+        >
+          <AlertCircle className="h-4 w-4 text-rose-500 dark:text-[#F46B6B] shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
 
-      {loading ? <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-[#111C30]">Workflow laden…</div> : (
-        <div className="grid min-h-[60vh] grid-cols-1 gap-3 xl:grid-cols-5">
-          {COLUMNS.map((column, index) => {
+      {loading ? (
+        <BentoCard className="p-10 text-center text-xs text-slate-500 dark:text-[#A7B0C5]">
+          Workflow laden...
+        </BentoCard>
+      ) : viewMode === 'table' ? (
+        <BentoCard className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#151927]/70 text-slate-500 dark:text-[#A7B0C5]">
+              <tr>
+                <th className="px-4 py-3 font-semibold">Referentie</th>
+                <th className="px-4 py-3 font-semibold">Klant & Locatie</th>
+                <th className="px-4 py-3 font-semibold">Fase</th>
+                <th className="px-4 py-3 font-semibold">BU / Duur</th>
+                <th className="px-4 py-3 font-semibold">Ploeg / Advies</th>
+                <th className="px-4 py-3 font-semibold text-right">Acties</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-white/6">
+              {filteredJobs.map((job) => (
+                <tr key={job.id} className="hover:bg-slate-50/60 dark:hover:bg-white/[0.02]">
+                  <td className="px-4 py-3 font-mono font-bold">
+                    <button
+                      type="button"
+                      onClick={() => onOpenJob(job.id)}
+                      className="text-[#0EA57A] dark:text-[#54E1B5] hover:underline"
+                    >
+                      {job.reference_code}
+                    </button>
+                  </td>
+                  <td className="px-4 py-3">
+                    <div className="font-semibold text-slate-900 dark:text-[#F3F5FF]">{job.customer_name}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#758096]">{job.city || '—'}</div>
+                  </td>
+                  <td className="px-4 py-3">
+                    <StatusIndicator
+                      label={STATUS_LABELS[job.workflow_status]}
+                      tone={COLUMNS.find((c) => c.id === job.workflow_status)?.tone || 'neutral'}
+                      compact
+                    />
+                  </td>
+                  <td className="px-4 py-3 font-mono tabular-nums text-slate-600 dark:text-[#A7B0C5]">
+                    {job.indoor_unit_count ?? '—'} BU · {fmtDuration(job.estimated_duration_minutes)}
+                  </td>
+                  <td className="px-4 py-3 text-slate-600 dark:text-[#A7B0C5]">
+                    <div>{job.proposed_team_name || 'Nog te bepalen'}</div>
+                    {job.latest_advice_status && (
+                      <div className="text-[10px] font-mono text-slate-400">Advies: {job.latest_advice_status}</div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => setJourneyJob(job)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 text-[11px] font-semibold hover:border-[#54E1B5]"
+                    >
+                      Klantreis
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenLive(job.id)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0EA57A]/15 dark:bg-[#54E1B5]/15 text-[#0B7A5A] dark:text-[#54E1B5] text-[11px] font-semibold"
+                    >
+                      Live Flow
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </BentoCard>
+      ) : (
+        <div className="grid min-h-[62vh] grid-cols-1 gap-3.5 xl:grid-cols-5">
+          {COLUMNS.map((column) => {
             const columnJobs = filteredJobs.filter((job) => job.workflow_status === column.id);
-            return <section key={column.id} aria-label={column.label} className="flex min-w-0 flex-col rounded-xl border border-slate-200/80 bg-slate-100/70 p-2.5 dark:border-slate-800 dark:bg-[#0D1627]">
-              <div className="mb-2 flex items-start justify-between gap-2 px-1 py-1">
-                <div><h2 className="text-sm font-bold">{column.label}</h2><p className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">{column.hint}</p></div>
-                <span className="min-w-7 rounded-full bg-white px-2 py-1 text-center text-xs font-semibold tabular-nums text-slate-600 dark:bg-[#17283E] dark:text-slate-200">{columnJobs.length}</span>
-              </div>
-              <div className="space-y-2 overflow-y-auto pb-2">
-                {columnJobs.map((job) => {
-              const nextStatus: WorkflowStatus | null = job.workflow_status === 'nieuw_binnengekomen'
-                ? 'in_voorbereiding'
-                : job.workflow_status === 'in_voorbereiding'
-                  ? 'ai_planner'
-                  : job.workflow_status === 'in_afwachting'
-                    ? 'in_voorbereiding'
-                    : null;
-              const nextLabel = nextStatus ? STATUS_LABELS[nextStatus] : null;
-                  const pending = transitioning === job.id;
-                  return <article key={job.id} className="rounded-lg border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-700/80 dark:bg-[#111C30]">
-                    <div className="flex items-start justify-between gap-2">
-                      <button type="button" onClick={() => onOpenJob(job.id)} className="text-left text-sm font-bold text-[#17283E] hover:underline dark:text-[#F0F5F9]">{job.reference_code || 'Werkbon'}</button>
-                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#17283E] dark:text-slate-200">{STATUS_LABELS[job.workflow_status]}</span>
+            return (
+              <section
+                key={column.id}
+                aria-label={column.label}
+                className="flex min-w-0 flex-col rounded-2xl border border-slate-200/80 dark:border-white/8 bg-slate-100/65 dark:bg-[#0E111C]/90 p-3"
+              >
+                <div className="mb-3 flex items-start justify-between gap-2 px-1">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-display text-xs font-bold text-slate-900 dark:text-[#F3F5FF]">
+                        {column.label}
+                      </h2>
                     </div>
-                    <p className="mt-1 truncate text-sm font-medium">{job.customer_name || 'Klant niet opgegeven'}</p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">{job.city || 'Plaats onbekend'} · {job.installation_type || job.products?.map((product) => product.name).filter(Boolean).join(', ') || 'Installatietype onbekend'}</p>
-                    <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-                      <div><span className="block text-slate-400">Binnenunits</span>{job.indoor_unit_count ?? 'Onbekend'}</div>
-                      <div><span className="block text-slate-400">Geschatte duur</span>{fmtDuration(job.estimated_duration_minutes)}</div>
-                      <div><span className="block text-slate-400">Voorgestelde ploeg</span>{job.proposed_team_name || 'Nog niet bepaald'}</div>
-                      <div><span className="block text-slate-400">Volgende actie</span>{job.next_action || 'Details openen'}</div>
-                    </div>
-                    {(job.missing_information?.length ?? 0) > 0 && <p className="mt-2 rounded-md bg-amber-50 px-2 py-1.5 text-[11px] text-amber-900 dark:bg-amber-950/40 dark:text-amber-100">Ontbreekt: {job.missing_information?.join(', ')}</p>}
-                    {job.latest_advice_status && <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">Advies: {job.latest_advice_status}</p>}
-                    <div className="mt-3 flex flex-wrap gap-1.5">
-                      {job.workflow_status === 'ai_planner' && <button type="button" onClick={() => onOpenLive(job.id)} className="inline-flex items-center gap-1 rounded-md bg-[#17283E] px-2.5 py-1.5 text-[11px] font-semibold text-[#36D9AE]">Bekijk Live Flow <ArrowRight className="h-3 w-3" /></button>}
-                      {job.workflow_status === 'ai_planner' && !job.latest_advice_id && <button type="button" disabled={pending} onClick={() => void startAdvice(job)} className="inline-flex items-center gap-1 rounded-md bg-[#17283E] px-2.5 py-1.5 text-[11px] font-semibold text-[#36D9AE] disabled:opacity-50"><ArrowRight className="h-3 w-3" />{pending ? 'Analyse wordt uitgevoerd…' : 'Analyse starten'}</button>}
-                      {job.workflow_status === 'ai_planner' && job.latest_advice_id && <button type="button" disabled={pending} onClick={() => { setDecisionJob(decisionJob === job.id ? null : job.id); setDecisionNotes(''); setAdjustedDuration(String(job.estimated_duration_minutes ?? '')); }} className="rounded-md border border-[#36D9AE]/60 px-2.5 py-1.5 text-[11px] font-semibold text-[#087A64] hover:bg-emerald-50 disabled:opacity-50 dark:text-[#36D9AE] dark:hover:bg-emerald-950/20">Beoordeel advies</button>}
-                      {nextStatus && <button type="button" disabled={pending} onClick={() => void requestTransition(job, nextStatus)} className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold hover:border-[#36D9AE] disabled:opacity-50 dark:border-slate-700">
-                        {pending ? <Clock3 className="h-3 w-3 animate-pulse" /> : <ArrowRight className="h-3 w-3" />}
-                        {pending ? 'Opslaan…' : job.workflow_status === 'in_afwachting' ? 'Link intrekken en terugsturen' : `Naar ${nextLabel}`}
-                      </button>}
-                      <button type="button" onClick={() => onOpenJob(job.id)} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"><CheckCircle2 className="h-3 w-3" /> Dossier</button>
-                    </div>
-                    {decisionJob === job.id && <div className="mt-3 space-y-2 rounded-lg border border-[#36D9AE]/40 bg-emerald-50/60 p-2.5 dark:bg-emerald-950/20">
-                      <label className="block text-[11px] font-semibold">Aangepaste duur (minuten)
-                        <input type="number" min={60} max={1440} step={15} value={adjustedDuration} onChange={(event) => setAdjustedDuration(event.target.value)} className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs outline-none focus:border-[#36D9AE] dark:border-slate-700 dark:bg-[#0B1220]" />
-                      </label>
-                      <label className="block text-[11px] font-semibold">Beoordelingsnotitie <span className="font-normal text-slate-500">(optioneel)</span>
-                        <textarea value={decisionNotes} onChange={(event) => setDecisionNotes(event.target.value)} rows={2} maxLength={1000} className="mt-1 w-full resize-y rounded-md border border-slate-200 bg-white p-2 text-xs font-normal outline-none focus:border-[#36D9AE] dark:border-slate-700 dark:bg-[#0B1220]" placeholder="Onderbouwing of aanpassing die moet worden opgevolgd" />
-                      </label>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button type="button" disabled={pending} onClick={() => void submitDecision(job, 'approve')} className="rounded-md bg-[#087A64] px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50">Goedkeuren en boekingslink maken</button>
-                        <button type="button" disabled={pending || !Number.isInteger(Number(adjustedDuration)) || Number(adjustedDuration) < 60 || Number(adjustedDuration) > 1440} onClick={() => void submitDecision(job, 'adjust')} className="rounded-md border border-amber-300 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 disabled:opacity-50 dark:border-amber-800 dark:text-amber-100">Duur aanpassen</button>
-                        <button type="button" disabled={pending} onClick={() => void submitDecision(job, 'reject')} className="rounded-md border border-rose-300 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:text-rose-200">Afwijzen</button>
-                        <button type="button" disabled={pending} onClick={() => void submitDecision(job, 'return')} className="rounded-md border border-slate-300 px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50 dark:border-slate-700">Terug naar voorbereiding</button>
-                      </div>
-                    </div>}
-                    {bookingLinks[job.id] && <div className="mt-3 rounded-lg border border-emerald-300 bg-emerald-50 p-2.5 text-xs text-emerald-950 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-100">
-                      <p className="font-semibold">Beveiligde boekingslink aangemaakt</p>
-                      <p className="mt-0.5 break-all font-mono text-[10px]">{bookingLinks[job.id].url}</p>
-                      {bookingLinks[job.id].expiresAt && <p className="mt-1 text-[10px]">Geldig tot {new Intl.DateTimeFormat('nl-BE', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Brussels' }).format(new Date(bookingLinks[job.id].expiresAt!))}</p>}
-                      <div className="mt-2 flex gap-2"><button type="button" onClick={() => void copyBookingLink(job.id)} className="rounded-md bg-emerald-800 px-2.5 py-1.5 text-[11px] font-semibold text-white dark:bg-emerald-700">{copiedJobId === job.id ? 'Gekopieerd' : 'Link kopiëren'}</button><a href={bookingLinks[job.id].url} target="_blank" rel="noreferrer" className="rounded-md border border-emerald-700/30 px-2.5 py-1.5 text-[11px] font-semibold">Boekingspagina openen</a></div>
-                    </div>}
-                  </article>;
-                })}
-                {columnJobs.length === 0 && <p className="rounded-lg border border-dashed border-slate-300 px-3 py-6 text-center text-xs text-slate-400 dark:border-slate-700">Geen werkbonnen</p>}
-              </div>
-            </section>;
+                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-[#758096]">{column.hint}</p>
+                  </div>
+                  <span className="min-w-7 rounded-lg bg-white dark:bg-[#151927] border border-slate-200 dark:border-white/10 px-2 py-0.5 text-center font-mono text-xs font-bold tabular-nums text-slate-700 dark:text-[#F3F5FF]">
+                    {columnJobs.length}
+                  </span>
+                </div>
+
+                <div className="space-y-2.5 overflow-y-auto og-scrollbar pb-2">
+                  {columnJobs.map((job) => {
+                    const nextStatus: WorkflowStatus | null =
+                      job.workflow_status === 'nieuw_binnengekomen'
+                        ? 'in_voorbereiding'
+                        : job.workflow_status === 'in_voorbereiding'
+                          ? 'ai_planner'
+                          : job.workflow_status === 'in_afwachting'
+                            ? 'in_voorbereiding'
+                            : null;
+                    const nextLabel = nextStatus ? STATUS_LABELS[nextStatus] : null;
+                    const pending = transitioning === job.id;
+
+                    return (
+                      <article
+                        key={job.id}
+                        className="rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white dark:bg-[#151927] p-3.5 shadow-xs space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onOpenJob(job.id)}
+                            className="text-left font-mono text-xs font-bold text-[#0EA57A] dark:text-[#54E1B5] hover:underline"
+                          >
+                            {job.reference_code || 'Werkbon'}
+                          </button>
+                          <StatusIndicator label={STATUS_LABELS[job.workflow_status]} tone={column.tone} compact />
+                        </div>
+
+                        <div>
+                          <p className="truncate text-sm font-semibold text-slate-900 dark:text-[#F3F5FF]">
+                            {job.customer_name || 'Klant niet opgegeven'}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-[#A7B0C5] truncate mt-0.5">
+                            {job.city || 'Plaats onbekend'} ·{' '}
+                            {job.products?.map((p) => p.name).filter(Boolean).join(', ') || 'Airco-installatie'}
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-[#A7B0C5] rounded-xl bg-slate-50 dark:bg-[#0E111C] p-2.5 border border-slate-100 dark:border-white/6">
+                          <div>
+                            <span className="block text-[10px] text-slate-400 dark:text-[#758096]">Binnenunits</span>
+                            <span className="font-mono font-semibold text-slate-900 dark:text-[#F3F5FF]">
+                              {job.indoor_unit_count ?? 'Onbekend'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] text-slate-400 dark:text-[#758096]">Geschatte duur</span>
+                            <span className="font-mono font-semibold text-slate-900 dark:text-[#F3F5FF]">
+                              {fmtDuration(job.estimated_duration_minutes)}
+                            </span>
+                          </div>
+                          <div className="col-span-2">
+                            <span className="block text-[10px] text-slate-400 dark:text-[#758096]">
+                              Voorgestelde ploeg
+                            </span>
+                            <span className="font-medium text-slate-800 dark:text-[#F3F5FF]">
+                              {job.proposed_team_name || 'Nog niet bepaald'}
+                            </span>
+                          </div>
+                        </div>
+
+                        {(job.missing_information?.length ?? 0) > 0 && (
+                          <p className="rounded-xl border border-amber-300/60 dark:border-[#F5B942]/30 bg-amber-50/80 dark:bg-[#F5B942]/10 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-[#F5B942]">
+                            Ontbreekt: {job.missing_information?.join(', ')}
+                          </p>
+                        )}
+
+                        {job.latest_advice_status && (
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-[#A7B0C5]">
+                            <span>Adviesstatus: <strong className="text-slate-800 dark:text-[#F3F5FF]">{job.latest_advice_status}</strong></span>
+                            <span className="font-mono text-[10px]">v{job.workflow_version}</span>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {job.workflow_status === 'ai_planner' && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenLive(job.id)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#0E111C] dark:bg-[#54E1B5]/15 border border-[#54E1B5]/35 px-2.5 py-1.5 text-[11px] font-semibold text-[#54E1B5]"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              Live Flow
+                            </button>
+                          )}
+                          {job.workflow_status === 'ai_planner' && !job.latest_advice_id && (
+                            <button
+                              type="button"
+                              disabled={pending}
+                              onClick={() => void startAdvice(job)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#0EA57A] dark:bg-[#54E1B5] px-2.5 py-1.5 text-[11px] font-bold text-[#080B14] disabled:opacity-50"
+                            >
+                              <ArrowRight className="h-3 w-3" />
+                              {pending ? 'Analyse loopt...' : 'Analyse starten'}
+                            </button>
+                          )}
+                          {job.workflow_status === 'ai_planner' && job.latest_advice_id && (
+                            <button
+                              type="button"
+                              disabled={pending}
+                              onClick={() => {
+                                setDecisionJob(decisionJob === job.id ? null : job.id);
+                                setDecisionNotes('');
+                                setAdjustedDuration(String(job.estimated_duration_minutes ?? ''));
+                              }}
+                              className="rounded-lg border border-[#0EA57A]/50 dark:border-[#54E1B5]/50 bg-[#0EA57A]/10 dark:bg-[#54E1B5]/10 px-2.5 py-1.5 text-[11px] font-semibold text-[#0B7A5A] dark:text-[#54E1B5] disabled:opacity-50"
+                            >
+                              Beoordeel advies
+                            </button>
+                          )}
+                          {nextStatus && (
+                            <button
+                              type="button"
+                              disabled={pending}
+                              onClick={() => void requestTransition(job, nextStatus)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-[#F3F5FF] hover:border-[#54E1B5]/50 disabled:opacity-50"
+                            >
+                              {pending ? <Clock3 className="h-3 w-3 animate-pulse" /> : <ArrowRight className="h-3 w-3" />}
+                              {pending
+                                ? 'Opslaan...'
+                                : job.workflow_status === 'in_afwachting'
+                                  ? 'Link intrekken'
+                                  : `Naar ${nextLabel}`}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setJourneyJob(job)}
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium text-slate-500 dark:text-[#A7B0C5] hover:bg-slate-100 dark:hover:bg-white/6"
+                          >
+                            <GitCommitHorizontal className="h-3 w-3" />
+                            Klantreis
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenJob(job.id)}
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium text-slate-500 dark:text-[#A7B0C5] hover:bg-slate-100 dark:hover:bg-white/6"
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                            Dossier
+                          </button>
+                        </div>
+
+                        {decisionJob === job.id && (
+                          <div className="mt-2 space-y-2.5 rounded-xl border border-[#0EA57A]/40 dark:border-[#54E1B5]/40 bg-emerald-50/70 dark:bg-[#0E111C] p-3">
+                            <div className="text-[11px] font-bold text-slate-900 dark:text-[#F3F5FF]">
+                              Menselijke goedkeuring vereist
+                            </div>
+                            <label className="block text-[11px] font-semibold text-slate-700 dark:text-[#A7B0C5]">
+                              Aangepaste duur (minuten, 60–1440)
+                              <input
+                                type="number"
+                                min={60}
+                                max={1440}
+                                step={15}
+                                value={adjustedDuration}
+                                onChange={(event) => setAdjustedDuration(event.target.value)}
+                                className="mt-1 w-full rounded-lg border border-slate-200 dark:border-white/12 bg-white dark:bg-[#151927] px-2.5 py-1.5 text-xs outline-none focus:border-[#54E1B5]"
+                              />
+                            </label>
+                            <label className="block text-[11px] font-semibold text-slate-700 dark:text-[#A7B0C5]">
+                              Beoordelingsnotitie <span className="font-normal opacity-75">(optioneel)</span>
+                              <textarea
+                                value={decisionNotes}
+                                onChange={(event) => setDecisionNotes(event.target.value)}
+                                rows={2}
+                                maxLength={1000}
+                                className="mt-1 w-full resize-y rounded-lg border border-slate-200 dark:border-white/12 bg-white dark:bg-[#151927] p-2 text-xs font-normal outline-none focus:border-[#54E1B5]"
+                                placeholder="Onderbouwing of opmerking voor planner..."
+                              />
+                            </label>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                disabled={pending}
+                                onClick={() => void submitDecision(job, 'approve')}
+                                className="rounded-lg bg-[#0EA57A] dark:bg-[#54E1B5] px-2.5 py-1.5 text-[11px] font-bold text-[#080B14] disabled:opacity-50"
+                              >
+                                Goedkeuren & boekingslink maken
+                              </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  pending ||
+                                  !Number.isInteger(Number(adjustedDuration)) ||
+                                  Number(adjustedDuration) < 60 ||
+                                  Number(adjustedDuration) > 1440
+                                }
+                                onClick={() => void submitDecision(job, 'adjust')}
+                                className="rounded-lg border border-amber-400/60 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 dark:text-[#F5B942] disabled:opacity-50"
+                              >
+                                Duur aanpassen
+                              </button>
+                              <button
+                                type="button"
+                                disabled={pending}
+                                onClick={() => void submitDecision(job, 'reject')}
+                                className="rounded-lg border border-rose-400/60 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 dark:text-[#F46B6B] disabled:opacity-50"
+                              >
+                                Afwijzen
+                              </button>
+                              <button
+                                type="button"
+                                disabled={pending}
+                                onClick={() => void submitDecision(job, 'return')}
+                                className="rounded-lg border border-slate-300 dark:border-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-[#A7B0C5] disabled:opacity-50"
+                              >
+                                Terug naar voorbereiding
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {bookingLinks[job.id] && (
+                          <div className="mt-2 rounded-xl border border-[#0EA57A]/40 dark:border-[#54E1B5]/40 bg-emerald-50/80 dark:bg-[#54E1B5]/10 p-3 text-xs space-y-1.5">
+                            <p className="font-bold text-emerald-950 dark:text-[#54E1B5]">
+                              Beveiligde klantboekingslink aangemaakt
+                            </p>
+                            <p className="break-all font-mono text-[10px] text-emerald-900 dark:text-[#F3F5FF]">
+                              {bookingLinks[job.id].url}
+                            </p>
+                            {bookingLinks[job.id].expiresAt && (
+                              <p className="text-[10px] text-emerald-800 dark:text-[#A7B0C5]">
+                                Geldig tot {formatDateTimeBE(bookingLinks[job.id].expiresAt!)}
+                              </p>
+                            )}
+                            {bookingLinks[job.id].invitationStatus && (
+                              <p className="text-[10px] text-slate-600 dark:text-[#A7B0C5]">
+                                Uitnodigingsstatus: <strong>{bookingLinks[job.id].invitationStatus}</strong>
+                                {bookingLinks[job.id].invitationError
+                                  ? ` — ${bookingLinks[job.id].invitationError}`
+                                  : ''}
+                              </p>
+                            )}
+                            <div className="flex flex-wrap gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => void copyBookingLink(job.id)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#0EA57A] dark:bg-[#54E1B5] px-2.5 py-1.5 text-[11px] font-bold text-[#080B14]"
+                              >
+                                <Copy className="w-3 h-3" />
+                                {copiedJobId === job.id ? 'Gekopieerd' : 'Link kopiëren'}
+                              </button>
+                              <a
+                                href={bookingLinks[job.id].url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#0EA57A]/40 dark:border-[#54E1B5]/40 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-950 dark:text-[#F3F5FF]"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                Openen
+                              </a>
+                            </div>
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+
+                  {columnJobs.length === 0 && (
+                    <p className="rounded-xl border border-dashed border-slate-300 dark:border-white/12 px-3 py-8 text-center text-xs text-slate-400 dark:text-[#758096]">
+                      Geen werkbonnen in deze fase
+                    </p>
+                  )}
+                </div>
+              </section>
+            );
           })}
         </div>
       )}
+
+      {/* Customer Journey Drawer */}
+      <DetailDrawer
+        open={Boolean(journeyJob)}
+        onClose={() => setJourneyJob(null)}
+        title={journeyJob ? `Klantreis · ${journeyJob.reference_code}` : ''}
+        subtitle={journeyJob ? `${journeyJob.customer_name} · ${journeyJob.city}` : ''}
+        widthClass="max-w-2xl"
+      >
+        {journeyJob && (
+          <CustomerJourneyTimeline
+            companyId={companyId}
+            jobId={journeyJob.id}
+            workflowJob={journeyJob}
+          />
+        )}
+      </DetailDrawer>
     </div>
   );
 };

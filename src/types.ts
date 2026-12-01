@@ -537,3 +537,76 @@ export interface DashboardSummary {
   };
   recent_activity: ActivityLog[];
 }
+
+export type WorkflowStatus =
+  | 'nieuw_binnengekomen'
+  | 'in_voorbereiding'
+  | 'ai_planner'
+  | 'in_afwachting'
+  | 'ingepland';
+
+export interface WorkflowJob {
+  id: string;
+  company_id: string;
+  reference_code: string;
+  customer_name: string;
+  city: string;
+  description: string;
+  products: { device_id?: string; name: string; quantity: number; unit_type?: string }[];
+  indoor_unit_count: number | null;
+  estimated_duration_minutes: number | null;
+  workflow_status: WorkflowStatus;
+  workflow_version: number;
+  latest_advice_id: string | null;
+  latest_advice_status: string | null;
+  proposed_team_name: string | null;
+  missing_information: string[];
+  next_action: string;
+  updated_at: string;
+}
+
+export interface WorkflowAdviceTeam {
+  team_id: string | null;
+  technician_ids: string[];
+  label: string;
+  warehouse_id: string | null;
+}
+
+export interface WorkflowAdviceDetail {
+  id: string;
+  version: number;
+  status: 'pending' | 'approved' | 'rejected' | 'adjusted';
+  summary: string;
+  duration_minutes: number | null;
+  duration_source?: string;
+  duration_uncertainty?: string;
+  run_status?: PlanningRun['status'];
+  approved_teams: WorkflowAdviceTeam[];
+  approved_team_ids?: string[];
+  assumptions: string[];
+  uncertainty: string[];
+  candidate_rejections: { technician_id: string; reasons: string[] }[];
+  photo_count: number;
+  photo_content_verified: boolean;
+}
+
+export interface WorkflowEventRecord {
+  id: string;
+  timestamp: string;
+  step_id: string;
+  status: WorkflowNodeStatus;
+  message: string;
+  source_type: ResultSourceType;
+  evidence?: Record<string, unknown>;
+}
+
+export interface PlanningAdviceDecisionResult {
+  advice: Partial<WorkflowAdviceDetail> & { id: string; version: number; status: string };
+  run_id?: string;
+  workflow_status: WorkflowStatus;
+  booking_url?: string | null;
+  expires_at?: string | null;
+  invitation_status?: 'not_applicable' | 'simulation' | 'queued' | 'failed';
+  invitation_error?: string | null;
+}
+

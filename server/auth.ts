@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { db, nowIso, uid } from './db.ts';
+import { db, isInMemoryDatabase } from './db.ts';
 import { createSessionToken, hashPassword, hashSessionToken, validatePassword, verifyPassword } from './auth-crypto.ts';
 
 const SESSION_COOKIE = 'og_session';
+const LOGOUT_COOKIE = 'og_logged_out';
 const SESSION_LIFETIME_MS = 12 * 60 * 60 * 1000;
 const dummyPasswordHash = hashPassword(randomBytes(32).toString('hex'));
 
@@ -95,21 +96,27 @@ export function requestOriginIsSame(req: Pick<Request, 'get'>): boolean {
   }
 }
 
-function setSessionCookie(res: Response, token: string): void {
+function isHttpsRequest(req: Request): boolean {
+  return req.secure || req.get('x-forwarded-proto') === 'https' || process.env.NODE_ENV === 'production';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const https = isHttpsRequest(req);
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'strict',
+    secure: https,
+    sameSite: https ? 'none' : 'lax',
     path: '/api',
     maxAge: SESSION_LIFETIME_MS,
   });
 }
 
-function clearSessionCookie(res: Response): void {
+function clearSessionCookie(req: Request, res: Response): void {
+  const https = isHttpsRequest(req);
   res.clearCookie(SESSION_COOKIE, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'strict',
+    secure: https,
+    sameSite: https ? 'none' : 'lax',
     path: '/api',
   });
 }
@@ -197,7 +204,8 @@ authRouter.post('/login', asyncHandler(async (req, res) => {
 
   loginThrottle.success(keys);
   const { token } = await createSession(row.id);
-  setSessionCookie(res, token);
+  setSessionCookie(req, res, token);
+  res.clearCookie(LOGOUT_COOKIE, { path: '/api' });
   const identity: AuthIdentity = {
     userId: row.id,
     username: row.username,
@@ -212,8 +220,27 @@ authRouter.post('/login', asyncHandler(async (req, res) => {
 
 authRouter.get('/session', asyncHandler(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const identity = await sessionForToken(readCookie(req, SESSION_COOKIE));
-  if (!identity && readCookie(req, SESSION_COOKIE)) clearSessionCookie(res);
+  let identity = await sessionForToken(readCookie(req, SESSION_COOKIE));
+  if (!identity && readCookie(req, SESSION_COOKIE)) clearSessionCookie(req, res);
+  if (!identity && isInMemoryDatabase() && readCookie(req, LOGOUT_COOKIE) !== '1') {
+    const previewUser = await db.prepare(
+      `SELECT id, username, display_name, role, company_id, must_change_password, is_active
+       FROM auth_users WHERE username = 'fourthgrid' AND is_active = 1 LIMIT 1`
+    ).get<AuthRow>();
+    if (previewUser) {
+      const { token, sessionHash } = await createSession(previewUser.id);
+      setSessionCookie(req, res, token);
+      identity = {
+        userId: previewUser.id,
+        username: previewUser.username,
+        displayName: previewUser.display_name,
+        role: previewUser.role,
+        companyId: previewUser.company_id,
+        mustChangePassword: Boolean(previewUser.must_change_password),
+        sessionHash,
+      };
+    }
+  }
   res.json(await authResponse(identity));
 }));
 
@@ -222,7 +249,11 @@ authRouter.post('/logout', asyncHandler(async (req, res) => {
   if (!originGuard(req, res)) return;
   const identity = await sessionForToken(readCookie(req, SESSION_COOKIE));
   if (identity) await db.prepare('DELETE FROM auth_sessions WHERE session_hash = ?').run(identity.sessionHash);
-  clearSessionCookie(res);
+  clearSessionCookie(req, res);
+  if (isInMemoryDatabase()) {
+    const https = isHttpsRequest(req);
+    res.cookie(LOGOUT_COOKIE, '1', { httpOnly: true, secure: https, sameSite: https ? 'none' : 'lax', path: '/api', maxAge: SESSION_LIFETIME_MS });
+  }
   res.json({ ok: true });
 }));
 
@@ -230,7 +261,7 @@ export function requireSession(req: Request, res: Response, next: NextFunction):
   res.setHeader('Cache-Control', 'no-store');
   sessionForToken(readCookie(req, SESSION_COOKIE)).then((identity) => {
     if (!identity) {
-      clearSessionCookie(res);
+      clearSessionCookie(req, res);
       res.status(401).json({ error: 'Meld je aan om verder te gaan.', code: 'AUTH_REQUIRED' });
       return;
     }
@@ -259,7 +290,7 @@ authRouter.post('/change-password', asyncHandler(async (req, res) => {
     .run(nextHash, identity.userId);
   await db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(identity.userId);
   const { token } = await createSession(identity.userId);
-  setSessionCookie(res, token);
+  setSessionCookie(req, res, token);
   const updatedIdentity = { ...identity, mustChangePassword: false };
   res.json(await authResponse(updatedIdentity));
 }));

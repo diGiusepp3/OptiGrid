@@ -1,6 +1,7 @@
-﻿import crypto from 'node:crypto';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import mysql, { type ResultSetHeader } from 'mysql2/promise';
 import type { WorkingHoursMap } from '../src/types.ts';
@@ -11,20 +12,35 @@ import {
   technicianCalendarColorAt,
 } from './technician-color.ts';
 
-const pool = mysql.createPool({
-  host: process.env.MYSQL_HOST || '127.0.0.1',
-  port: Number(process.env.MYSQL_PORT || 3306),
-  user: process.env.MYSQL_USER || undefined,
-  password: process.env.MYSQL_PASSWORD || undefined,
-  database: process.env.MYSQL_DATABASE || undefined,
-  waitForConnections: true,
-  connectionLimit: Math.max(1, Number(process.env.MYSQL_CONNECTION_LIMIT || 10)),
-  queueLimit: 0,
-  charset: 'utf8mb4',
-  timezone: 'Z',
-  decimalNumbers: true,
-  enableKeepAlive: true,
-});
+let pool: mysql.Pool | null = null;
+let sqliteDb: DatabaseSync | null = null;
+let usingSqliteFallback = false;
+let sqliteTxChain: Promise<unknown> = Promise.resolve();
+
+function getMysqlPool(): mysql.Pool {
+  if (!pool) {
+    pool = mysql.createPool({
+      host: process.env.MYSQL_HOST || '127.0.0.1',
+      port: Number(process.env.MYSQL_PORT || 3306),
+      user: process.env.MYSQL_USER || undefined,
+      password: process.env.MYSQL_PASSWORD || undefined,
+      database: process.env.MYSQL_DATABASE || undefined,
+      waitForConnections: true,
+      connectionLimit: Math.max(1, Number(process.env.MYSQL_CONNECTION_LIMIT || 10)),
+      queueLimit: 0,
+      charset: 'utf8mb4',
+      timezone: 'Z',
+      decimalNumbers: true,
+      enableKeepAlive: true,
+      connectTimeout: 5000,
+    });
+  }
+  return pool;
+}
+
+export function isInMemoryDatabase(): boolean {
+  return usingSqliteFallback;
+}
 
 type QueryParams = readonly (string | number | boolean | null | Buffer | Date)[];
 export type QueryRunner = {
@@ -94,6 +110,68 @@ function splitSqlStatements(sql: string): string[] {
   return statements;
 }
 
+function translateMysqlSchemaToSqlite(rawSchema: string): string {
+  return rawSchema
+    .replace(/ENGINE=InnoDB\s+DEFAULT\s+CHARSET=utf8mb4/gi, '')
+    .replace(/DATETIME\(3\)/gi, 'TEXT')
+    .replace(/CURRENT_TIMESTAMP\(3\)/gi, 'CURRENT_TIMESTAMP')
+    .replace(/DEFAULT\s+\(('(?:[^']|'')*')\)/gi, 'DEFAULT $1')
+    .replace(/UNIQUE\s+KEY\s+\w+\s*\(/gi, 'UNIQUE (')
+    .replace(/,\s*KEY\s+\w+\s*\([^)]+\)/gi, '');
+}
+
+function translateMysqlQueryToSqlite(sql: string): string {
+  return sql
+    .replace(/\bINSERT\s+IGNORE\s+INTO\b/gi, 'INSERT OR IGNORE INTO')
+    .replace(/\bFOR\s+UPDATE\b/gi, '')
+    .replace(/JSON_UNQUOTE\s*\(/gi, '(')
+    .replace(/JSON_EXTRACT\s*\(/gi, 'json_extract(')
+    .replace(/DATE_FORMAT\s*\(\s*DATE_SUB\s*\(\s*UTC_TIMESTAMP\s*\(\s*3\s*\)\s*,\s*INTERVAL\s+(\d+)\s+MINUTE\s*\)\s*,\s*'%Y-%m-%dT%H:%i:%s\.%fZ'\s*\)/gi, "strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-$1 minutes')")
+    .replace(/DATE_FORMAT\s*\(\s*DATE_ADD\s*\(\s*UTC_TIMESTAMP\s*\(\s*3\s*\)\s*,\s*INTERVAL\s+\?\s+SECOND\s*\)\s*,\s*'%Y-%m-%dT%H:%i:%s\.%fZ'\s*\)/gi, "strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '+' || ? || ' seconds')")
+    .replace(/DATE_FORMAT\s*\(\s*UTC_TIMESTAMP\s*\(\s*3\s*\)\s*,\s*'%Y-%m-%dT%H:%i:%s\.%fZ'\s*\)/gi, "strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')")
+    .replace(/UTC_TIMESTAMP\s*\(\s*3\s*\)/gi, "strftime('%Y-%m-%d %H:%M:%f', 'now')")
+    .replace(/ON\s+DUPLICATE\s+KEY\s+UPDATE([\s\S]*)$/i, (_match, assignments: string) => {
+      const sqliteAssignments = assignments.replace(/\bVALUES\s*\(\s*([a-zA-Z0-9_]+)\s*\)/gi, 'excluded.$1');
+      return `ON CONFLICT(id) DO UPDATE SET${sqliteAssignments}`;
+    });
+}
+
+function normalizeSqliteParams(params: QueryParams): Array<string | number | null | Uint8Array> {
+  return params.map((value) => {
+    if (value === undefined || value === null) return null;
+    if (typeof value === 'boolean') return value ? 1 : 0;
+    if (value instanceof Date) return value.toISOString();
+    if (Buffer.isBuffer(value)) return new Uint8Array(value);
+    return value;
+  });
+}
+
+function createSqliteRunner(instance: DatabaseSync): QueryRunner {
+  return {
+    prepare(sql) {
+      const translated = translateMysqlQueryToSqlite(sql);
+      return {
+        async all<T>(...params: QueryParams): Promise<T[]> {
+          const rows = instance.prepare(translated).all(...normalizeSqliteParams(params)) as Record<string, unknown>[];
+          return rows.map((row) => ({ ...row }) as T);
+        },
+        async get<T>(...params: QueryParams): Promise<T | undefined> {
+          const row = instance.prepare(translated).get(...normalizeSqliteParams(params)) as Record<string, unknown> | undefined;
+          return row ? ({ ...row } as T) : undefined;
+        },
+        async run(...params: QueryParams) {
+          const info = instance.prepare(translated).run(...normalizeSqliteParams(params));
+          const insertId = typeof info.lastInsertRowid === 'bigint' ? Number(info.lastInsertRowid) : (info.lastInsertRowid ?? null);
+          return { changes: Number(info.changes || 0), lastInsertRowid: insertId || null };
+        },
+      };
+    },
+    async exec(sql) {
+      instance.exec(translateMysqlQueryToSqlite(sql));
+    },
+  };
+}
+
 type DriverQuery = (sql: string, values?: QueryParams) => Promise<[unknown, unknown]>;
 
 export function createQueryRunner(execute: DriverQuery, query: DriverQuery = execute): QueryRunner {
@@ -123,16 +201,44 @@ export function createQueryRunner(execute: DriverQuery, query: DriverQuery = exe
   };
 }
 
+function activeRunner(): QueryRunner {
+  if (usingSqliteFallback && sqliteDb) return createSqliteRunner(sqliteDb);
+  const currentPool = getMysqlPool();
+  return createQueryRunner(
+    currentPool.execute.bind(currentPool) as DriverQuery,
+    currentPool.query.bind(currentPool) as DriverQuery
+  );
+}
+
 export const db: QueryRunner & {
   transaction<T>(work: (tx: QueryRunner) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 } = {
-  ...createQueryRunner(
-    pool.execute.bind(pool) as DriverQuery,
-    pool.query.bind(pool) as DriverQuery
-  ),
+  prepare(sql) {
+    return activeRunner().prepare(sql);
+  },
+  exec(sql) {
+    return activeRunner().exec(sql);
+  },
   async transaction<T>(work: (tx: QueryRunner) => Promise<T>): Promise<T> {
-    const connection = await pool.getConnection();
+    if (usingSqliteFallback && sqliteDb) {
+      const instance = sqliteDb;
+      const run = async (): Promise<T> => {
+        instance.exec('BEGIN IMMEDIATE');
+        try {
+          const result = await work(createSqliteRunner(instance));
+          instance.exec('COMMIT');
+          return result;
+        } catch (error) {
+          try { instance.exec('ROLLBACK'); } catch { /* ignore rollback errors if already closed */ }
+          throw error;
+        }
+      };
+      const next = sqliteTxChain.then(run, run);
+      sqliteTxChain = next.catch(() => undefined);
+      return next;
+    }
+    const connection = await getMysqlPool().getConnection();
     try {
       await connection.beginTransaction();
       const result = await work(createQueryRunner(connection.execute.bind(connection) as (sql: string, values?: QueryParams) => Promise<[unknown, unknown]>));
@@ -145,7 +251,16 @@ export const db: QueryRunner & {
       connection.release();
     }
   },
-  close: () => pool.end(),
+  async close() {
+    if (sqliteDb) {
+      sqliteDb.close();
+      sqliteDb = null;
+    }
+    if (pool) {
+      await pool.end();
+      pool = null;
+    }
+  },
 };
 
 export const DEFAULT_WORKING_HOURS: WorkingHoursMap = {
@@ -167,21 +282,40 @@ export function uid(prefix = 'id'): string {
 }
 
 export async function initDatabase(): Promise<void> {
-  if (!process.env.MYSQL_USER || !process.env.MYSQL_DATABASE) {
-    throw new Error('MySQL-configuratie ontbreekt: stel MYSQL_USER en MYSQL_DATABASE in.');
-  }
   const schemaPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'schema.mysql.sql');
-  await db.exec(await fs.readFile(schemaPath, 'utf8'));
-  await ensureWorkflowSchema();
-  await ensureTechnicianCalendarColor();
-  await ensureCompanyColumn('contact_email', "VARCHAR(320) NOT NULL DEFAULT ''");
-  await ensureCompanyColumn('tenant_slug', "VARCHAR(191) NOT NULL DEFAULT ''");
-  await ensureCompanyColumn('access_token_hash', "VARCHAR(128) NOT NULL DEFAULT ''");
-  await ensureCompanyColumn('status', "VARCHAR(64) NOT NULL DEFAULT 'actief'");
-  await ensureJobColumn('whatsapp_consent', 'TINYINT NOT NULL DEFAULT 0');
-  await ensureJobColumn('whatsapp_consent_updated_at', 'LONGTEXT NULL');
-  await ensureJobColumn('whatsapp_consent_updated_by', 'LONGTEXT NULL');
-  await ensureAICostColumnNullable();
+  const rawSchema = await fs.readFile(schemaPath, 'utf8');
+
+  const mysqlConfigured = Boolean(process.env.MYSQL_USER && process.env.MYSQL_DATABASE);
+  if (mysqlConfigured) {
+    try {
+      await getMysqlPool().query('SELECT 1');
+      usingSqliteFallback = false;
+      await db.exec(rawSchema);
+      await ensureWorkflowSchema();
+      await ensureTechnicianCalendarColor();
+      await ensureCompanyColumn('contact_email', "VARCHAR(320) NOT NULL DEFAULT ''");
+      await ensureCompanyColumn('tenant_slug', "VARCHAR(191) NOT NULL DEFAULT ''");
+      await ensureCompanyColumn('access_token_hash', "VARCHAR(128) NOT NULL DEFAULT ''");
+      await ensureCompanyColumn('status', "VARCHAR(64) NOT NULL DEFAULT 'actief'");
+      await ensureJobColumn('whatsapp_consent', 'TINYINT NOT NULL DEFAULT 0');
+      await ensureJobColumn('whatsapp_consent_updated_at', 'LONGTEXT NULL');
+      await ensureJobColumn('whatsapp_consent_updated_by', 'LONGTEXT NULL');
+      await ensureAICostColumnNullable();
+    } catch (err: any) {
+      console.warn(`[OptiGrid] MySQL niet bereikbaar (${err?.message || err}) — in-memory SQLite fallback actief.`);
+      usingSqliteFallback = true;
+    }
+  } else {
+    console.warn('[OptiGrid] MySQL-configuratie ontbreekt — in-memory SQLite fallback actief.');
+    usingSqliteFallback = true;
+  }
+
+  if (usingSqliteFallback) {
+    sqliteDb = new DatabaseSync(':memory:');
+    sqliteDb.exec('PRAGMA foreign_keys = ON');
+    sqliteDb.exec(translateMysqlSchemaToSqlite(rawSchema));
+  }
+
   let favorCool = await db.prepare('SELECT id FROM companies WHERE id = ?').get<{ id: string }>('comp_favorcool');
   if (!favorCool) {
     const companyId = 'comp_favorcool';
@@ -255,16 +389,18 @@ async function ensureBootstrapUsers(): Promise<void> {
   for (const identity of identities) {
     const existing = await db.prepare('SELECT id FROM auth_users WHERE username = ?').get<{ id: string }>(identity.username);
     if (existing) continue;
-    const password = process.env[identity.envKey];
+    const configuredPassword = process.env[identity.envKey];
+    const password = configuredPassword || (usingSqliteFallback ? crypto.randomBytes(18).toString('hex') : undefined);
     const passwordError = validatePassword(password);
     if (passwordError) {
       throw new Error(`${identity.envKey} ontbreekt of voldoet niet aan het wachtwoordbeleid (minstens 14 tekens).`);
     }
     const passwordHash = await hashPassword(password!);
+    const mustChange = usingSqliteFallback && !configuredPassword ? 0 : 1;
     await db.prepare(`
       INSERT INTO auth_users (id, username, display_name, role, company_id, password_hash, must_change_password, is_active)
-      VALUES (?, ?, ?, ?, ?, ?, 1, 1)
-    `).run(uid('user'), identity.username, identity.displayName, identity.role, identity.companyId, passwordHash);
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    `).run(uid('user'), identity.username, identity.displayName, identity.role, identity.companyId, passwordHash, mustChange);
   }
 }
 

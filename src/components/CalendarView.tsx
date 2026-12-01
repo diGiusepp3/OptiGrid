@@ -3,8 +3,11 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  GitCommitHorizontal,
   Maximize2,
   Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Trash2,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -13,6 +16,8 @@ import { Timeline } from 'vis-timeline/standalone';
 import 'vis-timeline/styles/vis-timeline-graph2d.min.css';
 import { formatDateBE, formatDuration, formatTimeBE } from '../lib/format';
 import type { Appointment, Job, Team, Technician, Warehouse } from '../types';
+import { CustomerJourneyTimeline } from './CustomerJourneyTimeline';
+import { Modal } from './ui/OptiGridUI';
 
 type CalendarMode = 'dag' | 'week' | 'maand' | 'jaar' | 'technieker' | 'team';
 
@@ -27,6 +32,7 @@ interface CalendarViewProps {
   onUpdateStatus: (appointmentId: string, status: 'voorstel' | 'gereserveerd' | 'bevestigd') => Promise<void>;
   onDeleteAppointment: (appointmentId: string) => Promise<void>;
   onOpenJobDossier: (jobId: string) => void;
+  companyId?: string;
 }
 
 function toYmd(d: Date): string {
@@ -54,14 +60,24 @@ function getMonday(d: Date): Date {
   return copy;
 }
 
+function getDaypartLabel(startIso: string, endIso: string): 'VM' | 'NM' | 'DAG' | 'FLEX' {
+  const sH = Number(startIso.slice(11, 13));
+  const eH = Number(endIso.slice(11, 13));
+  if (!Number.isFinite(sH) || !Number.isFinite(eH)) return 'FLEX';
+  if (sH <= 9 && eH >= 15) return 'DAG';
+  if (sH < 12 && eH <= 13) return 'VM';
+  if (sH >= 12) return 'NM';
+  return 'FLEX';
+}
+
 const NL_MONTHS = [
   'januari', 'februari', 'maart', 'april', 'mei', 'juni',
   'juli', 'augustus', 'september', 'oktober', 'november', 'december',
 ];
 const NL_DAYS_SHORT = ['ma', 'di', 'wo', 'do', 'vr', 'za', 'zo'];
 const TECHNICIAN_COLOR_PALETTE = [
-  '#22C55E', '#3B82F6', '#F59E0B', '#A855F7', '#EF4444', '#06B6D4',
-  '#F97316', '#14B8A6', '#EC4899', '#84CC16', '#6366F1', '#64748B',
+  '#54E1B5', '#36C9F5', '#8275FF', '#F5B942', '#EF72BD', '#568EFF',
+  '#22C55E', '#F97316', '#14B8A6', '#84CC16', '#6366F1', '#64748B',
 ];
 
 function getTechnicianColor(technician?: Technician): string {
@@ -83,6 +99,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   onUpdateStatus,
   onDeleteAppointment,
   onOpenJobDossier,
+  companyId,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const timelineElRef = useRef<HTMLDivElement | null>(null);
@@ -91,11 +108,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [mode, setMode] = useState<CalendarMode>('technieker');
   const [cursorDate, setCursorDate] = useState<Date>(() => new Date());
   const [warehouseFilter, setWarehouseFilter] = useState<string>('all');
-  const [showUnplanned, setShowUnplanned] = useState<boolean>(true);
+  const [showUnplanned, setShowUnplanned] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [selectedApptId, setSelectedApptId] = useState<string | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [moveFeedback, setMoveFeedback] = useState<{ kind: 'checking' | 'success'; message: string } | null>(null);
+  const [journeyJobId, setJourneyJobId] = useState<string | null>(null);
 
   const filteredAppointments = useMemo(() => {
     return appointments.filter((a) => {
@@ -110,7 +128,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const unplannedJobs = useMemo(
     () => jobs.filter((j) => !j.archived && ['ongepland', 'wacht_op_info', 'uitzondering'].includes(j.planning_status)),
-    [jobs]
+    [jobs],
   );
 
   const navigateStep = (dir: -1 | 1) => {
@@ -149,7 +167,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         const nextTechs = targetTechId ? [targetTechId] : appt.technician_ids;
         const nextStart = `${targetYmd}T${startTime}`;
         const nextEnd = `${targetYmd}T${endTime}`;
-        setMoveFeedback({ kind: 'checking', message: 'Herplanning controleren…' });
+        setMoveFeedback({ kind: 'checking', message: 'Herplanning controleren...' });
         await onMoveAppointment(apptId, nextStart, nextEnd, nextTechs);
         setMoveFeedback({
           kind: 'success',
@@ -158,11 +176,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       } else if (jobId) {
         const job = jobs.find((j) => j.id === jobId);
         if (!job) return;
-        const techIds = targetTechId
-          ? [targetTechId]
-          : technicians[0]
-            ? [technicians[0].id]
-            : [];
+        const techIds = targetTechId ? [targetTechId] : technicians[0] ? [technicians[0].id] : [];
         if (techIds.length === 0) {
           setConflictError('Voeg eerst minstens één technieker toe om een opdracht in te plannen.');
           return;
@@ -194,7 +208,6 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     });
   }, [cursorDate]);
 
-  // Mount & sync Vis Timeline for 'technieker' and 'team' resource scheduling views
   useEffect(() => {
     if (mode !== 'technieker' && mode !== 'team') {
       if (timelineInstanceRef.current) {
@@ -208,7 +221,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     if (!host) return;
 
     const visibleTechs = technicians.filter(
-      (t) => warehouseFilter === 'all' || t.main_warehouse_id === warehouseFilter
+      (t) => warehouseFilter === 'all' || t.main_warehouse_id === warehouseFilter,
     );
 
     const groupsData =
@@ -251,6 +264,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             ? 'og-status-gereserveerd'
             : 'og-status-voorstel';
 
+      const blockCode = getDaypartLabel(appt.start_iso, appt.end_iso);
+      const label = `[${blockCode}] ${appt.title}`;
+
       if (mode === 'technieker') {
         const targetGroups = appt.technician_ids.filter((tid) => groupsData.some((g) => g.id === tid));
         const assignGroup = targetGroups[0];
@@ -258,7 +274,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         itemsArray.push({
           id: appt.id,
           group: assignGroup,
-          content: appt.title,
+          content: label,
           start: new Date(appt.start_iso),
           end: new Date(appt.end_iso),
           className: cls,
@@ -273,7 +289,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         itemsArray.push({
           id: appt.id,
           group: matchingTeam.id,
-          content: appt.title,
+          content: label,
           start: new Date(appt.start_iso),
           end: new Date(appt.end_iso),
           className: cls,
@@ -313,7 +329,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       },
       start: winStart,
       end: winEnd,
-      minHeight: 420,
+      minHeight: 460,
       margin: { item: 8, axis: 6 },
       orientation: 'top',
       groupTemplate: (group: any) => {
@@ -346,7 +362,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         const orig = appointments.find((a) => a.id === apptId);
         const nextTechIds = mode === 'technieker' && item.group ? [String(item.group)] : orig?.technician_ids;
         setConflictError(null);
-        setMoveFeedback({ kind: 'checking', message: 'Herplanning controleren…' });
+        setMoveFeedback({ kind: 'checking', message: 'Herplanning controleren...' });
         onMoveAppointment(apptId, startIso, endIso, nextTechIds)
           .then(() => {
             const dateLabel = formatDateBE(toYmd(new Date(startIso)));
@@ -383,23 +399,28 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const statusClasses = (appt: Appointment) => {
     if (appt.is_simulation) {
-      if (appt.created_by === 'OptiGrid WhatsApp' && appt.status === 'gereserveerd') return 'border-dashed border-sky-500 bg-sky-50/90 dark:bg-sky-950/40 text-sky-950 dark:text-sky-100';
-      if (appt.created_by === 'OptiGrid WhatsApp' && appt.status === 'bevestigd') return 'border-dashed border-emerald-500 bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100';
-      return 'border-dashed border-amber-500 bg-amber-50/90 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100';
+      if (appt.created_by === 'OptiGrid WhatsApp' && appt.status === 'gereserveerd') {
+        return 'border-dashed border-sky-500 bg-sky-50/90 dark:bg-sky-950/40 text-sky-950 dark:text-sky-100';
+      }
+      if (appt.created_by === 'OptiGrid WhatsApp' && appt.status === 'bevestigd') {
+        return 'border-dashed border-emerald-500 bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100';
+      }
+      return 'border-dashed border-[#8275FF] bg-[#8275FF]/10 text-violet-950 dark:text-[#F3F5FF]';
     }
     if (appt.status === 'bevestigd') {
-      return 'border-emerald-500/70 bg-emerald-50/90 dark:bg-[#132C2A] text-emerald-950 dark:text-[#F0F5F9]';
+      return 'border-[#0EA57A]/60 dark:border-[#54E1B5]/50 bg-emerald-50/90 dark:bg-[#54E1B5]/12 text-emerald-950 dark:text-[#F3F5FF]';
     }
     if (appt.status === 'gereserveerd') {
-      return 'border-sky-500/70 bg-sky-50/90 dark:bg-[#13263E] text-sky-950 dark:text-[#F0F5F9]';
+      return 'border-[#0284C7]/60 dark:border-[#36C9F5]/50 bg-sky-50/90 dark:bg-[#36C9F5]/12 text-sky-950 dark:text-[#F3F5FF]';
     }
-    return 'border-amber-400/80 bg-amber-50/80 dark:bg-[#2A2212] text-amber-950 dark:text-amber-100';
+    return 'border-[#D97706]/60 dark:border-[#F5B942]/50 bg-amber-50/85 dark:bg-[#F5B942]/12 text-amber-950 dark:text-[#FEF3C7]';
   };
 
   const renderAppointmentChip = (appt: Appointment) => {
     const assignedTechnicians = appt.technician_ids.map((id) => technicians.find((t) => t.id === id));
     const techNames = assignedTechnicians.map((technician) => technician?.name || 'Technieker').join(', ');
     const primaryColor = getTechnicianColor(assignedTechnicians[0]);
+    const daypart = getDaypartLabel(appt.start_iso, appt.end_iso);
 
     return (
       <div
@@ -409,15 +430,21 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           e.dataTransfer.setData('text/appt-id', appt.id);
         }}
         onClick={() => setSelectedApptId(appt.id)}
-        className={`rounded-lg border border-l-4 p-2 text-xs cursor-grab active:cursor-grabbing transition-all hover:shadow-sm ${statusClasses(appt)}`}
+        className={`rounded-xl border border-l-4 p-2.5 text-xs cursor-grab active:cursor-grabbing transition-all hover:shadow-sm ${statusClasses(appt)}`}
         style={{ borderLeftColor: primaryColor }}
       >
         <div className="flex items-center justify-between gap-1">
           <span className="font-mono text-[10px] font-semibold tabular-nums">
-            {formatTimeBE(appt.start_iso)}–{formatTimeBE(appt.end_iso)}
+            {daypart} · {formatTimeBE(appt.start_iso)}–{formatTimeBE(appt.end_iso)}
           </span>
           <span className="text-[10px] font-semibold uppercase tracking-wide opacity-80">
-            {appt.created_by === 'OptiGrid WhatsApp' ? (appt.status === 'gereserveerd' ? 'Testreservering' : 'Testafspraak') : appt.is_simulation ? 'Simulatie' : appt.status}
+            {appt.created_by === 'OptiGrid WhatsApp'
+              ? appt.status === 'gereserveerd'
+                ? 'Testres.'
+                : 'Testafspr.'
+              : appt.is_simulation
+                ? 'Simulatie'
+                : appt.status}
           </span>
         </div>
         <div className="font-semibold truncate mt-0.5">{appt.title}</div>
@@ -427,33 +454,34 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   };
 
   const selectedAppt = appointments.find((a) => a.id === selectedApptId) || null;
+  const journeyJob = journeyJobId ? jobs.find((j) => j.id === journeyJobId) || null : null;
 
   return (
     <div
       ref={containerRef}
-      className={`flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1220] overflow-hidden ${
-        isFullscreen ? 'fixed inset-0 z-50 rounded-none' : 'h-[calc(100vh-7.5rem)] min-h-[650px]'
+      className={`flex flex-col rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0E111C] overflow-hidden shadow-sm ${
+        isFullscreen ? 'fixed inset-0 z-50 rounded-none' : 'h-[calc(100vh-7rem)] min-h-[680px]'
       }`}
     >
       {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#111C30]">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-200 dark:border-white/10 bg-slate-50/80 dark:bg-[#151927]">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setCursorDate(new Date())}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] text-xs font-semibold text-[#0B1220] dark:text-[#F0F5F9] hover:bg-slate-50"
+            className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#0E111C] text-xs font-semibold text-slate-900 dark:text-[#F3F5FF] hover:border-[#54E1B5]/40"
           >
             Vandaag
           </button>
-          <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220]">
-            <button type="button" onClick={() => navigateStep(-1)} className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-[#0B1220]">
+          <div className="flex items-center rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#0E111C]">
+            <button type="button" onClick={() => navigateStep(-1)} aria-label="Vorige periode" className="p-1.5 text-slate-600 dark:text-[#A7B0C5] hover:text-slate-900 dark:hover:text-white">
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <button type="button" onClick={() => navigateStep(1)} className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-[#0B1220]">
+            <button type="button" onClick={() => navigateStep(1)} aria-label="Volgende periode" className="p-1.5 text-slate-600 dark:text-[#A7B0C5] hover:text-slate-900 dark:hover:text-white">
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
-          <span className="font-display font-bold text-sm text-[#0B1220] dark:text-[#F0F5F9] ml-1 capitalize">
+          <span className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] ml-1 capitalize">
             {mode === 'jaar'
               ? cursorDate.getFullYear()
               : mode === 'week'
@@ -463,7 +491,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         </div>
 
         {/* View switcher */}
-        <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-[#0B1220] border border-slate-200/80 dark:border-slate-800">
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-[#080B14] border border-slate-200/80 dark:border-white/10">
           {([
             ['technieker', 'Technieker (Timeline)'],
             ['team', 'Team'],
@@ -476,10 +504,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               key={id}
               type="button"
               onClick={() => setMode(id)}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                 mode === id
-                  ? 'bg-white dark:bg-[#17283E] text-[#0B1220] dark:text-[#36D9AE] shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-[#0B1220] dark:hover:text-[#F0F5F9]'
+                  ? 'bg-white dark:bg-[#151927] text-[#0B7A5A] dark:text-[#54E1B5] shadow-xs'
+                  : 'text-slate-600 dark:text-[#A7B0C5] hover:text-slate-900 dark:hover:text-[#F3F5FF]'
               }`}
             >
               {label}
@@ -493,12 +521,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             value={warehouseFilter}
             onChange={(e) => setWarehouseFilter(e.target.value)}
             aria-label="Filter op magazijn"
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-2.5 py-1.5 text-xs text-[#0B1220] dark:text-[#F0F5F9]"
+            className="rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#0E111C] px-2.5 py-1.5 text-xs text-slate-900 dark:text-[#F3F5FF]"
           >
             <option value="all">Alle magazijnen</option>
             {warehouses.map((w) => (
               <option key={w.id} value={w.id}>
-                Magazijn {w.name}
+                {w.name}
               </option>
             ))}
           </select>
@@ -506,12 +534,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           <button
             type="button"
             onClick={() => setShowUnplanned((v) => !v)}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
               showUnplanned
-                ? 'border-[#36D9AE] bg-[#36D9AE]/15 text-[#0B1220] dark:text-[#36D9AE]'
-                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                ? 'border-[#0EA57A] dark:border-[#54E1B5] bg-[#0EA57A]/12 dark:bg-[#54E1B5]/12 text-[#0B7A5A] dark:text-[#54E1B5]'
+                : 'border-slate-200 dark:border-white/12 text-slate-600 dark:text-[#A7B0C5]'
             }`}
           >
+            {showUnplanned ? <PanelLeftClose className="w-3.5 h-3.5" /> : <PanelLeftOpen className="w-3.5 h-3.5" />}
             Ongepland ({unplannedJobs.length})
           </button>
 
@@ -519,7 +548,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             type="button"
             onClick={toggleFullscreen}
             title="Volledig scherm"
-            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] text-slate-600 dark:text-slate-300"
+            className="p-2 rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#0E111C] text-slate-600 dark:text-[#A7B0C5]"
           >
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
@@ -528,9 +557,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
       {/* Conflict Alert */}
       {conflictError && (
-        <div className="px-4 py-2.5 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-800 flex items-center justify-between text-xs text-rose-800 dark:text-rose-200">
+        <div className="px-4 py-2.5 bg-rose-50 dark:bg-[#F46B6B]/12 border-b border-rose-200 dark:border-[#F46B6B]/30 flex items-center justify-between text-xs text-rose-800 dark:text-[#F3F5FF]">
           <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-rose-500 dark:text-[#F46B6B] shrink-0" />
             <span>{conflictError}</span>
           </div>
           <button type="button" onClick={() => setConflictError(null)} className="underline font-semibold">
@@ -540,30 +569,34 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       )}
       {moveFeedback && (
         <div
-          role={moveFeedback.kind === 'success' ? 'status' : 'status'}
+          role="status"
           aria-live="polite"
           className={`px-4 py-2.5 border-b flex items-center gap-2 text-xs ${
             moveFeedback.kind === 'checking'
-              ? 'bg-sky-50 dark:bg-sky-950/30 border-sky-200 dark:border-sky-900 text-sky-800 dark:text-sky-200'
-              : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-200'
+              ? 'bg-sky-50 dark:bg-[#36C9F5]/12 border-sky-200 dark:border-[#36C9F5]/30 text-sky-800 dark:text-[#F3F5FF]'
+              : 'bg-emerald-50 dark:bg-[#54E1B5]/12 border-emerald-200 dark:border-[#54E1B5]/30 text-emerald-800 dark:text-[#F3F5FF]'
           }`}
         >
-          {moveFeedback.kind === 'checking' ? <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" /> : <Check className="w-4 h-4" />}
+          {moveFeedback.kind === 'checking' ? (
+            <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" />
+          ) : (
+            <Check className="w-4 h-4 text-[#0EA57A] dark:text-[#54E1B5]" />
+          )}
           <span>{moveFeedback.message}</span>
         </div>
       )}
 
       {/* Main Content */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Unplanned Jobs Drawer */}
+        {/* Collapsible Unplanned Jobs Drawer */}
         {showUnplanned && (
-          <div className="w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#0E1728] flex flex-col">
-            <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-[#0B1220] dark:text-[#F0F5F9]">
+          <div className="w-64 shrink-0 border-r border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#080B14] flex flex-col">
+            <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-white/10 text-xs font-bold text-slate-900 dark:text-[#F3F5FF]">
               Ongeplande opdrachten
             </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
-                Sleep een opdracht naar de tijdlijn of een kalenderdag om manueel in te plannen.
+            <div className="flex-1 overflow-y-auto og-scrollbar p-3 space-y-2">
+              <div className="text-[11px] text-slate-500 dark:text-[#758096] mb-2">
+                Sleep een opdracht naar de tijdlijn of een kalenderdag.
               </div>
               {unplannedJobs.length === 0 ? (
                 <div className="text-xs text-slate-400 py-6 text-center">Geen ongeplande opdrachten.</div>
@@ -573,20 +606,22 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     key={job.id}
                     draggable
                     onDragStart={(e) => e.dataTransfer.setData('text/job-id', job.id)}
-                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-2.5 text-xs cursor-grab active:cursor-grabbing hover:border-[#36D9AE]/70"
+                    className="rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] p-2.5 text-xs cursor-grab active:cursor-grabbing hover:border-[#54E1B5]/50"
                   >
                     <div className="flex items-center justify-between gap-1">
                       <button
                         type="button"
                         onClick={() => onOpenJobDossier(job.id)}
-                        className="font-mono font-semibold text-[11px] text-[#17283E] dark:text-[#36D9AE] hover:underline"
+                        className="font-mono font-bold text-[11px] text-[#0EA57A] dark:text-[#54E1B5] hover:underline"
                       >
                         {job.reference_code}
                       </button>
-                      <span className="text-[10px] text-slate-500">{job.planning_status}</span>
+                      <span className="text-[10px] text-slate-500 dark:text-[#758096]">{job.planning_status}</span>
                     </div>
-                    <div className="font-semibold text-[#0B1220] dark:text-[#F0F5F9] truncate mt-0.5">{job.customer_name}</div>
-                    <div className="text-[11px] text-slate-500 truncate">
+                    <div className="font-semibold text-slate-900 dark:text-[#F3F5FF] truncate mt-0.5">
+                      {job.customer_name}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#A7B0C5] truncate">
                       {job.postal_code} {job.city} · {formatDuration(job.estimated_duration_minutes)}
                     </div>
                   </div>
@@ -597,29 +632,35 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         )}
 
         {/* Calendar Grid / Vis Timeline Area */}
-        <div className="flex-1 min-w-0 overflow-auto p-4">
+        <div className="flex-1 min-w-0 overflow-auto og-scrollbar p-4">
           {(mode === 'technieker' || mode === 'team') && (
             <div className="space-y-3 h-full flex flex-col">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#A7B0C5]">
                 <span>
-                  Sleep een afspraak naar een ander moment of een andere technieker; OptiGrid controleert conflicten. <strong>Vis Timeline</strong> ({mode === 'technieker' ? 'per technieker' : 'per ploeg'}), zoom met muiswiel.
+                  Sleep afspraken om te herplannen; OptiGrid controleert conflicten en capaciteit. <strong>Dagblokken:</strong> VM (voormiddag), NM (namiddag), DAG (volledig), FLEX.
                 </span>
                 <div className="flex items-center gap-3 text-[11px]">
-                  <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-xs bg-[#36D9AE]/60 border border-[#36D9AE]" /> Bevestigd</span>
-                  <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-xs bg-sky-500/40 border border-sky-500" /> Gereserveerd</span>
-                  <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-xs bg-amber-500/40 border border-amber-500" /> Voorstel</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-[#54E1B5]/50 border border-[#54E1B5]" /> Bevestigd
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-[#36C9F5]/40 border border-[#36C9F5]" /> Gereserveerd
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-[#F5B942]/40 border border-[#F5B942]" /> Voorstel
+                  </span>
                 </div>
               </div>
 
               {(mode === 'technieker' && technicians.length === 0) || (mode === 'team' && teams.length === 0) ? (
-                <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 p-10 text-center text-xs text-slate-500">
+                <div className="rounded-2xl border border-dashed border-slate-200 dark:border-white/12 p-10 text-center text-xs text-slate-500 dark:text-[#A7B0C5]">
                   {mode === 'technieker'
-                    ? 'Nog geen techniekers geregistreerd in deze werkruimte. Voeg techniekers toe om de resource-tijdlijn te vullen.'
-                    : 'Nog geen vaste teams aangemaakt. Schakel naar Technieker-weergave of maak een vast team aan.'}
+                    ? 'Nog geen techniekers geregistreerd in deze werkruimte.'
+                    : 'Nog geen vaste teams aangemaakt. Schakel naar Technieker-weergave of maak een team aan.'}
                 </div>
               ) : (
                 <div
-                  className="optigrid-vis-timeline flex-1 min-h-[460px]"
+                  className="optigrid-vis-timeline flex-1 min-h-[480px]"
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
                     const jobId = e.dataTransfer.getData('text/job-id');
@@ -636,13 +677,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
           {mode === 'dag' && (
             <div className="space-y-3">
-              <div className="font-display font-bold text-base text-[#0B1220] dark:text-[#F0F5F9]">
+              <div className="font-display font-bold text-base text-slate-900 dark:text-[#F3F5FF]">
                 {formatDateBE(toYmd(cursorDate))}
               </div>
               <div
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => handleDropOnDate(e, toYmd(cursorDate))}
-                className="min-h-[420px] rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 bg-slate-50/40 dark:bg-[#0E1728]"
+                className="min-h-[420px] rounded-2xl border border-slate-200 dark:border-white/10 p-4 space-y-2.5 bg-slate-50/40 dark:bg-[#151927]/60"
               >
                 {filteredAppointments.filter((a) => a.start_iso.startsWith(toYmd(cursorDate))).length === 0 ? (
                   <div className="text-xs text-slate-400 py-12 text-center">
@@ -659,7 +700,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
           {mode === 'week' && (
             <div className="w-full min-w-0 overflow-x-auto pb-2">
-              <div className="grid grid-cols-7 gap-2 min-w-[700px] min-h-full">
+              <div className="grid grid-cols-7 gap-2.5 min-w-[760px] min-h-full">
                 {weekDays.map((day, idx) => {
                   const ymd = toYmd(day);
                   const dayAppts = filteredAppointments.filter((a) => a.start_iso.startsWith(ymd));
@@ -669,15 +710,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       key={ymd}
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={(e) => handleDropOnDate(e, ymd)}
-                      className={`flex min-w-0 flex-col rounded-xl border p-2.5 min-h-[480px] ${
+                      className={`flex min-w-0 flex-col rounded-2xl border p-2.5 min-h-[480px] ${
                         isToday
-                          ? 'border-[#36D9AE] bg-[#36D9AE]/5'
-                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-[#0E1728]'
+                          ? 'border-[#0EA57A] dark:border-[#54E1B5] bg-[#54E1B5]/5'
+                          : 'border-slate-200 dark:border-white/10 bg-slate-50/40 dark:bg-[#151927]/50'
                       }`}
                     >
-                      <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200/70 dark:border-slate-800">
-                        <span className="text-xs font-semibold uppercase text-slate-500">{NL_DAYS_SHORT[idx]}</span>
-                        <span className="font-mono text-xs font-bold tabular-nums text-[#0B1220] dark:text-[#F0F5F9]">
+                      <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200/70 dark:border-white/10">
+                        <span className="text-xs font-semibold uppercase text-slate-500 dark:text-[#A7B0C5]">
+                          {NL_DAYS_SHORT[idx]}
+                        </span>
+                        <span className="font-mono text-xs font-bold tabular-nums text-slate-900 dark:text-[#F3F5FF]">
                           {day.getDate()}/{day.getMonth() + 1}
                         </span>
                       </div>
@@ -708,10 +751,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       key={ymd}
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={(e) => handleDropOnDate(e, ymd)}
-                      className={`min-h-[105px] rounded-lg border p-1.5 ${
+                      className={`min-h-[110px] rounded-xl border p-1.5 ${
                         inMonth
-                          ? 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30]'
-                          : 'border-slate-100 dark:border-slate-900 bg-slate-50/50 dark:bg-[#0B1220] opacity-55'
+                          ? 'border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927]'
+                          : 'border-slate-100 dark:border-white/5 bg-slate-50/50 dark:bg-[#080B14] opacity-55'
                       }`}
                     >
                       <div className="text-[11px] font-mono tabular-nums text-slate-500 mb-1">{day.getDate()}</div>
@@ -737,13 +780,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       setCursorDate(next);
                       setMode('maand');
                     }}
-                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-4 text-left hover:border-[#36D9AE] transition-colors"
+                    className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] p-4 text-left hover:border-[#54E1B5] transition-colors"
                   >
-                    <div className="font-display font-bold text-sm capitalize text-[#0B1220] dark:text-[#F0F5F9]">{mName}</div>
-                    <div className="mt-2 font-mono text-2xl font-bold tabular-nums text-[#17283E] dark:text-[#36D9AE]">
+                    <div className="font-display font-bold text-sm capitalize text-slate-900 dark:text-[#F3F5FF]">
+                      {mName}
+                    </div>
+                    <div className="mt-2 font-mono text-2xl font-bold tabular-nums text-[#0EA57A] dark:text-[#54E1B5]">
                       {count}
                     </div>
-                    <div className="text-xs text-slate-500 mt-0.5">geplande installatie(s)</div>
+                    <div className="text-xs text-slate-500 dark:text-[#758096] mt-0.5">geplande installatie(s)</div>
                   </button>
                 );
               })}
@@ -753,70 +798,81 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
         {/* Selected Appointment Quick Inspector Drawer */}
         {selectedAppt && (
-          <div className="w-72 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] p-4 flex flex-col justify-between overflow-y-auto">
-            <div className="space-y-3">
+          <div className="w-80 shrink-0 border-l border-slate-200 dark:border-white/10 bg-white dark:bg-[#0E111C] p-5 flex flex-col justify-between overflow-y-auto og-scrollbar">
+            <div className="space-y-3.5">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase text-slate-400">Afspraakdetails</span>
-                <button type="button" onClick={() => setSelectedApptId(null)} className="text-xs text-slate-400 hover:text-slate-600">
+                <span className="text-[11px] font-mono font-semibold uppercase text-slate-400 dark:text-[#758096]">
+                  Afspraakdetails
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedApptId(null)}
+                  className="text-xs text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                >
                   Sluiten
                 </button>
               </div>
-              <h3 className="font-display font-bold text-sm text-[#0B1220] dark:text-[#F0F5F9]">{selectedAppt.title}</h3>
-              <div className="text-xs font-mono text-slate-600 dark:text-slate-300 tabular-nums">
-                {formatDateBE(selectedAppt.start_iso)} · {formatTimeBE(selectedAppt.start_iso)}–{formatTimeBE(selectedAppt.end_iso)}
+              <h3 className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF]">
+                {selectedAppt.title}
+              </h3>
+              <div className="text-xs font-mono text-slate-600 dark:text-[#A7B0C5] tabular-nums">
+                {formatDateBE(selectedAppt.start_iso)} · {formatTimeBE(selectedAppt.start_iso)}–{formatTimeBE(selectedAppt.end_iso)} ({getDaypartLabel(selectedAppt.start_iso, selectedAppt.end_iso)})
               </div>
-              <div className="text-xs text-slate-600 dark:text-slate-300">
-                <strong>Techniekers:</strong>{' '}
-                <span className="inline-flex flex-wrap gap-1.5 align-middle">
+              <div className="text-xs text-slate-600 dark:text-[#A7B0C5]">
+                <strong className="text-slate-900 dark:text-[#F3F5FF]">Techniekers:</strong>{' '}
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {selectedAppt.technician_ids.map((id) => {
                     const technician = technicians.find((t) => t.id === id);
                     return (
-                      <span key={id} className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
-                        <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: getTechnicianColor(technician) }} />
+                      <span
+                        key={id}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 dark:bg-[#151927] border border-slate-200/80 dark:border-white/10 px-2 py-1 text-[11px]"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: getTechnicianColor(technician) }}
+                        />
                         {technician?.name || 'Onbekend'}
                       </span>
                     );
                   })}
-                </span>
+                </div>
               </div>
-              <div className="text-xs text-slate-600 dark:text-slate-300">
-                <strong>Geplande duur:</strong>{' '}
-                {formatDuration(Math.max(0, Math.round((Date.parse(selectedAppt.end_iso) - Date.parse(selectedAppt.start_iso)) / 60000)))}
+              <div className="text-xs text-slate-600 dark:text-[#A7B0C5]">
+                <strong className="text-slate-900 dark:text-[#F3F5FF]">Geplande duur:</strong>{' '}
+                {formatDuration(
+                  Math.max(0, Math.round((Date.parse(selectedAppt.end_iso) - Date.parse(selectedAppt.start_iso)) / 60000)),
+                )}
               </div>
-              <div className="text-xs text-slate-600 dark:text-slate-300">
-                <strong>Ploeggrootte:</strong> {selectedAppt.technician_ids.length} technieker(s)
-              </div>
-              <div className="text-xs text-slate-600 dark:text-slate-300">
-                <strong>Type:</strong>{' '}
+              <div className="text-xs text-slate-600 dark:text-[#A7B0C5]">
+                <strong className="text-slate-900 dark:text-[#F3F5FF]">Type:</strong>{' '}
                 {selectedAppt.created_by === 'OptiGrid WhatsApp'
-                  ? `${selectedAppt.status === 'gereserveerd' ? 'WhatsApp-testreservering' : selectedAppt.status === 'bevestigd' ? 'WhatsApp-testafspraak' : 'WhatsApp-testvoorstel'} · geen echte klantafspraak`
+                  ? `${selectedAppt.status === 'gereserveerd' ? 'WhatsApp-testreservering' : 'WhatsApp-testafspraak'} · geen echte klantafspraak`
                   : selectedAppt.is_simulation
                     ? 'Test-/simulatievoorstel · niet bevestigd'
                     : selectedAppt.status === 'bevestigd'
                       ? 'Klantafspraak bevestigd'
                       : 'Planningsvoorstel · nog niet bevestigd'}
               </div>
-              <div className="text-xs text-slate-600 dark:text-slate-300">
-                <strong>Status:</strong> {selectedAppt.created_by === 'OptiGrid WhatsApp' ? `${selectedAppt.status === 'gereserveerd' ? 'Tijdelijke testreservering' : 'Bevestigde testafspraak'} · geen klantafspraak` : selectedAppt.is_simulation ? 'Voorlopige simulatie' : selectedAppt.status}
-              </div>
               {selectedAppt.notes && (
-                <div className="text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-[#0B1220] rounded-lg p-2.5">
+                <div className="text-xs text-slate-500 dark:text-[#A7B0C5] bg-slate-50 dark:bg-[#151927] border border-slate-200/80 dark:border-white/8 rounded-xl p-2.5">
                   {selectedAppt.notes}
                 </div>
               )}
 
               <div className="pt-2 space-y-1.5">
                 <div className="text-[11px] font-semibold uppercase text-slate-400">Status wijzigen</div>
-                <div className="grid grid-cols-3 gap-1">
+                <div className="grid grid-cols-3 gap-1.5">
                   {(['voorstel', 'gereserveerd', 'bevestigd'] as const).map((st) => (
                     <button
                       key={st}
                       type="button"
                       onClick={() => onUpdateStatus(selectedAppt.id, st)}
-                      className={`py-1.5 rounded text-[11px] font-semibold capitalize border ${
+                      className={`py-1.5 rounded-lg text-[11px] font-semibold capitalize border ${
                         selectedAppt.status === st
-                          ? 'border-[#36D9AE] bg-[#36D9AE]/15 text-[#0B1220] dark:text-[#36D9AE]'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          ? 'border-[#0EA57A] dark:border-[#54E1B5] bg-[#0EA57A]/12 dark:bg-[#54E1B5]/12 text-[#0B7A5A] dark:text-[#54E1B5]'
+                          : 'border-slate-200 dark:border-white/12 text-slate-600 dark:text-[#A7B0C5]'
                       }`}
                     >
                       {st}
@@ -826,13 +882,23 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </div>
             </div>
 
-            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="pt-4 border-t border-slate-200 dark:border-white/10 space-y-2 mt-4">
+              {companyId && (
+                <button
+                  type="button"
+                  onClick={() => setJourneyJobId(selectedAppt.job_id)}
+                  className="w-full py-2 rounded-xl border border-slate-200 dark:border-white/12 bg-slate-50 dark:bg-[#151927] text-slate-800 dark:text-[#F3F5FF] text-xs font-semibold hover:border-[#54E1B5]/40 flex items-center justify-center gap-1.5"
+                >
+                  <GitCommitHorizontal className="w-3.5 h-3.5 text-[#0EA57A] dark:text-[#54E1B5]" />
+                  <span>Klantreis bekijken</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onOpenJobDossier(selectedAppt.job_id)}
-                className="w-full py-2 rounded-lg bg-[#17283E] text-[#F0F5F9] text-xs font-semibold hover:bg-[#1f3552] flex items-center justify-center gap-1.5"
+                className="w-full py-2 rounded-xl bg-[#0EA57A] dark:bg-[#54E1B5] text-[#080B14] text-xs font-bold hover:opacity-90 flex items-center justify-center gap-1.5"
               >
-                <Check className="w-3.5 h-3.5 text-[#36D9AE]" />
+                <Check className="w-3.5 h-3.5" />
                 <span>Open opdrachtdossier</span>
               </button>
               <button
@@ -841,7 +907,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   await onDeleteAppointment(selectedAppt.id);
                   setSelectedApptId(null);
                 }}
-                className="w-full py-2 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 text-xs font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center gap-1.5"
+                className="w-full py-2 rounded-xl border border-rose-200 dark:border-[#F46B6B]/30 text-rose-600 dark:text-[#F46B6B] text-xs font-semibold hover:bg-rose-50 dark:hover:bg-[#F46B6B]/10 flex items-center justify-center gap-1.5"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Verwijder van kalender</span>
@@ -850,6 +916,18 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Customer Journey Modal */}
+      <Modal
+        open={Boolean(journeyJobId && companyId)}
+        onClose={() => setJourneyJobId(null)}
+        title={journeyJob ? `Klantreis · ${journeyJob.reference_code}` : 'Klantreis'}
+        subtitle={journeyJob ? `${journeyJob.customer_name} · ${journeyJob.city}` : ''}
+      >
+        {journeyJobId && companyId && (
+          <CustomerJourneyTimeline companyId={companyId} jobId={journeyJobId} job={journeyJob} />
+        )}
+      </Modal>
     </div>
   );
 };

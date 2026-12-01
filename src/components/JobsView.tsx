@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Download,
   FileText,
+  GitCommitHorizontal,
   Loader2,
   MessageSquare,
   Play,
@@ -38,8 +39,9 @@ import type {
   JobPhoto,
   PlanningRun,
 } from '../types';
+import { CustomerJourneyTimeline } from './CustomerJourneyTimeline';
 
-type DossierTab = 'overzicht' | 'bonnen' | 'toestellen' | 'documenten' | 'planning' | 'ai-analyse' | 'historiek';
+type DossierTab = 'overzicht' | 'klantreis' | 'bonnen' | 'toestellen' | 'documenten' | 'planning' | 'ai-analyse' | 'historiek';
 
 interface JobsViewProps {
   companyId: string;
@@ -334,11 +336,12 @@ export const JobsView: React.FC<JobsViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left 8 cols: Dossier Tabs + Content + Communication underneath */}
           <div className="lg:col-span-8 space-y-6">
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] overflow-hidden">
-              {/* 7 ERP Tabs */}
-              <div className="flex overflow-x-auto border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0E1728] px-2">
+            <div className="og-bento rounded-2xl overflow-hidden">
+              {/* 8 ERP + Klantreis Tabs */}
+              <div className="flex overflow-x-auto border-b border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#151927] px-2">
                 {([
                   ['overzicht', 'Overzicht'],
+                  ['klantreis', 'Klantreis (16)'],
                   ['bonnen', 'Bonnen'],
                   ['toestellen', 'Toestellen'],
                   ['documenten', 'Documenten'],
@@ -350,13 +353,14 @@ export const JobsView: React.FC<JobsViewProps> = ({
                     key={id}
                     type="button"
                     onClick={() => setActiveTab(id)}
-                    className={`px-3.5 py-3 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    className={`px-3.5 py-3 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                       activeTab === id
-                        ? 'border-[#36D9AE] text-[#0B1220] dark:text-[#36D9AE]'
-                        : 'border-transparent text-slate-500 hover:text-[#0B1220] dark:hover:text-[#F0F5F9]'
+                        ? 'border-[#0EA57A] dark:border-[#54E1B5] text-[#0B1220] dark:text-[#54E1B5]'
+                        : 'border-transparent text-slate-500 hover:text-[#0B1220] dark:text-[#A7B0C5] dark:hover:text-[#F3F5FF]'
                     }`}
                   >
-                    {label}
+                    {id === 'klantreis' && <GitCommitHorizontal className="w-3.5 h-3.5" />}
+                    <span>{label}</span>
                   </button>
                 ))}
               </div>
@@ -447,6 +451,16 @@ export const JobsView: React.FC<JobsViewProps> = ({
                           </div>
                         </div>
                       </div>
+                    )}
+
+                    {activeTab === 'klantreis' && (
+                      <CustomerJourneyTimeline
+                        companyId={companyId}
+                        jobId={job.id}
+                        job={job}
+                        appointments={appointments}
+                        runs={runs}
+                      />
                     )}
 
                     {activeTab === 'bonnen' && (
@@ -1009,7 +1023,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
       </div>
 
       {/* Jobs Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C30] overflow-hidden">
+      <div className="og-bento rounded-2xl overflow-hidden">
         {filteredJobs.length === 0 ? (
           <div className="p-12 text-center space-y-3">
             <div className="text-sm font-semibold text-[#0B1220] dark:text-[#F0F5F9]">Nog geen opdrachten gevonden</div>
