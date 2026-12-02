@@ -772,17 +772,21 @@ export default function App() {
                   await api.updateAppointment(id, { start_iso: s, end_iso: e, technician_ids: tIds });
                   await refreshCompanyData();
                 }}
-                onCreateAppointment={async (job, ymd, tIds) => {
+                onCreateAppointment={async (job, ymd, tIds, daypart) => {
                   if (previewMode) return;
                   const dur = job.estimated_duration_minutes || 240;
-                  const endMin = 480 + dur;
+                  const reservedDaypart = daypart && dur > 4 * 60 ? 'DAG' : daypart;
+                  const startMin = reservedDaypart === 'NM' ? 13 * 60 : 8 * 60;
+                  const endMin = reservedDaypart === 'VM' ? 12 * 60 : reservedDaypart === 'NM' ? 17 * 60 : reservedDaypart === 'DAG' ? 17 * 60 : startMin + dur;
+                  const startHour = String(Math.floor(startMin / 60)).padStart(2, '0');
+                  const startMinute = String(startMin % 60).padStart(2, '0');
                   const eh = String(Math.floor(endMin / 60)).padStart(2, '0');
                   const em = String(endMin % 60).padStart(2, '0');
                   await api.createAppointment({
                     company_id: activeCompanyId,
                     job_id: job.id,
                     title: `${job.reference_code} · ${job.customer_name}`,
-                    start_iso: `${ymd}T08:00:00`,
+                    start_iso: `${ymd}T${startHour}:${startMinute}:00`,
                     end_iso: `${ymd}T${eh}:${em}:00`,
                     technician_ids: tIds,
                     status: 'gereserveerd',

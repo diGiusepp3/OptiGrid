@@ -19,7 +19,7 @@ import type { Appointment, Job, Team, Technician, Warehouse } from '../types';
 import { CustomerJourneyTimeline } from './CustomerJourneyTimeline';
 import { Modal } from './ui/OptiGridUI';
 
-type CalendarMode = 'dag' | 'week' | 'maand' | 'jaar' | 'technieker' | 'team';
+type CalendarMode = 'dag' | 'week' | 'maand' | 'jaar' | 'technieker' | 'team' | 'dagdelen';
 
 interface CalendarViewProps {
   appointments: Appointment[];
@@ -28,7 +28,7 @@ interface CalendarViewProps {
   teams: Team[];
   warehouses: Warehouse[];
   onMoveAppointment: (appointmentId: string, startIso: string, endIso: string, technicianIds?: string[]) => Promise<void>;
-  onCreateAppointment: (job: Job, dateYmd: string, technicianIds: string[]) => Promise<void>;
+  onCreateAppointment: (job: Job, dateYmd: string, technicianIds: string[], daypart?: 'VM' | 'NM' | 'DAG') => Promise<void>;
   onUpdateStatus: (appointmentId: string, status: 'voorstel' | 'gereserveerd' | 'bevestigd') => Promise<void>;
   onDeleteAppointment: (appointmentId: string) => Promise<void>;
   onOpenJobDossier: (jobId: string) => void;
@@ -105,7 +105,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const timelineElRef = useRef<HTMLDivElement | null>(null);
   const timelineInstanceRef = useRef<Timeline | null>(null);
 
-  const [mode, setMode] = useState<CalendarMode>('technieker');
+  const [mode, setMode] = useState<CalendarMode>('dagdelen');
   const [cursorDate, setCursorDate] = useState<Date>(() => new Date());
   const [warehouseFilter, setWarehouseFilter] = useState<string>('all');
   const [showUnplanned, setShowUnplanned] = useState<boolean>(false);
@@ -134,7 +134,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const navigateStep = (dir: -1 | 1) => {
     const d = new Date(cursorDate);
     if (mode === 'dag') d.setDate(d.getDate() + dir);
-    else if (mode === 'week' || mode === 'technieker' || mode === 'team') d.setDate(d.getDate() + dir * 7);
+    else if (mode === 'week' || mode === 'technieker' || mode === 'team' || mode === 'dagdelen') d.setDate(d.getDate() + dir * 7);
     else if (mode === 'maand') d.setMonth(d.getMonth() + dir);
     else d.setFullYear(d.getFullYear() + dir);
     setCursorDate(d);
@@ -152,7 +152,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     }
   };
 
-  const handleDropOnDate = async (e: React.DragEvent, targetYmd: string, targetTechId?: string) => {
+  const handleDropOnDate = async (e: React.DragEvent, targetYmd: string, targetTechId?: string, targetDaypart?: 'VM' | 'NM' | 'DAG') => {
     e.preventDefault();
     setConflictError(null);
     const apptId = e.dataTransfer.getData('text/appt-id');
@@ -162,8 +162,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       if (apptId) {
         const appt = appointments.find((a) => a.id === apptId);
         if (!appt) return;
-        const startTime = appt.start_iso.slice(11, 19) || '08:00:00';
-        const endTime = appt.end_iso.slice(11, 19) || '12:00:00';
+        const startTime = targetDaypart ? (targetDaypart === 'NM' ? '13:00:00' : '08:00:00') : appt.start_iso.slice(11, 19) || '08:00:00';
+        const endTime = targetDaypart ? (targetDaypart === 'VM' ? '12:00:00' : '17:00:00') : appt.end_iso.slice(11, 19) || '12:00:00';
         const nextTechs = targetTechId ? [targetTechId] : appt.technician_ids;
         const nextStart = `${targetYmd}T${startTime}`;
         const nextEnd = `${targetYmd}T${endTime}`;
@@ -181,7 +181,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           setConflictError('Voeg eerst minstens één technieker toe om een opdracht in te plannen.');
           return;
         }
-        await onCreateAppointment(job, targetYmd, techIds);
+        await onCreateAppointment(job, targetYmd, techIds, targetDaypart);
       }
     } catch (err: any) {
       setMoveFeedback(null);
@@ -484,8 +484,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           <span className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] ml-1 capitalize">
             {mode === 'jaar'
               ? cursorDate.getFullYear()
-              : mode === 'week'
-                ? `${weekDays[0].toLocaleDateString('nl-BE', { day: 'numeric', month: 'short' })} – ${weekDays[6].toLocaleDateString('nl-BE', { day: 'numeric', month: 'short', year: 'numeric' })}`
+              : mode === 'week' || mode === 'dagdelen'
+                ? `${weekDays[0].toLocaleDateString('nl-BE', { day: 'numeric', month: 'short' })} – ${weekDays[4].toLocaleDateString('nl-BE', { day: 'numeric', month: 'short', year: 'numeric' })}`
                 : `${NL_MONTHS[cursorDate.getMonth()]} ${cursorDate.getFullYear()}`}
           </span>
         </div>
@@ -493,7 +493,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         {/* View switcher */}
         <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-[#080B14] border border-slate-200/80 dark:border-white/10">
           {([
-            ['technieker', 'Technieker (Timeline)'],
+            ['dagdelen', 'Week · dagdelen'],
+            ['technieker', 'Tijdlijn'],
             ['team', 'Team'],
             ['week', 'Week'],
             ['dag', 'Dag'],
@@ -633,6 +634,81 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
         {/* Calendar Grid / Vis Timeline Area */}
         <div className="flex-1 min-w-0 overflow-auto og-scrollbar p-4">
+          {mode === 'dagdelen' && (
+            <div className="h-full overflow-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0E111C]">
+              <div className="min-w-[1360px]">
+                <div className="sticky top-0 z-20 grid grid-cols-[220px_repeat(5,minmax(220px,1fr))] border-b border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#151927]">
+                  <div className="sticky left-0 z-30 flex items-center px-4 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#A7B0C5] bg-slate-50 dark:bg-[#151927]">Technieker</div>
+                  {weekDays.slice(0, 5).map((day, idx) => (
+                    <div key={toYmd(day)} className="border-l border-slate-200 dark:border-white/10 text-center">
+                      <div className="py-2 text-xs font-semibold capitalize text-slate-800 dark:text-[#F3F5FF]">{NL_DAYS_SHORT[idx]} {day.getDate()} {NL_MONTHS[day.getMonth()]}</div>
+                      <div className="grid grid-cols-2 border-t border-slate-200 dark:border-white/10 text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#A7B0C5]">
+                        <div className="py-1.5">VM · voormiddag</div><div className="border-l border-slate-200 dark:border-white/10 py-1.5">NM · namiddag</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {technicians.filter((t) => warehouseFilter === 'all' || t.main_warehouse_id === warehouseFilter).map((technician) => {
+                  const weekStart = toYmd(weekDays[0]);
+                  const weekEnd = toYmd(weekDays[4]);
+                  const techAppointments = filteredAppointments.filter((appt) => appt.technician_ids.includes(technician.id) && appt.start_iso.slice(0, 10) >= weekStart && appt.start_iso.slice(0, 10) <= weekEnd);
+                  const warehouseName = warehouses.find((warehouse) => warehouse.id === technician.main_warehouse_id)?.name;
+                  return (
+                    <div key={technician.id} className="grid grid-cols-[220px_repeat(5,minmax(220px,1fr))] border-b border-slate-200/80 dark:border-white/8 last:border-b-0">
+                      <div className="sticky left-0 z-10 flex min-w-0 items-center gap-2 border-r border-slate-200 dark:border-white/10 bg-white dark:bg-[#0E111C] px-3 py-3">
+                        <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: getTechnicianColor(technician) }} />
+                        <div className="min-w-0"><div className="truncate text-xs font-semibold text-slate-900 dark:text-[#F3F5FF]">{technician.name}</div><div className="truncate text-[10px] text-slate-500 dark:text-[#A7B0C5]">{warehouseName || 'Geen magazijn'} · {technician.daily_capacity_hours ?? 8}u/dag</div></div>
+                      </div>
+                      {weekDays.slice(0, 5).map((day) => {
+                        const ymd = toYmd(day);
+                        const dayAppointments = techAppointments.filter((appt) => appt.start_iso.slice(0, 10) === ymd);
+                        const today = ymd === toYmd(new Date());
+                        const occupancy = (['VM', 'NM'] as const).map((part) => dayAppointments.some((appt) => {
+                          const block = getDaypartLabel(appt.start_iso, appt.end_iso);
+                          return block === 'DAG' || block === part || (block === 'FLEX' && (part === 'VM' ? Number(appt.start_iso.slice(11, 13)) < 12 : Number(appt.start_iso.slice(11, 13)) >= 12));
+                        }));
+                        const fullDayAppointments = dayAppointments.filter((appt) => getDaypartLabel(appt.start_iso, appt.end_iso) === 'DAG');
+                        return (
+                          <div key={ymd} className={`grid grid-cols-2 items-stretch border-l border-slate-200/80 dark:border-white/8 ${today ? 'bg-[#54E1B5]/[0.04]' : ''}`}>
+                            {fullDayAppointments.map((appt) => {
+                              const job = jobs.find((entry) => entry.id === appt.job_id);
+                              const statusLabel = appt.is_simulation ? 'Voorstel' : appt.status === 'bevestigd' ? 'Bevestigd' : appt.status === 'gereserveerd' ? 'Gereserveerd' : 'Voorstel';
+                              return <button key={appt.id} type="button" title={`${job?.reference_code || appt.title} · ${job?.customer_name || ''} · ${statusLabel}`} onClick={() => setSelectedApptId(appt.id)} draggable onDragStart={(event) => event.dataTransfer.setData('text/appt-id', appt.id)} className={`col-span-2 m-1.5 rounded-lg border-l-[3px] p-2 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${statusClasses(appt)}`} style={{ borderLeftColor: getTechnicianColor(technician) }}><div className="flex items-center justify-between gap-2"><span className="truncate font-mono text-[10px] font-bold">{job?.reference_code || 'Opdracht'}</span><span className="rounded-full bg-white/70 px-1.5 py-0.5 text-[9px] font-semibold dark:bg-black/20">DAG · volledige werkdag</span></div><div className="mt-1 truncate text-[11px] font-semibold">{job?.customer_name || appt.title}</div><div className="mt-1 flex justify-between gap-2 text-[9px] opacity-75"><span>{statusLabel}</span><span>{formatTimeBE(appt.start_iso)}–{formatTimeBE(appt.end_iso)}</span></div></button>;
+                            })}
+                            {(['VM', 'NM'] as const).map((part) => {
+                              const slotAppointments = dayAppointments.filter((appt) => {
+                                const block = getDaypartLabel(appt.start_iso, appt.end_iso);
+                                return block !== 'DAG' && (block === part || (block === 'FLEX' && (part === 'VM' ? Number(appt.start_iso.slice(11, 13)) < 12 : Number(appt.start_iso.slice(11, 13)) >= 12)));
+                              });
+                              return (
+                                <div key={part} onDragOver={(event) => event.preventDefault()} onDrop={(event) => handleDropOnDate(event, ymd, technician.id, part)} className={`min-h-[116px] border-r border-slate-200/60 dark:border-white/6 p-1.5 last:border-r-0 ${part === 'NM' ? 'bg-slate-50/60 dark:bg-white/[0.015]' : ''}`}>
+                                  <div className="grid grid-cols-1 gap-1.5">
+                                    {slotAppointments.map((appt) => {
+                                      const job = jobs.find((entry) => entry.id === appt.job_id);
+                                      const statusLabel = appt.is_simulation ? 'Voorstel' : appt.status === 'bevestigd' ? 'Bevestigd' : appt.status === 'gereserveerd' ? 'Gereserveerd' : 'Voorstel';
+                                      return (
+                                        <button key={appt.id} type="button" title={`${job?.reference_code || appt.title} · ${job?.customer_name || ''} · ${statusLabel} · ${formatTimeBE(appt.start_iso)}–${formatTimeBE(appt.end_iso)}`} onClick={() => setSelectedApptId(appt.id)} draggable onDragStart={(event) => event.dataTransfer.setData('text/appt-id', appt.id)} className={`w-full rounded-lg border-l-[3px] p-2 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${statusClasses(appt)}`} style={{ borderLeftColor: getTechnicianColor(technician) }}>
+                                        <div className="flex items-start justify-between gap-1"><span className="min-w-0 truncate font-mono text-[10px] font-bold">{job?.reference_code || 'Opdracht'}</span><span className="shrink-0 rounded-full bg-white/70 px-1.5 py-0.5 text-[9px] font-semibold dark:bg-black/20">{getDaypartLabel(appt.start_iso, appt.end_iso)}</span></div>
+                                          <div className="mt-1 truncate text-[11px] font-semibold">{job?.customer_name || appt.title}</div>
+                                          <div className="mt-1 flex items-center justify-between gap-1 text-[9px] opacity-75"><span className="truncate">{statusLabel}</span><span className="shrink-0">{formatTimeBE(appt.start_iso)}–{formatTimeBE(appt.end_iso)}</span></div>
+                                        </button>
+                                      );
+                                    })}
+                                    {slotAppointments.length === 0 && <div className="flex min-h-[76px] items-center justify-center rounded-lg border border-dashed border-slate-200/80 text-[10px] text-slate-400 dark:border-white/10 dark:text-slate-600">{occupancy[part === 'VM' ? 0 : 1] ? 'Bezet' : 'Vrij'}</div>}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {(mode === 'technieker' || mode === 'team') && (
             <div className="space-y-3 h-full flex flex-col">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#A7B0C5]">
