@@ -49,6 +49,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [step, setStep] = useState<number>(() => Math.min(Math.max(company?.onboarding_step || 1, 1), 5));
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackIsError, setFeedbackIsError] = useState(false);
 
   // Step 1: Company profile
   const [compName, setCompName] = useState(company?.name || '');
@@ -102,7 +103,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setCompMaxBU(String(company.max_indoor_units));
       setStep(Math.min(Math.max(company.onboarding_step || 1, 1), 5));
     }
-  }, [company?.id]);
+  }, [company?.id, company?.name, company?.sector, company?.max_indoor_units, company?.onboarding_step]);
 
   useEffect(() => {
     if (!tWh && warehouses[0]?.id) setTWh(warehouses[0].id);
@@ -134,6 +135,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     e.preventDefault();
     setSaving(true);
     setFeedback(null);
+    setFeedbackIsError(false);
     try {
       await api.updateCompany(company.id, {
         name: compName.trim() || company.name,
@@ -143,6 +145,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       });
       await onCompanyUpdated();
       setStep(2);
+      setFeedback('Bedrijfsprofiel opgeslagen.');
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Opslaan van het bedrijfsprofiel is mislukt. Probeer opnieuw.');
+      setFeedbackIsError(true);
     } finally {
       setSaving(false);
     }
@@ -153,6 +159,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (!wName.trim()) return;
     setSaving(true);
     setFeedback(null);
+    setFeedbackIsError(false);
     try {
       await api.createWarehouse({
         company_id: company.id,
@@ -168,6 +175,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setWCity('');
       setFeedback('Magazijn toegevoegd aan uw werkruimte.');
       await onRefresh();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Opslaan van het magazijn is mislukt. Probeer opnieuw.');
+      setFeedbackIsError(true);
     } finally {
       setSaving(false);
     }
@@ -178,6 +188,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (!tName.trim()) return;
     setSaving(true);
     setFeedback(null);
+    setFeedbackIsError(false);
     try {
       await api.createTechnician({
         company_id: company.id,
@@ -200,6 +211,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setTStartLoc('');
       setFeedback('Technieker toegevoegd.');
       await onRefresh();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Toevoegen van de technieker is mislukt. Probeer opnieuw.');
+      setFeedbackIsError(true);
     } finally {
       setSaving(false);
     }
@@ -210,6 +224,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (!teamName.trim() || teamMembers.length === 0) return;
     setSaving(true);
     setFeedback(null);
+    setFeedbackIsError(false);
     try {
       await api.createTeam({
         company_id: company.id,
@@ -222,6 +237,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setTeamMembers([]);
       setFeedback('Ploeg samengesteld.');
       await onRefresh();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Opslaan van de ploeg is mislukt. Probeer opnieuw.');
+      setFeedbackIsError(true);
     } finally {
       setSaving(false);
     }
@@ -232,6 +250,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (!dBrand.trim() || !dModel.trim()) return;
     setSaving(true);
     setFeedback(null);
+    setFeedbackIsError(false);
     try {
       await api.createDevice({
         company_id: company.id,
@@ -252,6 +271,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setDModel('');
       setFeedback('Toestel opgeslagen in uw kennisbank.');
       await onRefresh();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Opslaan van het toestel is mislukt. Probeer opnieuw.');
+      setFeedbackIsError(true);
     } finally {
       setSaving(false);
     }
@@ -262,6 +284,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (!jCustomer.trim()) return;
     setSaving(true);
     setFeedback(null);
+    setFeedbackIsError(false);
     try {
       await api.createJob({
         company_id: company.id,
@@ -282,6 +305,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setJDesc('');
       setFeedback('Eerste opdracht aangemaakt! U kunt de onboarding nu afronden of direct laten plannen.');
       await onRefresh();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Aanmaken van de opdracht is mislukt. Probeer opnieuw.');
+      setFeedbackIsError(true);
     } finally {
       setSaving(false);
     }
@@ -289,6 +315,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const completeOnboarding = async (startPlanningAfter: boolean) => {
     setSaving(true);
+    setFeedback(null);
+    setFeedbackIsError(false);
     try {
       await api.updateCompany(company.id, {
         onboarding_completed: true,
@@ -296,6 +324,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       });
       await onCompanyUpdated();
       await onFinish(startPlanningAfter);
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Afronden van onboarding is mislukt. Probeer opnieuw.');
+      setFeedbackIsError(true);
     } finally {
       setSaving(false);
     }
@@ -358,8 +389,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       </div>
 
       {feedback && (
-        <div className="rounded-xl border border-emerald-200 dark:border-[#36D9AE]/40 bg-emerald-50/70 dark:bg-[#36D9AE]/10 px-4 py-3 text-xs font-semibold text-emerald-900 dark:text-[#F0F5F9] flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 text-[#36D9AE] shrink-0" />
+        <div role={feedbackIsError ? 'alert' : 'status'} className={`rounded-xl border px-4 py-3 text-xs font-semibold flex items-center gap-2 ${feedbackIsError ? 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-100' : 'border-emerald-200 dark:border-[#36D9AE]/40 bg-emerald-50/70 dark:bg-[#36D9AE]/10 text-emerald-900 dark:text-[#F0F5F9]'}`}>
+          <CheckCircle2 className={`w-4 h-4 shrink-0 ${feedbackIsError ? 'text-rose-600 dark:text-rose-300' : 'text-[#36D9AE]'}`} />
           <span>{feedback}</span>
         </div>
       )}

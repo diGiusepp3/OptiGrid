@@ -128,9 +128,13 @@ export default function App() {
 
   const loadCompanies = useCallback(async () => {
     if (auth?.user?.role === 'tenant_user') {
-      const list = auth.company ? [auth.company] : [];
+      // Refresh the tenant's company record rather than reusing the login-time
+      // snapshot. Settings such as the FavorCool installation limit can change
+      // while this browser session stays open.
+      const session = await api.getAuthSession();
+      const list = session.company ? [session.company] : [];
       setCompanies(list);
-      setActiveCompanyId(auth.user.company_id || '');
+      setActiveCompanyId(session.user?.company_id || auth.user.company_id || '');
       return;
     }
     if (auth?.user?.role !== 'platform_admin') return;
