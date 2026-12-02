@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, Eye, X } from 'lucide-react';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityLogView,
   AISettingsView,
@@ -96,6 +96,7 @@ export default function App() {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeWorkflowJobId, setActiveWorkflowJobId] = useState<string | null>(null);
   const [planningRunning, setPlanningRunning] = useState(false);
+  const planningRunLock = useRef(false);
 
   const [triggerCreateJob, setTriggerCreateJob] = useState(false);
   const [triggerCreateKB, setTriggerCreateKB] = useState(false);
@@ -303,6 +304,7 @@ export default function App() {
 
   const handleRunPlanning = async (jobId?: string, simulationMode = false, targetStartDate?: string) => {
     if (!activeCompanyId) return;
+    if (planningRunLock.current) return;
     if (previewMode) {
       setBannerMsg({
         type: 'err',
@@ -310,30 +312,68 @@ export default function App() {
       });
       return;
     }
+    planningRunLock.current = true;
     setActiveWorkflowJobId(null);
     setActiveRunId(null);
     navigateTo('optigrid-live');
     setPlanningRunning(true);
     setBannerMsg(null);
     try {
-      const res = await api.runPlanner({
-        company_id: activeCompanyId,
-        job_id: jobId,
-        simulation_mode: simulationMode,
-        target_start_date: targetStartDate,
-        trigger_source: jobId ? 'Handmatige opdrachtplanning' : 'Start intelligente planning',
-      });
+      const batchJobs = jobId
+        ? jobs.filter((job) => job.id === jobId)
+        : jobs.filter((job) => !job.archived && ['ongepland', 'wacht_op_info', 'uitzondering'].includes(job.planning_status));
+
+      // Keep requests short. A single request for the whole queue can exceed proxy/browser
+      // timeouts while photo analysis calls OpenAI sequentially for every job.
+      const jobsToRun = batchJobs.length > 0 ? batchJobs : [undefined];
+      let completed = 0;
+      let proposalCount = 0;
+      let latestRun: PlanningRun | undefined;
+      const warnings = new Set<string>();
+      const statusCounts: Record<string, number> = {};
+
+      for (const job of jobsToRun) {
+        const res = await api.runPlanner({
+          company_id: activeCompanyId,
+          job_id: job?.id || jobId,
+          simulation_mode: simulationMode,
+          target_start_date: targetStartDate,
+          trigger_source: jobId ? 'Handmatige opdrachtplanning' : 'Start intelligente planning',
+        });
+        completed += 1;
+        latestRun = res.latestRun || latestRun;
+        proposalCount += res.createdAppointments.length;
+        res.codexWarnings?.forEach((warning) => warnings.add(warning));
+        if (res.latestRun) {
+          statusCounts[res.latestRun.status] = (statusCounts[res.latestRun.status] || 0) + 1;
+          setActiveRunId(res.latestRun.id);
+        }
+        if (completed % 5 === 0 || completed === jobsToRun.length) {
+          const updatedRuns = await api.getPlanningRuns(activeCompanyId);
+          setRuns(updatedRuns);
+        }
+        if (jobsToRun.length > 1) {
+          setBannerMsg({
+            type: 'ok',
+            text: `Planning bezig: ${completed}/${jobsToRun.length} opdrachten verwerkt${job ? ` · ${job.reference_code}` : ''}.`,
+          });
+        }
+      }
+
       await refreshCompanyData();
-      if (res.latestRun) setActiveRunId(res.latestRun.id);
       navigateTo('optigrid-live');
-      const warnText = res.codexWarnings?.length ? ` (${res.codexWarnings[0]})` : '';
+      const warnText = warnings.size ? ` (${warnings.values().next().value})` : '';
+      const summaryText = jobsToRun.length > 1
+        ? `${completed} opdrachten verwerkt: ${proposalCount} voorstellen, ${statusCounts.wacht_op_info || 0} wachten op informatie, ${statusCounts.uitzondering || 0} uitzonderingen.`
+        : latestRun?.summary_text || 'Planningsberekening voltooid.';
       setBannerMsg({
-        type: res.latestRun?.status === 'uitzondering' ? 'err' : 'ok',
-        text: `${res.latestRun?.summary_text || 'Planningsberekening voltooid.'}${warnText}`,
+        type: latestRun?.status === 'uitzondering' && jobsToRun.length === 1 ? 'err' : 'ok',
+        text: `${summaryText}${warnText}`,
       });
     } catch (err: any) {
       setBannerMsg({ type: 'err', text: err.message || 'Geen ongeplande opdrachten of planningsfout.' });
     } finally {
+      planningRunLock.current = false;
       setPlanningRunning(false);
     }
   };

@@ -3197,6 +3197,8 @@ apiRouter.post('/ai-questions/:id/archive', async (req: Request, res: Response) 
 
 // ---------------- SCHEDULER & OPTIGRID LIVE ----------------
 apiRouter.post('/planner/run', async (req: Request, res: Response) => {
+  let processingRunId: string | null = null;
+  try {
   const { company_id, job_id, simulation_mode, target_start_date, trigger_source } = req.body || {};
   if (!company_id) return res.status(400).json({ error: 'company_id ontbreekt.' });
 
@@ -3221,6 +3223,7 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
 
   for (let job of jobsToPlan) {
     const runId = uid('run');
+    processingRunId = runId;
     const runStartedAt = nowIso();
     await db.prepare(`
       INSERT INTO planning_runs (id, company_id, job_id, trigger_source, status, workflow_steps_json, candidates_json, team_combinations_json, events_json, proposals_json, summary_text, started_at, completed_at)
@@ -3381,9 +3384,32 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
       }
     }
     runs.push(result.run);
+    processingRunId = null;
   }
 
   res.json({ runs, latestRun: runs[0], createdAppointments: allAppointments, codexWarnings });
+  } catch (error) {
+    const failedAt = nowIso();
+    if (processingRunId) {
+      try {
+        await db.prepare(`UPDATE planning_runs SET status = 'mislukt', summary_text = ?, completed_at = ? WHERE id = ? AND status = 'actief'`)
+          .run('De planningrun is afgebroken door een serverfout. Start de opdracht opnieuw na controle van de foutmelding.', failedAt, processingRunId);
+      } catch {
+        // Preserve the original planner failure if persisting its final status also fails.
+      }
+    }
+    console.error('[OptiGrid planner] request failed', {
+      run_id: processingRunId,
+      error: error instanceof Error ? error.message : 'Onbekende serverfout',
+    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: 'De AI Planner kon deze opdracht niet verwerken. De mislukte run is geregistreerd; probeer de opdracht opnieuw.',
+        code: 'PLANNER_REQUEST_FAILED',
+        run_id: processingRunId,
+      });
+    }
+  }
 });
 
 apiRouter.get('/planner/runs', async (req: Request, res: Response) => {
