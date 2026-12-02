@@ -125,7 +125,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const dailyCapacity = summary?.total_daily_capacity_hours ?? 0;
   const weekBookedHours = next5Days.reduce((acc, d) => acc + d.hoursBooked, 0);
-  const weekTotalCapacity = dailyCapacity * 5;
+  // FavorCool's confirmed weekly ceiling is 450 person-hours. The roster-derived
+  // capacity can be lower; show it as context, but measure the weekly meter
+  // against the company maximum so the two figures are not conflated.
+  const weekTotalCapacity = 450;
+  const rosterWeekCapacity = dailyCapacity * 5;
   const todayBookedHours = next5Days[0]?.hoursBooked ?? 0;
 
   const kanbanCounts: Record<WorkflowStatus, number> = {
@@ -312,7 +316,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               used={weekBookedHours}
               total={weekTotalCapacity}
               unit="u"
-              subtitle={`${appointments.length} geregistreerde kalenderafspraken in totaal`}
+              subtitle={`Roostercapaciteit ${rosterWeekCapacity.toFixed(1)} u · ${appointments.length} kalenderafspraken`}
             />
           </div>
 
