@@ -57,6 +57,9 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
   const [error, setError] = useState('');
   const conversationSignature = useRef('');
   const lastAppliedInitialJobId = useRef<string | null>(null);
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
+  const selectedJobAvailable = jobs.some((job) => job.id === selectedJobId);
 
   const refresh = useCallback(async () => {
     try {
@@ -96,17 +99,31 @@ export const WhatsAppConnectView: React.FC<WhatsAppConnectViewProps> = ({ compan
 
   useEffect(() => {
     if (!selectedJobId) { setMessages([]); setInboxState([]); return; }
+    // The test connector only supports jobs still present in its SIM test-job list.
+    // A stale selection (for example a retired LEARN offer) must not be polled.
+    if (!selectedJobAvailable) return;
     let active = true;
+    const handleLoadError = (err: any) => {
+      if (!active) return;
+      if (err?.status === 404) {
+        setError('De geselecteerde WhatsApp-testopdracht bestaat niet meer. De testlijst is bijgewerkt.');
+        setSelectedJobId((current) => current === selectedJobId
+          ? jobsRef.current.find((job) => job.id !== selectedJobId)?.id || ''
+          : current);
+        return;
+      }
+      setError(err.message || 'Berichten konden niet worden geladen.');
+    };
     const loadMessages = () => Promise.all([
       api.getWhatsAppMessages(companyId, selectedJobId),
       api.getWhatsAppInboxState(companyId, selectedJobId),
     ]).then(([items, states]) => {
       if (active) { setMessages(items); setInboxState(states); }
-    }).catch((err: any) => { if (active) setError(err.message || 'Berichten konden niet worden geladen.'); });
-    void api.selectWhatsAppTestJob(companyId, selectedJobId).then(loadMessages).catch((err: any) => setError(err.message || 'Testopdracht selecteren is mislukt.'));
+    }).catch(handleLoadError);
+    void api.selectWhatsAppTestJob(companyId, selectedJobId).then(loadMessages).catch(handleLoadError);
     const timer = window.setInterval(loadMessages, 2000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [companyId, selectedJobId]);
+  }, [companyId, selectedJobId, selectedJobAvailable]);
 
   const handleConnect = async () => {
     if (!riskAccepted) return;
