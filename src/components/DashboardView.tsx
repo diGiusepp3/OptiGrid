@@ -20,6 +20,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import React from 'react';
+import { FAVORCOOL_WEEKLY_CAPACITY_MAX_HOURS } from '../lib/capacity';
 import { formatDateBE, formatDateTimeBE, formatEur } from '../lib/format';
 import type {
   Appointment,
@@ -125,11 +126,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const dailyCapacity = summary?.total_daily_capacity_hours ?? 0;
   const weekBookedHours = next5Days.reduce((acc, d) => acc + d.hoursBooked, 0);
-  // FavorCool's confirmed weekly ceiling is 450 person-hours. The roster-derived
-  // capacity can be lower; show it as context, but measure the weekly meter
-  // against the company maximum so the two figures are not conflated.
-  const weekTotalCapacity = 450;
-  const rosterWeekCapacity = dailyCapacity * 5;
+  // Weekly occupancy uses the stated company ceiling; roster capacity is
+  // displayed separately because it is summed per technician per day.
+  const weekTotalCapacity = FAVORCOOL_WEEKLY_CAPACITY_MAX_HOURS;
   const todayBookedHours = next5Days[0]?.hoursBooked ?? 0;
 
   const kanbanCounts: Record<WorkflowStatus, number> = {
@@ -316,7 +315,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               used={weekBookedHours}
               total={weekTotalCapacity}
               unit="u"
-              subtitle={`Roostercapaciteit ${rosterWeekCapacity.toFixed(1)} u · ${appointments.length} kalenderafspraken`}
+              subtitle={`${appointments.length} kalenderafspraken · rooster: ${summary?.available_technicians ?? 0} tech, ${dailyCapacity.toFixed(1)} persoonsuren/dag`}
             />
           </div>
 

@@ -1,5 +1,6 @@
 import { AlertTriangle, ArrowRight, Bot, HelpCircle, Send, Sparkles, X } from 'lucide-react';
 import React, { useState } from 'react';
+import { FAVORCOOL_WEEKLY_CAPACITY_MAX_HOURS } from '../lib/capacity';
 import type { DashboardSummary, Job, WorkflowJob } from '../types';
 import { AIOrb, type AIOrbStatus } from './AIOrb';
 import type { NavRoute } from './Sidebar';
@@ -77,7 +78,7 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
       actionLabel = missingPhotoJobs.length > 0 ? 'Bekijk Werkbonnen' : 'Open Uitzonderingen';
       onAction = () => onNavigate(missingPhotoJobs.length > 0 ? 'planning-workflow' : 'uitzonderingen');
     } else if (q.includes('capaciteit') || q.includes('technieker')) {
-      answer = `Beschikbare capaciteit volgens actieve kennisbank: ${summary?.available_technicians ?? 0} techniekers met ${summary?.total_daily_capacity_hours ?? 0} uur dagcapaciteit. ${summary?.unplanned_jobs ?? 0} opdrachten zijn nog ongepland.`;
+      answer = `Roostercapaciteit volgens de actieve kennisbank: ${summary?.available_technicians ?? 0} techniekers met ${summary?.total_daily_capacity_hours ?? 0} persoonsuren per dag. Voor de weekplanning geldt daarnaast het opgegeven bedrijfsmaximum van ${FAVORCOOL_WEEKLY_CAPACITY_MAX_HOURS} uur per week; dat is een andere tijdsbasis. ${summary?.unplanned_jobs ?? 0} opdrachten zijn nog ongepland.`;
       actionLabel = 'Open Kalender';
       onAction = () => onNavigate('kalender');
     } else {
