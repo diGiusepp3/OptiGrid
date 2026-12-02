@@ -1876,10 +1876,9 @@ apiRouter.post('/whatsapp/handoff', async (req: Request, res: Response) => {
 apiRouter.get('/whatsapp/messages', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
   const jobId = String(req.query.jobId || '');
-  await cleanupExpiredWhatsAppProposalsForCompany(companyId);
-  const company = await db.prepare(`SELECT id, name FROM companies WHERE id = ?`).get<{ id: string; name: string }>(companyId);
-  const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ? AND (reference_code LIKE 'SIM-%' OR id LIKE 'fc_scenario_quote_%')`).get(jobId, companyId);
-  if (!company || company.name !== 'FavorCool' || !job) return res.status(404).json({ error: 'Testopdracht niet gevonden.' });
+  const company = await db.prepare(`SELECT id FROM companies WHERE id = ?`).get<{ id: string }>(companyId);
+  const job = await db.prepare(`SELECT id FROM jobs WHERE id = ? AND company_id = ?`).get(jobId, companyId);
+  if (!company || !job) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
   const rows = await db.prepare(`SELECT id, channel, sender, message, direction, created_at FROM job_communications WHERE company_id = ? AND job_id = ? AND channel = 'whatsapp' ORDER BY created_at ASC LIMIT 250`).all(companyId, jobId);
   res.json(rows);
 });
