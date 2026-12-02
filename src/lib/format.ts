@@ -68,6 +68,7 @@ export const SOURCE_LABELS: Record<ResultSourceType, string> = {
   csv_import: 'CSV-import',
   excel_import: 'Excel-import',
   json_import: 'JSON-import',
+  won_offer: 'Gewonnen offerte',
 };
 
 export const VALIDATION_LABELS: Record<ValidationStatus, string> = {

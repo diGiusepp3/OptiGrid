@@ -490,13 +490,19 @@ export default function App() {
     setPlanningRunning(true);
     setBannerMsg(null);
     try {
-      const batchJobs = jobId
-        ? jobs.filter((job) => job.id === jobId)
-        : jobs.filter((job) => !job.archived && ['ongepland', 'wacht_op_info', 'uitzondering'].includes(job.planning_status));
-
-      // Keep requests short. A single request for the whole queue can exceed proxy/browser
-      // timeouts while photo analysis calls OpenAI sequentially for every job.
-      const jobsToRun = batchJobs.length > 0 ? batchJobs : [undefined];
+      const queuedJobs = jobs
+        .filter((job) => !job.archived && ['ongepland', 'wacht_op_info', 'uitzondering'].includes(job.planning_status))
+        .sort((a, b) => {
+          const priority = { dringend: 0, hoog: 1, normaal: 2 };
+          return priority[a.priority] - priority[b.priority] || a.created_at.localeCompare(b.created_at);
+        });
+      const nextJob = jobId ? jobs.find((job) => job.id === jobId) : queuedJobs[0];
+      if (!nextJob) {
+        setBannerMsg({ type: 'err', text: 'Er staat geen ongeplande werkbon klaar om te verwerken.' });
+        return;
+      }
+      // P0 runs are deliberately one work order at a time. Other arrivals stay queued.
+      const jobsToRun = [nextJob];
       let completed = 0;
       let proposalCount = 0;
       let latestRun: PlanningRun | undefined;
@@ -672,7 +678,7 @@ export default function App() {
   const isPlatformAdmin = auth?.user?.role === 'platform_admin';
 
   useEffect(() => {
-    if (!isPlatformAdmin && route === 'bedrijven') navigateTo('dashboard');
+    if (!isPlatformAdmin && (route === 'bedrijven' || route === 'onboarding')) navigateTo('dashboard');
   }, [isPlatformAdmin, navigateTo, route]);
 
   const previewDataset = useMemo(
@@ -1075,6 +1081,7 @@ export default function App() {
 
             {route === 'ai-planner' && (
               <AIPlannerView
+                companyId={activeCompanyId}
                 jobs={effectiveJobs}
                 runs={effectiveRuns}
                 running={planningRunning}
@@ -1229,8 +1236,9 @@ export default function App() {
             onClose={() => setCopilotOpen(false)}
             summary={effectiveSummary}
             jobs={effectiveJobs}
+            technicians={effectiveTechnicians}
+            appointments={effectiveAppointments}
             workflowJobs={effectiveWorkflowJobs}
-            activeProvider={activeProvider}
             reducedMotion={reducedMotion}
             onNavigate={navigateTo}
             onStartPlanner={() => void handleRunPlanning(undefined, false)}

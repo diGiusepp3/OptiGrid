@@ -71,6 +71,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('alle');
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [createMode, setCreateMode] = useState<'manual' | 'won-offer'>('manual');
 
   // Create Job Form
   const [newCustomer, setNewCustomer] = useState('');
@@ -87,6 +88,9 @@ export const JobsView: React.FC<JobsViewProps> = ({
   const [newPrefs, setNewPrefs] = useState('');
   const [newSelectedDeviceId, setNewSelectedDeviceId] = useState('');
   const [newPriority, setNewPriority] = useState<'normaal' | 'hoog' | 'dringend'>('normaal');
+  const [newAdvisor, setNewAdvisor] = useState('');
+  const [signedOfferFile, setSignedOfferFile] = useState<File | null>(null);
+  const [offerPhotoFiles, setOfferPhotoFiles] = useState<File[]>([]);
   const [savingNew, setSavingNew] = useState(false);
 
   // Dossier State
@@ -169,15 +173,20 @@ export const JobsView: React.FC<JobsViewProps> = ({
 
   const handleCreateJob = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCustomer.trim()) return;
+    if (createMode === 'manual' && !newCustomer.trim()) return;
+    if (createMode === 'won-offer' && !signedOfferFile) {
+      setAnalyzeError('Selecteer de ondertekende offerte.');
+      return;
+    }
     setSavingNew(true);
     try {
       const chosenDevice = devices.find((d) => d.id === newSelectedDeviceId);
-      const created = await api.createJob({
+      const base = {
         company_id: companyId,
-        customer_name: newCustomer.trim(),
+        customer_name: newCustomer.trim() || 'Nog uit offerte te lezen',
         customer_email: newEmail.trim(),
         customer_phone: newPhone.trim(),
+        advisor_name: newAdvisor.trim(),
         installation_address: newAddress.trim(),
         postal_code: newPostal.trim(),
         city: newCity.trim(),
@@ -193,7 +202,29 @@ export const JobsView: React.FC<JobsViewProps> = ({
           : [],
         required_skills: chosenDevice ? chosenDevice.required_skills : [],
         technical_requirements: chosenDevice ? chosenDevice.installation_requirements : [],
-      });
+      };
+      let created: Job;
+      if (createMode === 'won-offer' && signedOfferFile) {
+        const files = [signedOfferFile, ...offerPhotoFiles];
+        const totalSize = files.reduce((total, file) => total + file.size, 0);
+        if (totalSize > 16 * 1024 * 1024) throw new Error('Offerte en foto’s zijn samen groter dan 16 MB.');
+        const toDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error(`Kon ${file.name} niet lezen.`));
+          reader.readAsDataURL(file);
+        });
+        const [offerData, ...photoData] = await Promise.all(files.map(toDataUrl));
+        const result = await api.createWonOffer({
+          ...base,
+          signed_offer: { filename: signedOfferFile.name, mime_type: signedOfferFile.type || 'application/pdf', data_url: offerData },
+          photos: offerPhotoFiles.map((file, index) => ({ filename: file.name, mime_type: file.type || 'image/jpeg', data_url: photoData[index] })),
+        });
+        created = result.job;
+        setAnalyzeError(result.duplicate ? 'Deze ondertekende offerte was al ontvangen. Bestaande werkbon geopend.' : null);
+      } else {
+        created = await api.createJob({ ...base, customer_name: newCustomer.trim() });
+      }
       setShowCreateModal(false);
       setNewCustomer('');
       setNewEmail('');
@@ -205,8 +236,13 @@ export const JobsView: React.FC<JobsViewProps> = ({
       setNewDuration('');
       setNewTeamSize('');
       setNewPrefs('');
+      setNewAdvisor('');
+      setSignedOfferFile(null);
+      setOfferPhotoFiles([]);
       await onRefresh();
       onSelectJob(created.id);
+    } catch (err: any) {
+      setAnalyzeError(err.message || 'De werkbon kon niet worden aangemaakt.');
     } finally {
       setSavingNew(false);
     }
@@ -564,6 +600,15 @@ export const JobsView: React.FC<JobsViewProps> = ({
                                   </span>
                                   <span className="font-mono text-slate-400">{formatDateTimeBE(d.created_at)}</span>
                                 </div>
+                                {d.has_file && (
+                                  <button type="button" className="mt-1 inline-flex items-center gap-1 text-[#118A70] dark:text-[#36D9AE]" onClick={async () => {
+                                    const file = await api.getJobDocumentContent(job.id, d.id);
+                                    const link = document.createElement('a');
+                                    link.href = file.data_url;
+                                    link.download = file.filename;
+                                    link.click();
+                                  }}><Download className="w-3 h-3" /> Origineel downloaden</button>
+                                )}
                                 {d.content_text && <p className="text-slate-600 dark:text-slate-300 mt-1">{d.content_text}</p>}
                               </div>
                             ))
@@ -987,12 +1032,13 @@ export const JobsView: React.FC<JobsViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setShowCreateModal(true)}
+            onClick={() => { setCreateMode('won-offer'); setNewCustomer(''); setNewIndoorCount(''); setNewOutdoorCount(''); setShowCreateModal(true); setAnalyzeError(null); }}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#36D9AE] hover:bg-[#2cc49b] text-[#0B1220] text-xs font-bold"
           >
             <Plus className="w-4 h-4" />
-            <span>Nieuwe opdracht</span>
+            <span>Nieuwe gewonnen offerte</span>
           </button>
+          <button type="button" onClick={() => { setCreateMode('manual'); setNewIndoorCount('1'); setNewOutdoorCount('1'); setShowCreateModal(true); setAnalyzeError(null); }} className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold">Nieuwe opdracht</button>
         </div>
       </div>
 
@@ -1132,17 +1178,37 @@ export const JobsView: React.FC<JobsViewProps> = ({
             className="w-full max-w-2xl rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111C30] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-lg font-bold text-[#0B1220] dark:text-[#F0F5F9]">Nieuwe installatie-opdracht</h2>
+              <h2 className="font-display text-lg font-bold text-[#0B1220] dark:text-[#F0F5F9]">{createMode === 'won-offer' ? 'Nieuwe gewonnen offerte' : 'Nieuwe installatie-opdracht'}</h2>
               <button type="button" onClick={() => setShowCreateModal(false)} className="text-xs text-slate-500">
                 Sluiten
               </button>
             </div>
 
+            {createMode === 'won-offer' && (
+              <div className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/20 p-4 space-y-3 text-xs">
+                <p className="text-slate-600 dark:text-slate-300">De originele offerte en foto’s worden bewaard. Selecteerbare PDF-tekst wordt automatisch aan het dossier toegevoegd; ingescande PDF’s blijven als origineel bewaard. Een identieke offerte maakt geen tweede bon aan.</p>
+                <div>
+                  <label className="block font-semibold mb-1">Ondertekende offerte (PDF of afbeelding) *</label>
+                  <input required type="file" accept="application/pdf,image/jpeg,image/png,image/webp" onChange={(e) => setSignedOfferFile(e.target.files?.[0] || null)} className="block w-full" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Offerte- en werffoto’s</label>
+                  <input type="file" multiple accept="image/jpeg,image/png,image/webp" onChange={(e) => setOfferPhotoFiles(Array.from(e.target.files || []))} className="block w-full" />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Adviseur</label>
+                  <input list="known-advisors" value={newAdvisor} onChange={(e) => setNewAdvisor(e.target.value)} placeholder="Kies of typ adviseur" className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2" />
+                  <datalist id="known-advisors">{Array.from(new Set(jobs.map((job) => job.advisor_name).filter(Boolean))).map((advisor) => <option key={advisor} value={advisor} />)}</datalist>
+                </div>
+                {analyzeError && <p role="alert" className="text-rose-600">{analyzeError}</p>}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <label className="block font-semibold mb-1">Klantnaam *</label>
+                <label className="block font-semibold mb-1">Klantnaam{createMode === 'manual' ? ' *' : ''}</label>
                 <input
-                  required
+                  required={createMode === 'manual'}
                   value={newCustomer}
                   onChange={(e) => setNewCustomer(e.target.value)}
                   placeholder="bv. Familie Janssens"

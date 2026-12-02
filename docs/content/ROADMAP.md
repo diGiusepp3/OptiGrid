@@ -1,62 +1,41 @@
-﻿# Roadmap en eerstvolgende stappen
+# OptiGrid-roadmap — installatieflow eerst
 
-**Interne demo: 5–6 december 2026 · overleg: 16–17 december 2026**
+**Doel:** één installatiebon aantoonbaar van ondertekende offerte naar bevestigde afspraak en uitvoering brengen. Nieuwe productontwikkeling buiten deze flow staat stil totdat dit proces betrouwbaar getest is.
 
-Deze roadmap is een voorstel voor verificatie en besluitvorming, geen goedgekeurd budget of leveringsgarantie. De prioriteit is een eerlijke, herhaalbare demo van wat werkelijk beschikbaar is.
+## Kernflow
 
-| Moment | Werkspoor | Resultaat / exitbewijs |
+Adviseur wint klant → offerte en foto’s worden ontvangen → OptiGrid maakt één bon aan → technische analyse stelt alleen resterende vragen → de bestaande deterministische planner zoekt haalbare ploegen en tijdsloten → klant kiest → bevestiging wordt atomair vastgelegd → Kanban, dashboard en agenda synchroniseren.
+
+## P0-volgorde en exitbewijs
+
+| Stap | Werk | Exitbewijs |
 |---|---|---|
-| Nu-3 dec | Demo-baseline vastzetten | Bevestig commit/hash, configuratie, testdatabase en fotoherkomst; de lokale workflow is geintegreerd maar niet uitgerold. |
-| 2–4 dec | Geïsoleerde workflow review | Controleer advies/goedkeuring/boekingslink in de actieve werkboom met disposable MySQL-testdata; bekijk migratie, auth en echte UI. Geen productie-uitrol. |
-| 3–4 dec | Demo-runbook en inhoud | Kies synthetische casus, leg feiten/aannames en verwachte uitsluitingen vast, documenteer fallback bij mislukte stap. |
-| 5–6 dec | Interne demonstratie | Toon actieve app-functies; toon klantboekingsflow alleen na end-to-end verificatie in een geïsoleerde omgeving. |
-| 7–11 dec | Kritieke gaten sluiten | Auth/tenantnegatieve tests, MySQL-concurrency, migratie/backfill en browserworkflow op disposable omgeving; testbewijs en issues bewaren. |
-| 12–15 dec | Managementpakket finaliseren | Beslis eigenaarschap, integratiegesprek, risicoboodschap, demoomgeving en wie technische vragen beantwoordt. |
-| 16–17 dec | Managementoverleg | Presenteer huidige status, gecontroleerde visie, open besluiten en volgende pilotvalidatiestap. Maak geen roadmapcommitment namens Nova. |
+| 1 | Werkplek en URL-routing | Directe routes, refresh, browsergeschiedenis, één/twee/drie schermprofiel en gedeelde sessie bewezen in Firefox. |
+| 2 | Offerte-instroom | Ondertekende offerte en meerdere foto’s opgeslagen; adviseur en bekende klantgegevens gekoppeld; identieke offerte levert geen tweede bon op; nieuwe bon staat op Te plannen. |
+| 3 | Eén-bonwachtrij | Persistente status, maximaal één actieve analyse/planning per bedrijf, pause/resume tussen bonnen en herstel na serverherstart bewezen. Wachten op antwoord of klantkeuze blokkeert de wachtrij niet. |
+| 4 | Technische voorbereiding | Vastgestelde feiten, schattingen en ontbrekende informatie gescheiden; fotogebonden vragen worden opgeslagen en antwoorden hervatten de workflow zonder volledige heranalyse. |
+| 5 | Bestaande planner | OR-Tools gebruikt werkelijke ploegvaardigheden, capaciteit, agenda, reistijd, blokkades en afwezigheden; redenen voor geschikte/uitgesloten teams zijn zichtbaar. |
+| 6 | Klantboeking | Persoonlijke link is maximaal vijf dagen geldig; alleen interne ontvangers tijdens tests; actuele beschikbaarheid wordt bij bevestiging opnieuw en atomair gevalideerd. |
+| 7 | Drie schermen live | Kanban, control center en agenda tonen dezelfde serverstatus; boekingsbevestiging verschijnt zonder handmatige refresh. |
+| 8 | Praktijktest | Eén geautoriseerde historische bon doorloopt ontvangst tot bevestigde afspraak; pas na herstel van fouten volgen vier bonnen één voor één. |
 
-## Prioriteitsvolgorde
+## Huidige implementatiestatus
 
-1. **Eén bron van waarheid voor demo:** commit/hash, configuratie, database en testdata vastleggen.
-2. **Data- en plannerkwaliteit:** werkboninvoer, unitcount, merkcompetenties, werkduur, beschikbaarheid en reden bij geen voorstel.
-3. **Workflow end-to-end:** de code is lokaal geintegreerd; verifieer foto-/voorbereidingsgate, goedkeuring, tokenlink, actuele VM/NM/DAG-slots, dubbele boeking en kalenderupdate.
-4. **Toegangs- en herstelbewijs:** negatieve tenanttoegang, secrets, logging, migratie en rollback/restore.
-5. **Nova-interoperabiliteit:** contractworkshop met Nova-eigenaren vóór adapterbouw of technologiekeuze.
-6. **Bedrijfsanalist:** afzonderlijk discovery-/privacytraject; niet parallel als demo blocker lanceren.
+- Bestaande routed views, werkplekprofielen, vensterhergebruik en browser-synchronisatie zijn aanwezig in de codebase.
+- De plannerknop en operationele AI Planner zijn aangepast naar één ongeplande bon per start.
+- Serververgrendeling voorkomt parallelle planneracties; een persistente bedrijfsslotrij wordt toegevoegd voor gedeelde serverinstantie en herstel.
+- Er is een nieuwe invoer voor gewonnen offertes met adviseur, klant-/werfgegevens, originele offerte, meerdere foto’s en deduplicatie op offertehash. Originele bestanden worden alleen via een geauthenticeerde downloadroute beschikbaar gemaakt. Selecteerbare PDF-tekst wordt uitgelezen en duidelijk gelabelde klant-, contact-, adres-, unit- en productvelden worden voorzichtig ingevuld; gescande PDF’s krijgen geen OCR.
+- De volledigheid van extractie op echte offerteformaten, automatische analyse zonder handmatige start, de elf-staps backendstatusmapping en automatisch versturen van boekingsuitnodigingen zijn nog niet bewezen als end-to-end-flow.
+- De klantboekingsflow en bestaande agenda/planner zijn beschikbaar, maar vereisen nog geïsoleerde concurrency- en browserverificatie.
 
-## Fasepoorten
+## Test- en dataregels
 
-```mermaid
-flowchart LR
-  P0[Lokale synthetische demo] --> Gate1{Functionele review}
-  Gate1 -->|goedgekeurd| Test[Geïsoleerde integratie- en securitytests]
-  Gate1 -->|feedback| P0
-  Test --> Gate2{Eigenaarschap en acceptatie}
-  Gate2 -->|formeel besluit| Pilot[Beperkte pilot, na aparte toestemming]
-  Gate2 -->|open| Plan[Contracten, risico's en budget bepalen]
-  Pilot --> Nova[Nova-aansluiting alleen na platformcontract]
-```
+- De bereikbare FavorCool-database is niet als geïsoleerde testdatabase aangetoond. Voer daarop geen reset, testboeking, klantbericht of destructieve wijziging uit.
+- Een planningreset mag alleen na een verifieerbare backup én bewijs dat de database uitsluitend testdata bevat.
+- Geen echte klantcommunicatie, betaalde AI-testen, BLOX-wijzigingen of productie-uitrol tijdens de P0-testfase.
+- Gebruik voor de eerste volledige proef één historische installatiebon waarvan de eigenaar het gebruik voor dit doel bevestigt. Tot die bevestiging is een synthetische, geïsoleerde fixture de veilige optie.
+- Rapporteer alleen resultaten die in de geïsoleerde omgeving werkelijk zijn uitgevoerd.
 
-## Buiten de eerstvolgende release
+## Scope freeze
 
-Geen Entra-integratie, Nova SDK/MCP, Bronze/Silver/Gold-pipeline, multi-sectorlancering, automatische opnameverwerking, autonome release, echte klantmessaging of production deploy zolang daarvoor geen contract, eigenaar, securitybewijs en expliciete goedkeuring bestaat.
-
-## P0 — Werkplek en URL-routing (2 december 2026)
-
-**Status: geïmplementeerd; lokale lint-, build-, unit- en browserchecks geslaagd.**
-
-- Een vaste URL voor iedere bestaande app-pagina, met browsergeschiedenis, refresh en directe detailkoppelingen.
-- Persoonlijk profiel voor één, twee of drie schermen.
-- Herbruikbare Kanban-, dashboard- en agendaweergaven in benoemde Firefox-vensters.
-- Synchronisatie van tenantselectie, werkbonnen, planning en sessie tussen vensters.
-- Blokkering van dubbele planningsruns die vanuit meerdere vensters gestart worden.
-- Periodieke verversing zodat klantbevestigingen zonder paginareload zichtbaar worden.
-
-### Volgende verificatie
-
-- Bevestig vensterplaatsing op één, twee en drie fysieke schermen met de uiteindelijke Firefox-configuratie.
-- Valideer dezelfde flows met echte tenantrollen en de MySQL-omgeving.
-- Geen productie-uitrol gedaan in deze fase.
-
-### Buiten deze fase
-
-- Storingplanning en storingsmonteurs worden pas in een volgende ontwikkelfase opgepakt.
+Geen storingplanning of storingstechniekers, storing.favorcool.be-integratie, Model Factory, modeltraining, autonome agents, externe platformintegraties of breed redesign totdat de installatieflow de P0-exitbewijzen heeft gehaald. Storingsbonnen horen later via `storing.favorcool.be` in een afzonderlijk instroomproces.

@@ -44,6 +44,10 @@ test('MySQL schema creates the application tables without importing operational 
   assert.match(schema, /calendar_color CHAR\(7\) NOT NULL DEFAULT '#22C55E'/);
   assert.match(schema, /CREATE TABLE IF NOT EXISTS technicians \([\s\S]*?calendar_color CHAR\(7\) NOT NULL DEFAULT '#22C55E'/);
   assert.match(schema, /CREATE TABLE IF NOT EXISTS jobs/);
+  assert.match(schema, /advisor_name LONGTEXT NOT NULL DEFAULT/);
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS won_offer_intake_keys/);
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS planner_company_locks/);
+  assert.match(schema, /file_data_url LONGTEXT NOT NULL DEFAULT/);
   assert.match(schema, /company_id VARCHAR\(191\) NOT NULL/);
   assert.match(schema, /FOREIGN KEY \(company_id\) REFERENCES companies \(id\) ON DELETE CASCADE/);
   assert.match(schema, /FOREIGN KEY \(company_id, job_id\) REFERENCES jobs \(company_id, id\) ON DELETE CASCADE/);

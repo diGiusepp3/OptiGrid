@@ -185,7 +185,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ? sections
     : sections.map((section) => ({
         ...section,
-        items: section.items.filter((item) => item.id !== 'bedrijven'),
+        items: section.items.filter((item) => item.id !== 'bedrijven' && item.id !== 'onboarding'),
       }));
   const activeCompany = companies.find((c) => c.id === activeCompanyId);
 

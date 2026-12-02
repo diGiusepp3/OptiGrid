@@ -34,14 +34,33 @@ import { validatedPhotoQuestionHash } from './photo-question-cache.ts';
 import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWorkers } from './whatsapp-queue.ts';
 import { isWhatsAppSlotExpired, whatsappSlotExpiresAt, WHATSAPP_PRECONSENT_APPOINTMENT_STATUS, WHATSAPP_PRECONSENT_JOB_STATUS } from './whatsapp-reservation.ts';
 import { isWhatsAppCustomerAnswerComplete } from './whatsapp-answer.ts';
+import { extractOfferFields } from './offer-extract.ts';
 import { approvedTeamMatches, canTransitionWorkflow, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired, isValidWorkflowState, workflowStates } from './workflow-security.ts';
 
 export const apiRouter = express.Router();
+const activePlannerCompanyLocks = new Set<string>();
+
+async function acquirePersistentPlannerLock(companyId: string, jobId: string): Promise<string | null> {
+  const token = crypto.randomBytes(24).toString('hex');
+  return db.transaction(async (tx) => {
+    await tx.prepare(`INSERT IGNORE INTO planner_company_locks (company_id, active_job_id, lock_token, locked_at, paused) VALUES (?, NULL, NULL, NULL, 0)`).run(companyId);
+    const row = await tx.prepare(`SELECT lock_token, paused FROM planner_company_locks WHERE company_id = ? FOR UPDATE`).get<any>(companyId);
+    if (!row || row.lock_token || Boolean(row.paused)) return null;
+    await tx.prepare(`UPDATE planner_company_locks SET active_job_id = ?, lock_token = ?, locked_at = ? WHERE company_id = ?`).run(jobId, token, nowIso(), companyId);
+    return token;
+  });
+}
+
+async function releasePersistentPlannerLock(companyId: string, token: string | null): Promise<void> {
+  if (!token) return;
+  await db.prepare(`UPDATE planner_company_locks SET active_job_id = NULL, lock_token = NULL, locked_at = NULL WHERE company_id = ? AND lock_token = ?`).run(companyId, token);
+}
 
 export async function recoverInterruptedPlanningRuns(): Promise<void> {
   const completedAt = nowIso();
   await db.prepare(`UPDATE planning_runs SET status = 'mislukt', summary_text = ?, completed_at = ? WHERE status = 'actief'`)
     .run('De server is herstart voordat deze synchrone planningrun was afgerond.', completedAt);
+  await db.prepare(`UPDATE planner_company_locks SET active_job_id = NULL, lock_token = NULL, locked_at = NULL`).run();
 }
 
 const publicBookingRate = new Map<string, { count: number; resetAt: number }>();
@@ -304,7 +323,7 @@ async function enforceTenantScope(req: Request, res: Response, next: express.Nex
 
   const [root, resourceId] = req.path.split('/').filter(Boolean);
   const table = root ? tenantResourceTables[root] : undefined;
-  if (table && resourceId && !['extract'].includes(resourceId)) {
+  if (table && resourceId && !['extract', 'won-offer'].includes(resourceId)) {
     if (!(await belongsToTenant(table, resourceId, companyId))) {
       res.status(404).json({ error: 'Gegeven niet gevonden.' }); return;
     }
@@ -354,15 +373,16 @@ async function saveWorkflowEvent(companyId: string, jobId: string, eventType: st
 
 function createBookingToken(): string { return crypto.randomBytes(32).toString('hex'); }
 function bookingLinkExpiry(): Date {
-  const configured = Number(process.env.BOOKING_LINK_TTL_HOURS || 168);
-  const hours = Number.isFinite(configured) ? Math.max(1, Math.min(720, Math.floor(configured))) : 168;
+  const configured = Number(process.env.BOOKING_LINK_TTL_HOURS || 120);
+  const hours = Number.isFinite(configured) ? Math.max(1, Math.min(120, Math.floor(configured))) : 120;
   return new Date(Date.now() + hours * 3_600_000);
 }
 
 apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
   const rows = await db.prepare(`
-    SELECT j.*, wa.id AS latest_advice_id, wa.status AS latest_advice_status, wa.summary_text AS latest_advice_summary,
+    SELECT j.*, (SELECT MAX(al.created_at) FROM activity_logs al WHERE al.entity_id = j.id) AS latest_activity_at,
+      wa.id AS latest_advice_id, wa.status AS latest_advice_status, wa.summary_text AS latest_advice_summary,
       JSON_UNQUOTE(JSON_EXTRACT(wa.advice_json, '$.approved_teams[0].team_id')) AS proposed_team_id, t.name AS proposed_team_name
     FROM jobs j
     LEFT JOIN workflow_advice wa ON wa.id = (SELECT wa2.id FROM workflow_advice wa2 WHERE wa2.company_id = j.company_id AND wa2.job_id = j.id ORDER BY wa2.version DESC LIMIT 1)
@@ -380,12 +400,13 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
     if (Number(questions?.c)) missing.push(`${questions.c} open technische vraag/vragen`);
     jobs.push({
       id: row.id, company_id: row.company_id, reference_code: row.reference_code, customer_name: row.customer_name,
-      city: row.city, description: row.description, products: safeJsonParse(row.products_json, []),
+      city: row.city, advisor_name: row.advisor_name || '', outdoor_unit_count: row.outdoor_unit_count, description: row.description, products: safeJsonParse(row.products_json, []),
       indoor_unit_count: row.indoor_unit_count, estimated_duration_minutes: row.estimated_duration_minutes,
       workflow_status: row.workflow_status, workflow_version: Number(row.workflow_version || 1),
       latest_advice_id: row.latest_advice_id || null, latest_advice_status: row.latest_advice_status || null,
       proposed_team_name: row.proposed_team_name || null, missing_information: missing,
       next_action: ({ nieuw_binnengekomen: 'Neem in voorbereiding', in_voorbereiding: 'Controleer dossier en start AI-planner', ai_planner: row.latest_advice_status === 'pending' ? 'Beoordeel planningsadvies' : 'Genereer planningsadvies', in_afwachting: 'Wacht op klantbevestiging', ingepland: 'Installatie uitvoeren' } as Record<string,string>)[row.workflow_status],
+      last_activity_at: row.latest_activity_at || row.updated_at,
       updated_at: row.updated_at,
     });
   }
@@ -434,6 +455,17 @@ apiRouter.post('/jobs/:id/workflow', async (req: Request, res: Response) => {
 
 apiRouter.post('/jobs/:id/planning-advice', async (req: Request, res: Response) => {
   const companyId = String(req.body?.company_id || '');
+  if (!companyId) return res.status(400).json({ error: 'company_id ontbreekt.' });
+  if (activePlannerCompanyLocks.has(companyId)) return res.status(409).json({ error: 'Er wordt al één werkbon verwerkt voor dit bedrijf.', code: 'PLANNER_BUSY' });
+  activePlannerCompanyLocks.add(companyId);
+  let persistentLockToken: string | null;
+  try { persistentLockToken = await acquirePersistentPlannerLock(companyId, req.params.id); }
+  catch (error) { activePlannerCompanyLocks.delete(companyId); throw error; }
+  if (!persistentLockToken) {
+    activePlannerCompanyLocks.delete(companyId);
+    return res.status(409).json({ error: 'Er wordt al één werkbon verwerkt voor dit bedrijf.', code: 'PLANNER_BUSY' });
+  }
+  try {
   const started = await db.transaction(async (tx) => {
     const current = await tx.prepare(`SELECT * FROM jobs WHERE company_id = ? AND id = ? FOR UPDATE`).get<any>(companyId, req.params.id);
     if (!current) return { status: 'missing' as const };
@@ -490,6 +522,10 @@ apiRouter.post('/jobs/:id/planning-advice', async (req: Request, res: Response) 
     await saveWorkflowEvent(companyId, req.params.id, 'planning_advice_generated', result.run.status, 'De deterministische planningsengine controleerde het dossier, de aanwezigheid van een werffoto, kennis, ploegvoorwaarden en beschikbaarheid. De foto-inhoud of route is niet visueel geverifieerd.', { run_id: result.run.id, advice_id: adviceId, advice_version: version, duration_minutes: duration, duration_source: durationSource, approved_teams: approvedTeams, assumptions: advice.assumptions, rejected_candidates: advice.candidate_rejections, photo_count: input.photos.length, photo_content_verified: false }, result.run.id, tx);
   });
   res.status(201).json({ advice: { id: adviceId, version, status: 'pending', summary, ...advice }, run_id: result.run.id, workflow_steps: result.run.workflow_steps, events: result.run.events });
+  } finally {
+    activePlannerCompanyLocks.delete(companyId);
+    await releasePersistentPlannerLock(companyId, persistentLockToken);
+  }
 });
 
 apiRouter.post('/jobs/:id/planning-advice/:adviceId/decision', async (req: Request, res: Response) => {
@@ -2708,9 +2744,9 @@ apiRouter.post('/jobs', async (req: Request, res: Response) => {
       installation_address, postal_code, city, description, products_json,
       indoor_unit_count, outdoor_unit_count, technical_requirements_json,
       required_skills_json, required_resources_json, estimated_duration_minutes,
-      suggested_team_size, customer_preferences, planning_status, ai_analysis_json,
+      suggested_team_size, customer_preferences, advisor_name, planning_status, ai_analysis_json,
       ai_analysis_validated, priority, source, archived, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, 0, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, 0, ?, ?)
   `).run(
     id,
     b.company_id,
@@ -2731,6 +2767,7 @@ apiRouter.post('/jobs', async (req: Request, res: Response) => {
     b.estimated_duration_minutes ? Number(b.estimated_duration_minutes) : null,
     b.suggested_team_size ? Number(b.suggested_team_size) : null,
     b.customer_preferences || '',
+    b.advisor_name || '',
     b.planning_status || 'ongepland',
     b.priority || 'normaal',
     b.source || 'handmatige_invoer',
@@ -2741,6 +2778,91 @@ apiRouter.post('/jobs', async (req: Request, res: Response) => {
   res.status(201).json(mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id)));
 });
 
+apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
+  const b = req.body || {};
+  const companyId = String(b.company_id || '');
+  const offer = b.signed_offer as { filename?: string; mime_type?: string; data_url?: string; extracted_text?: string } | undefined;
+  const photos = Array.isArray(b.photos) ? b.photos as { filename?: string; mime_type?: string; data_url?: string }[] : [];
+  if (!companyId) return res.status(400).json({ error: 'Bedrijf is verplicht.' });
+  if (!offer?.filename || !offer.data_url || !/^data:(application\/pdf|image\/(jpeg|png|webp));base64,/i.test(offer.data_url)) {
+    return res.status(400).json({ error: 'Voeg de ondertekende offerte toe als PDF, JPG, PNG of WebP.' });
+  }
+  if (photos.some((photo) => !photo.data_url || !/^data:image\/(jpeg|png|webp);base64,/i.test(photo.data_url))) {
+    return res.status(400).json({ error: 'Offertefoto’s moeten JPG, PNG of WebP zijn.' });
+  }
+  const totalEncodedSize = [offer.data_url, ...photos.map((photo) => photo.data_url || '')].reduce((sum, item) => sum + item.length, 0);
+  if (totalEncodedSize > 22_000_000) return res.status(413).json({ error: 'De offerte en foto’s samen zijn te groot (maximaal ongeveer 16 MB).' });
+
+  const offerHash = crypto.createHash('sha256').update(offer.data_url).digest('hex');
+  const offerDataUrl = offer.data_url;
+  let extractedOfferText = String(offer.extracted_text || '').slice(0, 100_000);
+  if (!extractedOfferText && /^application\/pdf$/i.test(offer.mime_type || '')) {
+    try {
+      const { extractPdfTextFromDataUrl } = await import('./pdf-text.ts');
+      extractedOfferText = await extractPdfTextFromDataUrl(offerDataUrl);
+    } catch (error) {
+      console.warn('[OptiGrid] PDF-tekstextractie overgeslagen', { reason: error instanceof Error ? error.name : 'unknown' });
+    }
+  }
+  const extractedFields = extractOfferFields(extractedOfferText);
+  const previous = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, offerHash);
+  if (previous) return res.status(200).json({ job: mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(previous.job_id, companyId)), duplicate: true });
+
+  const jobId = uid('job');
+  const timestamp = nowIso();
+  const reference = `OG-${new Date().getFullYear()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  try {
+    await db.transaction(async (tx) => {
+      const providedName = String(b.customer_name || '').trim();
+      const customerName = !providedName || providedName === 'Nog uit offerte te lezen' ? extractedFields.customer_name || 'Nog uit offerte te lezen' : providedName;
+      const products = Array.isArray(b.products) ? [...b.products] : [];
+      if (!products.length && extractedFields.product_name) products.push({ name: extractedFields.product_name, quantity: 1 });
+      await tx.prepare(`INSERT INTO jobs (
+        id, company_id, reference_code, customer_name, customer_email, customer_phone, installation_address, postal_code, city,
+        description, products_json, indoor_unit_count, outdoor_unit_count, technical_requirements_json, required_skills_json,
+        required_resources_json, estimated_duration_minutes, suggested_team_size, customer_preferences, advisor_name,
+        planning_status, workflow_status, workflow_version, ai_analysis_json, ai_analysis_validated, priority, source, archived, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', NULL, NULL, ?, ?, 'ongepland', 'nieuw_binnengekomen', 1, NULL, 0, ?, 'won_offer', 0, ?, ?)`)
+        .run(
+          jobId, companyId, reference, customerName, b.customer_email || extractedFields.customer_email || '', b.customer_phone || extractedFields.customer_phone || '',
+          b.installation_address || extractedFields.installation_address || '', b.postal_code || extractedFields.postal_code || '', b.city || extractedFields.city || '', b.description || '', JSON.stringify(products),
+          b.indoor_unit_count === '' || b.indoor_unit_count == null ? extractedFields.indoor_unit_count ?? null : Number(b.indoor_unit_count),
+          b.outdoor_unit_count === '' || b.outdoor_unit_count == null ? extractedFields.outdoor_unit_count ?? null : Number(b.outdoor_unit_count),
+          b.customer_preferences || '', b.advisor_name || '', b.priority || 'normaal', timestamp, timestamp
+        );
+      const documentId = uid('doc');
+      await tx.prepare(`INSERT INTO job_documents (id, company_id, job_id, filename, doc_type, file_hash, mime_type, file_data_url, content_text, extracted_json, created_at)
+        VALUES (?, ?, ?, ?, 'offerte', ?, ?, ?, ?, NULL, ?)`)
+        .run(documentId, companyId, jobId, offer.filename || 'ondertekende-offerte.pdf', offerHash, offer.mime_type || 'application/pdf', offerDataUrl, extractedOfferText, timestamp);
+      if (Object.keys(extractedFields).length) {
+        await tx.prepare(`UPDATE job_documents SET extracted_json = ? WHERE id = ?`).run(JSON.stringify(extractedFields), documentId);
+      }
+      const analysisImages = offer.mime_type?.startsWith('image/')
+        ? [{ filename: offer.filename, mime_type: offer.mime_type, data_url: offerDataUrl }, ...photos]
+        : photos;
+      for (const photo of analysisImages) {
+        const hash = crypto.createHash('sha256').update(String(photo.data_url)).digest('hex');
+        const duplicate = await tx.prepare(`SELECT id FROM job_photos WHERE company_id = ? AND job_id = ? AND file_hash = ?`).get(companyId, jobId, hash);
+        if (duplicate) continue;
+        await tx.prepare(`INSERT INTO job_photos (id, company_id, job_id, filename, mime_type, file_hash, data_url, analysis_json, analysis_source, validated, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?)`)
+          .run(uid('pho'), companyId, jobId, photo.filename || 'offertefoto', photo.mime_type || 'image/jpeg', hash, String(photo.data_url), timestamp);
+      }
+      await saveWorkflowEvent(companyId, jobId, 'won_offer_received', 'voltooid', 'Ondertekende offerte ontvangen; werkbon staat klaar voor technische voorbereiding.', { reference_code: reference, photo_count: analysisImages.length }, null, tx);
+      await tx.prepare(`INSERT INTO won_offer_intake_keys (company_id, offer_hash, job_id, created_at) VALUES (?, ?, ?, ?)`)
+        .run(companyId, offerHash, jobId, timestamp);
+    });
+  } catch (error: any) {
+    if (error?.code === 'ER_DUP_ENTRY' || error?.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || error?.code === 'SQLITE_CONSTRAINT') {
+      const raced = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, offerHash);
+      if (raced) return res.status(200).json({ job: mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(raced.job_id, companyId)), duplicate: true });
+    }
+    throw error;
+  }
+  await logActivity(companyId, req.authUser?.displayName || 'Adviseur', 'Gewonnen offerte ontvangen', 'job', jobId, `${reference} · ${String(b.customer_name || extractedFields.customer_name || 'Nog uit offerte te lezen').trim()}`, 'won_offer');
+  res.status(201).json({ job: mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(jobId, companyId)), duplicate: false });
+});
+
 apiRouter.put('/jobs/:id', async (req: Request, res: Response) => {
   const b = req.body || {};
   const ex = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
@@ -2748,7 +2870,7 @@ apiRouter.put('/jobs/:id', async (req: Request, res: Response) => {
   const ts = nowIso();
   await db.prepare(`
     UPDATE jobs SET
-      customer_name=?, customer_email=?, customer_phone=?, installation_address=?, postal_code=?, city=?,
+      customer_name=?, customer_email=?, customer_phone=?, installation_address=?, postal_code=?, city=?, advisor_name=?,
       description=?, products_json=?, indoor_unit_count=?, outdoor_unit_count=?,
       technical_requirements_json=?, required_skills_json=?, required_resources_json=?,
       estimated_duration_minutes=?, suggested_team_size=?, customer_preferences=?,
@@ -2761,6 +2883,7 @@ apiRouter.put('/jobs/:id', async (req: Request, res: Response) => {
     b.installation_address ?? ex.installation_address,
     b.postal_code ?? ex.postal_code,
     b.city ?? ex.city,
+    b.advisor_name ?? ex.advisor_name ?? '',
     b.description ?? ex.description,
     b.products ? JSON.stringify(b.products) : ex.products_json,
     b.indoor_unit_count !== undefined ? (b.indoor_unit_count === null || b.indoor_unit_count === '' ? null : Number(b.indoor_unit_count)) : ex.indoor_unit_count,
@@ -2790,7 +2913,7 @@ apiRouter.get('/jobs/:id/details', async (req: Request, res: Response) => {
   const jobRow = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
   if (!jobRow) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
   const photos = (await db.prepare(`SELECT * FROM job_photos WHERE job_id = ? ORDER BY created_at DESC`).all(req.params.id) as any[]).map(mapPhoto);
-  const documents = (await db.prepare(`SELECT * FROM job_documents WHERE job_id = ? ORDER BY created_at DESC`).all(req.params.id) as any[]).map((d) => ({
+  const documents = (await db.prepare(`SELECT id, company_id, job_id, filename, doc_type, file_hash, mime_type, content_text, extracted_json, CASE WHEN file_data_url <> '' THEN 1 ELSE 0 END AS has_file, created_at FROM job_documents WHERE job_id = ? ORDER BY created_at DESC`).all(req.params.id) as any[]).map((d) => ({
     ...d,
     extracted: safeJsonParse(d.extracted_json, null),
   }));
@@ -2813,6 +2936,13 @@ apiRouter.get('/jobs/:id/details', async (req: Request, res: Response) => {
     runs,
     history,
   });
+});
+
+apiRouter.get('/jobs/:id/documents/:documentId/content', async (req: Request, res: Response) => {
+  const document = await db.prepare(`SELECT filename, mime_type, file_data_url FROM job_documents WHERE id = ? AND job_id = ?`).get<any>(req.params.documentId, req.params.id);
+  if (!document || !document.file_data_url) return res.status(404).json({ error: 'Documentinhoud niet beschikbaar.' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ filename: document.filename, mime_type: document.mime_type, data_url: document.file_data_url });
 });
 
 apiRouter.post('/jobs/:id/photos', async (req: Request, res: Response) => {
@@ -2984,11 +3114,26 @@ async function persistJobCodexAnalysis(jobId: string, forceRefresh = false, plan
 }
 
 apiRouter.post('/jobs/:id/analyze', async (req: Request, res: Response) => {
+  const job = await db.prepare(`SELECT company_id FROM jobs WHERE id = ?`).get<any>(req.params.id);
+  if (!job) return res.status(404).json({ error: 'Opdracht niet gevonden.' });
+  const companyId = String(job.company_id);
+  if (activePlannerCompanyLocks.has(companyId)) return res.status(409).json({ error: 'Er wordt al één werkbon verwerkt voor dit bedrijf.', code: 'PLANNER_BUSY' });
+  activePlannerCompanyLocks.add(companyId);
+  let lockToken: string | null;
+  try { lockToken = await acquirePersistentPlannerLock(companyId, req.params.id); }
+  catch (error) { activePlannerCompanyLocks.delete(companyId); throw error; }
+  if (!lockToken) {
+    activePlannerCompanyLocks.delete(companyId);
+    return res.status(409).json({ error: 'Verwerking is gepauzeerd of een andere werkbon is actief.', code: 'PLANNER_BUSY' });
+  }
   try {
     const resData = await persistJobCodexAnalysis(req.params.id, Boolean(req.body?.forceRefresh));
     res.json(resData);
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Codex CLI-analyse mislukt.' });
+  } finally {
+    activePlannerCompanyLocks.delete(companyId);
+    await releasePersistentPlannerLock(companyId, lockToken);
   }
 });
 
@@ -3217,6 +3362,17 @@ apiRouter.post('/ai-questions/:id/archive', async (req: Request, res: Response) 
 
 // ---------------- SCHEDULER & OPTIGRID LIVE ----------------
 apiRouter.post('/planner/run', async (req: Request, res: Response) => {
+  const lockCompanyId = String(req.body?.company_id || '');
+  if (!lockCompanyId) return res.status(400).json({ error: 'company_id ontbreekt.' });
+  if (activePlannerCompanyLocks.has(lockCompanyId)) return res.status(409).json({ error: 'Er wordt al één werkbon verwerkt voor dit bedrijf.', code: 'PLANNER_BUSY' });
+  activePlannerCompanyLocks.add(lockCompanyId);
+  let persistentRunLockToken: string | null;
+  try { persistentRunLockToken = await acquirePersistentPlannerLock(lockCompanyId, String(req.body?.job_id || 'queue')); }
+  catch (error) { activePlannerCompanyLocks.delete(lockCompanyId); throw error; }
+  if (!persistentRunLockToken) {
+    activePlannerCompanyLocks.delete(lockCompanyId);
+    return res.status(409).json({ error: 'Er wordt al één werkbon verwerkt voor dit bedrijf.', code: 'PLANNER_BUSY' });
+  }
   let processingRunId: string | null = null;
   try {
   const { company_id, job_id, simulation_mode, target_start_date, trigger_source } = req.body || {};
@@ -3224,11 +3380,12 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
 
   const jobsToPlan: Job[] = job_id
     ? ([await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(job_id, company_id)].filter(Boolean).map(mapJob))
-    : (await db.prepare(`SELECT * FROM jobs WHERE company_id = ? AND archived = 0 AND planning_status IN ('ongepland', 'wacht_op_info', 'uitzondering') ORDER BY CASE priority WHEN 'dringend' THEN 0 WHEN 'hoog' THEN 1 ELSE 2 END, created_at ASC`).all(company_id) as any[]).map(mapJob);
+    : (await db.prepare(`SELECT * FROM jobs WHERE company_id = ? AND archived = 0 AND planning_status = 'ongepland' ORDER BY CASE priority WHEN 'dringend' THEN 0 WHEN 'hoog' THEN 1 ELSE 2 END, created_at ASC LIMIT 1`).all(company_id) as any[]).map(mapJob);
 
   if (jobsToPlan.length === 0) {
     return res.status(400).json({ error: 'Geen ongeplande opdrachten gevonden om te verwerken.' });
   }
+  await db.prepare(`UPDATE planner_company_locks SET active_job_id = ? WHERE company_id = ? AND lock_token = ?`).run(jobsToPlan[0].id, lockCompanyId, persistentRunLockToken);
 
   const technicians = (await db.prepare(`SELECT * FROM technicians WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapTechnician);
   const teams = (await db.prepare(`SELECT * FROM teams WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapTeam);
@@ -3429,6 +3586,9 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
         run_id: processingRunId,
       });
     }
+  } finally {
+    activePlannerCompanyLocks.delete(lockCompanyId);
+    await releasePersistentPlannerLock(lockCompanyId, persistentRunLockToken);
   }
 });
 
@@ -3436,6 +3596,21 @@ apiRouter.get('/planner/runs', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
   const rows = await db.prepare(`SELECT * FROM planning_runs WHERE company_id = ? ORDER BY started_at DESC LIMIT 25`).all(companyId) as any[];
   res.json(rows.map(mapRun));
+});
+
+apiRouter.get('/planner/queue', async (req: Request, res: Response) => {
+  const companyId = String(req.query.companyId || '');
+  const lock = await db.prepare(`SELECT active_job_id, paused, locked_at FROM planner_company_locks WHERE company_id = ?`).get<any>(companyId);
+  const queued = await db.prepare(`SELECT id, reference_code, customer_name, created_at FROM jobs WHERE company_id = ? AND archived = 0 AND planning_status = 'ongepland' ORDER BY CASE priority WHEN 'dringend' THEN 0 WHEN 'hoog' THEN 1 ELSE 2 END, created_at ASC`).all<any>(companyId);
+  res.json({ paused: Boolean(lock?.paused), active_job_id: lock?.active_job_id || null, locked_at: lock?.locked_at || null, queued });
+});
+
+apiRouter.post('/planner/queue/pause', async (req: Request, res: Response) => {
+  const companyId = String(req.body?.company_id || '');
+  if (!companyId || typeof req.body?.paused !== 'boolean') return res.status(400).json({ error: 'company_id en pauzestatus zijn verplicht.' });
+  await db.prepare(`INSERT IGNORE INTO planner_company_locks (company_id, active_job_id, lock_token, locked_at, paused) VALUES (?, NULL, NULL, NULL, 0)`).run(companyId);
+  await db.prepare(`UPDATE planner_company_locks SET paused = ? WHERE company_id = ?`).run(req.body.paused, companyId);
+  res.json({ paused: req.body.paused });
 });
 
 // ---------------- APPOINTMENTS / CALENDAR ----------------

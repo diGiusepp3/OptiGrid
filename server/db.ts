@@ -300,6 +300,10 @@ export async function initDatabase(): Promise<void> {
       await ensureJobColumn('whatsapp_consent', 'TINYINT NOT NULL DEFAULT 0');
       await ensureJobColumn('whatsapp_consent_updated_at', 'LONGTEXT NULL');
       await ensureJobColumn('whatsapp_consent_updated_by', 'LONGTEXT NULL');
+      await ensureJobColumn('advisor_name', "LONGTEXT NOT NULL DEFAULT ''");
+      await ensureJobDocumentColumn('mime_type', "LONGTEXT NOT NULL DEFAULT 'text/plain'");
+      await ensureJobDocumentColumn('file_data_url', "LONGTEXT NOT NULL DEFAULT ''");
+      await ensurePlannerLockColumn('paused', 'TINYINT NOT NULL DEFAULT 0');
       await ensureAICostColumnNullable();
     } catch (err: any) {
       console.warn(`[OptiGrid] MySQL niet bereikbaar (${err?.message || err}) — in-memory SQLite fallback actief.`);
@@ -416,6 +420,20 @@ async function ensureJobColumn(name: string, definition: string): Promise<void> 
     `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs' AND COLUMN_NAME = ?`
   ).get<{ COLUMN_NAME: string }>(name);
   if (!column) await db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
+}
+
+async function ensureJobDocumentColumn(name: string, definition: string): Promise<void> {
+  const column = await db.prepare(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'job_documents' AND COLUMN_NAME = ?`
+  ).get<{ COLUMN_NAME: string }>(name);
+  if (!column) await db.exec(`ALTER TABLE job_documents ADD COLUMN ${name} ${definition}`);
+}
+
+async function ensurePlannerLockColumn(name: string, definition: string): Promise<void> {
+  const column = await db.prepare(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'planner_company_locks' AND COLUMN_NAME = ?`
+  ).get<{ COLUMN_NAME: string }>(name);
+  if (!column) await db.exec(`ALTER TABLE planner_company_locks ADD COLUMN ${name} ${definition}`);
 }
 
 async function ensureAICostColumnNullable(): Promise<void> {

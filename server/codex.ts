@@ -746,7 +746,7 @@ OPDRACHT:
 - Klantvoorkeuren: ${jobRow.customer_preferences || 'geen'}
 
 DOCUMENTEN:
-${docs.map((d) => `- ${d.filename} (${d.doc_type}): ${String(d.content_text || '').slice(0, 1200)}`).join('\n') || 'Geen'}
+${docs.map((d) => `- ${d.filename} (${d.doc_type}): ${String(d.content_text || '').slice(0, 12000)}`).join('\n') || 'Geen'}
 
 TOESTELLEN: ${JSON.stringify(devices.slice(0, 20))}
 GELEERDE KENNIS: ${JSON.stringify(knowledge.slice(0, 20))}
