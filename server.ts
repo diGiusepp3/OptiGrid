@@ -55,6 +55,11 @@ async function startServer() {
     }
     res.status(500).json({ error: 'Interne serverfout.' });
   });
+  // Keep unknown API URLs out of the SPA fallback. Otherwise Express can
+  // fall through from the mounted router and return index.html with HTTP 200.
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API-endpoint niet gevonden.' });
+  });
 
   const isProd = process.env.NODE_ENV === 'production';
 

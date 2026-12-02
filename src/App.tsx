@@ -36,7 +36,10 @@ import { Sidebar, type NavRoute } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { WhatsAppConnectView } from './components/WhatsAppConnectView';
 import { api, type AuthSession } from './lib/api';
+import { parseOptiGridLocation, pathForOptiGridRoute, workspaceWindowPath } from './lib/routing';
+import { acquireWorkspaceLease } from './lib/workspace-lock';
 import { buildPreviewDataset } from './lib/previewMockData';
+import { WorkspaceView, type WorkspaceScreens } from './components/WorkspaceView';
 import type {
   Appointment,
   BusinessRule,
@@ -67,7 +70,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [route, setRoute] = useState<NavRoute>(() => (window.location.pathname === '/docs' ? 'docs' : 'dashboard'));
+  const [route, setRoute] = useState<NavRoute>(() => parseOptiGridLocation(window.location.pathname).route);
 
   const [companies, setCompanies] = useState<Company[]>([]);
   const [auth, setAuth] = useState<AuthSession | null>(null);
@@ -90,8 +93,19 @@ export default function App() {
   const [rules, setRules] = useState<BusinessRule[]>([]);
   const [activeProvider, setActiveProvider] = useState<string>('openai');
   const [activeRuntimeProvider, setActiveRuntimeProvider] = useState<string | undefined>(undefined);
+  const [workspaceScreens, setWorkspaceScreens] = useState<WorkspaceScreens>(1);
+  const [workspacePreferencesLoaded, setWorkspacePreferencesLoaded] = useState(false);
+  const [workspaceSaving, setWorkspaceSaving] = useState(false);
+  const [workspaceOpenBlocked, setWorkspaceOpenBlocked] = useState(false);
+  const [externalPlanningActive, setExternalPlanningActive] = useState(false);
+  const workspaceChannelRef = useRef<BroadcastChannel | null>(null);
+  const workspaceInstanceId = useRef<string>(crypto.randomUUID());
 
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
+    const location = parseOptiGridLocation(window.location.pathname);
+    return location.route === 'opdrachten' ? location.detailId || null : null;
+  });
+  const [selectedDocFile, setSelectedDocFile] = useState<string>(() => parseOptiGridLocation(window.location.pathname).detailId || 'PRODUCT_VISION.md');
   const [selectedWhatsAppJobId, setSelectedWhatsAppJobId] = useState<string | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeWorkflowJobId, setActiveWorkflowJobId] = useState<string | null>(null);
@@ -102,6 +116,15 @@ export default function App() {
   const [triggerCreateKB, setTriggerCreateKB] = useState(false);
   const [importInitialEntity, setImportInitialEntity] = useState<ImportEntityType>('jobs');
   const [bannerMsg, setBannerMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const sendWorkspaceMessage = useCallback((message: Record<string, unknown>) => {
+    const payload = { ...message, userId: auth?.user?.id, sourceId: workspaceInstanceId.current };
+    if (!payload.userId) return;
+    if (workspaceChannelRef.current) workspaceChannelRef.current.postMessage(payload);
+    else {
+      try { localStorage.setItem('optigrid_workspace_sync', JSON.stringify({ ...payload, nonce: crypto.randomUUID() })); } catch { /* Storage may be disabled. */ }
+    }
+  }, [auth?.user?.id]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -148,7 +171,7 @@ export default function App() {
   }, [auth]);
 
   const refreshCompanyData = useCallback(
-    async (cid?: string) => {
+    async (cid?: string, broadcast = true) => {
       const targetId = cid || activeCompanyId;
       if (!targetId) return;
       setLoading(true);
@@ -213,13 +236,14 @@ export default function App() {
               ? adaptersRes.active_provider
               : undefined;
         setActiveRuntimeProvider(runtimeProvider);
+        if (broadcast) sendWorkspaceMessage({ type: 'refresh', companyId: targetId });
       } catch (err: any) {
         setBannerMsg({ type: 'err', text: err.message || 'Kon gegevens niet laden.' });
       } finally {
         setLoading(false);
       }
     },
-    [activeCompanyId],
+    [activeCompanyId, sendWorkspaceMessage],
   );
 
   useEffect(() => {
@@ -248,12 +272,103 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const userId = auth?.user?.id;
+    if (!userId) {
+      setWorkspacePreferencesLoaded(false);
+      return;
+    }
+    let active = true;
+    setWorkspacePreferencesLoaded(false);
+    api.getUserPreferences()
+      .then((preferences) => {
+        if (active && [1, 2, 3].includes(preferences.workspace_screens)) setWorkspaceScreens(preferences.workspace_screens);
+      })
+      .catch(() => { if (active) setWorkspaceScreens(1); })
+      .finally(() => { if (active) setWorkspacePreferencesLoaded(true); });
+    return () => { active = false; };
+  }, [auth?.user?.id]);
+
+  useEffect(() => {
+    const syncLocation = () => {
+      const location = parseOptiGridLocation(window.location.pathname);
+      setRoute(location.route);
+      setSelectedJobId(location.route === 'opdrachten' ? location.detailId || null : null);
+      if (location.route === 'docs' && location.detailId) setSelectedDocFile(location.detailId);
+    };
+    window.addEventListener('popstate', syncLocation);
+    return () => window.removeEventListener('popstate', syncLocation);
+  }, []);
+
+  useEffect(() => {
+    const userId = auth?.user?.id;
+    if (!userId) return;
+    const applyMessage = (message: any) => {
+      if (!message || message.userId !== userId || message.sourceId === workspaceInstanceId.current) return;
+      if (message.type === 'logout') {
+        setAuth({ user: null, company: null });
+        setCompanies([]);
+        setActiveCompanyId('');
+        return;
+      }
+      if (message.type === 'tenant-change' && typeof message.companyId === 'string') {
+        setActiveCompanyId(message.companyId);
+        void refreshCompanyData(message.companyId, false);
+      } else if (message.type === 'refresh' && message.companyId === activeCompanyId) {
+        void refreshCompanyData(message.companyId, false);
+      } else if (message.type === 'planning-started' && message.companyId === activeCompanyId) {
+        setExternalPlanningActive(true);
+        setPlanningRunning(true);
+      } else if (message.type === 'planning-finished' && message.companyId === activeCompanyId) {
+        setExternalPlanningActive(false);
+        setPlanningRunning(false);
+        void refreshCompanyData(message.companyId, false);
+      }
+    };
+    const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('optigrid-workspace-sync') : null;
+    workspaceChannelRef.current = channel;
+    if (channel) channel.onmessage = (event) => applyMessage(event.data);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== 'optigrid_workspace_sync' || !event.newValue) return;
+      try { applyMessage(JSON.parse(event.newValue)); } catch { /* Ignore malformed cross-tab messages. */ }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      channel?.close();
+      if (workspaceChannelRef.current === channel) workspaceChannelRef.current = null;
+    };
+  }, [auth?.user?.id, activeCompanyId, refreshCompanyData]);
+
+  useEffect(() => {
+    if (!activeCompanyId || previewMode || !['dashboard', 'workspace', 'kalender', 'planning-workflow', 'optigrid-live'].includes(route)) return;
+    let active = true;
+    const refreshVisibleWorkspace = async () => {
+      try {
+        const [nextSummary, nextJobs, nextAppointments, workflow] = await Promise.all([
+          api.getDashboard(activeCompanyId),
+          api.getJobs(activeCompanyId),
+          api.getAppointments(activeCompanyId),
+          api.getWorkflowJobs(activeCompanyId),
+        ]);
+        if (!active) return;
+        setSummary(nextSummary);
+        setJobs(nextJobs);
+        setAppointments(nextAppointments);
+        setWorkflowJobs(workflow.jobs || []);
+      } catch { /* Keep the last synchronized workspace snapshot if one poll fails. */ }
+    };
+    const timer = window.setInterval(() => void refreshVisibleWorkspace(), 15_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [activeCompanyId, previewMode, route]);
+
+  useEffect(() => {
     if (auth?.user) {
       loadCompanies().catch((err) => setBannerMsg({ type: 'err', text: err.message || 'Bedrijven laden mislukt.' }));
     }
   }, [auth, loadCompanies]);
 
   const handleLogout = async () => {
+    sendWorkspaceMessage({ type: 'logout' });
     try {
       await api.logout();
     } catch {
@@ -298,17 +413,62 @@ export default function App() {
     };
   }, [activeCompanyId, previewMode, route]);
 
-  const navigateTo = useCallback((nextRoute: NavRoute) => {
+  const navigateTo = useCallback((nextRoute: NavRoute, detailId?: string | null) => {
     setRoute(nextRoute);
-    const nextPath = nextRoute === 'docs' ? '/docs' : '/';
+    const nextPath = pathForOptiGridRoute(nextRoute, detailId);
     if (window.location.pathname !== nextPath) window.history.pushState({}, '', nextPath);
     if (nextRoute !== 'optigrid-live') setActiveWorkflowJobId(null);
-    if (nextRoute !== 'opdrachten') setSelectedJobId(null);
+    if (nextRoute === 'opdrachten') setSelectedJobId(detailId || null);
+    else setSelectedJobId(null);
+    if (nextRoute === 'docs' && detailId) setSelectedDocFile(detailId);
   }, []);
+
+  const openWorkspace = useCallback((screens: WorkspaceScreens, userId = auth?.user?.id) => {
+    if (screens === 1 || !userId) return true;
+    const windows = screens === 2
+      ? [
+          { path: '/kanban', name: 'optigrid-workspace-kanban' },
+          { path: '/workspace', name: 'optigrid-workspace-dashboard-agenda' },
+        ]
+      : [
+          { path: '/kanban', name: 'optigrid-workspace-kanban' },
+          { path: '/dashboard', name: 'optigrid-workspace-dashboard' },
+          { path: '/planning', name: 'optigrid-workspace-calendar' },
+        ];
+    let blocked = false;
+    for (const workspace of windows) {
+      const url = `${window.location.origin}${workspaceWindowPath(workspace.path)}`;
+      const child = window.open(url, workspace.name);
+      if (child) child.focus();
+      else blocked = true;
+    }
+    setWorkspaceOpenBlocked(blocked);
+    return !blocked;
+  }, [auth?.user?.id]);
+
+  const isWorkspaceWindow = new URLSearchParams(window.location.search).get('workspaceWindow') === '1';
+
+  useEffect(() => {
+    const userId = auth?.user?.id;
+    if (!userId || !workspacePreferencesLoaded) return;
+    const marker = `optigrid_workspace_auto_opened:${userId}`;
+    if (sessionStorage.getItem(marker)) return;
+    sessionStorage.setItem(marker, '1');
+    if (workspaceScreens === 1 || isWorkspaceWindow) return;
+    openWorkspace(workspaceScreens, userId);
+  }, [auth?.user?.id, isWorkspaceWindow, openWorkspace, workspacePreferencesLoaded, workspaceScreens]);
+
+  const handleSelectCompany = (companyId: string) => {
+    setActiveCompanyId(companyId);
+    sendWorkspaceMessage({ type: 'tenant-change', companyId });
+  };
 
   const handleRunPlanning = async (jobId?: string, simulationMode = false, targetStartDate?: string) => {
     if (!activeCompanyId) return;
-    if (planningRunLock.current) return;
+    if (planningRunLock.current || externalPlanningActive) {
+      setBannerMsg({ type: 'err', text: 'Er draait al een planningsactie in een ander OptiGrid-venster.' });
+      return;
+    }
     if (previewMode) {
       setBannerMsg({
         type: 'err',
@@ -317,6 +477,13 @@ export default function App() {
       return;
     }
     planningRunLock.current = true;
+    const releaseLease = await acquireWorkspaceLease(`planning:${activeCompanyId}`);
+    if (!releaseLease) {
+      planningRunLock.current = false;
+      setBannerMsg({ type: 'err', text: 'Een ander OptiGrid-venster is al aan het plannen. Er is geen tweede run gestart.' });
+      return;
+    }
+    sendWorkspaceMessage({ type: 'planning-started', companyId: activeCompanyId });
     setActiveWorkflowJobId(null);
     setActiveRunId(null);
     navigateTo('optigrid-live');
@@ -377,6 +544,8 @@ export default function App() {
     } catch (err: any) {
       setBannerMsg({ type: 'err', text: err.message || 'Geen ongeplande opdrachten of planningsfout.' });
     } finally {
+      sendWorkspaceMessage({ type: 'planning-finished', companyId: activeCompanyId });
+      releaseLease();
       planningRunLock.current = false;
       setPlanningRunning(false);
     }
@@ -391,6 +560,14 @@ export default function App() {
       });
       return;
     }
+    if (planningRunLock.current || externalPlanningActive) throw new Error('Er draait al een planningsactie in een ander OptiGrid-venster.');
+    planningRunLock.current = true;
+    const releaseLease = await acquireWorkspaceLease(`planning:${activeCompanyId}`);
+    if (!releaseLease) {
+      planningRunLock.current = false;
+      throw new Error('Een ander OptiGrid-venster is al aan het plannen. Er is geen tweede run gestart.');
+    }
+    sendWorkspaceMessage({ type: 'planning-started', companyId: activeCompanyId });
     setActiveWorkflowJobId(jobId);
     setActiveRunId(null);
     navigateTo('optigrid-live');
@@ -406,6 +583,9 @@ export default function App() {
       setActiveWorkflowJobId(null);
       throw err;
     } finally {
+      sendWorkspaceMessage({ type: 'planning-finished', companyId: activeCompanyId });
+      releaseLease();
+      planningRunLock.current = false;
       setPlanningRunning(false);
     }
   };
@@ -477,9 +657,9 @@ export default function App() {
       setSelectedJobId(null);
       setTriggerCreateJob(true);
     } else if (action === 'analyze-photos') {
-      navigateTo('opdrachten');
-      if (effectiveJobs[0]) setSelectedJobId(effectiveJobs[0].id);
-      else setTriggerCreateJob(true);
+      if (effectiveJobs[0]) navigateTo('opdrachten', effectiveJobs[0].id);
+      else navigateTo('opdrachten');
+      if (!effectiveJobs[0]) setTriggerCreateJob(true);
     } else if (action === 'import-csv') {
       setImportInitialEntity('jobs');
       navigateTo('importcentrum');
@@ -492,17 +672,8 @@ export default function App() {
   const isPlatformAdmin = auth?.user?.role === 'platform_admin';
 
   useEffect(() => {
-    if (!isPlatformAdmin && route === 'bedrijven') setRoute('dashboard');
-  }, [isPlatformAdmin, route]);
-
-  useEffect(() => {
-    const syncDocsRoute = () => {
-      if (window.location.pathname === '/docs') setRoute('docs');
-      else if (route === 'docs') setRoute('dashboard');
-    };
-    window.addEventListener('popstate', syncDocsRoute);
-    return () => window.removeEventListener('popstate', syncDocsRoute);
-  }, [route]);
+    if (!isPlatformAdmin && route === 'bedrijven') navigateTo('dashboard');
+  }, [isPlatformAdmin, navigateTo, route]);
 
   const previewDataset = useMemo(
     () => (previewMode ? buildPreviewDataset(activeCompanyId || 'preview-favorcool') : null),
@@ -545,6 +716,7 @@ export default function App() {
 
   const routeTitles: Record<NavRoute, string> = {
     dashboard: 'Dashboard',
+    workspace: 'Werkplek',
     'ai-planner': 'AI Planner',
     kalender: 'Kalender',
     opdrachten: 'Opdrachten',
@@ -578,16 +750,82 @@ export default function App() {
     docs: 'Documentatie',
   };
 
+  const dashboardPanel = (
+    <DashboardView
+      company={activeCompany}
+      summary={effectiveSummary}
+      loading={!previewMode && loading}
+      planningRunning={planningRunning}
+      onStartPlanning={() => void handleRunPlanning(undefined, false)}
+      onNavigate={navigateTo}
+      onQuickAction={handleQuickAction}
+      jobs={effectiveJobs}
+      appointments={effectiveAppointments}
+      workflowJobs={effectiveWorkflowJobs}
+      activeProvider={activeProvider}
+      reducedMotion={reducedMotion}
+      previewMode={previewMode}
+    />
+  );
+
+  const calendarPanel = (
+    <CalendarView
+      companyId={activeCompanyId}
+      appointments={effectiveAppointments}
+      jobs={effectiveJobs}
+      technicians={effectiveTechnicians}
+      teams={effectiveTeams}
+      warehouses={effectiveWarehouses}
+      onMoveAppointment={async (id, s, e, tIds) => {
+        if (previewMode) return;
+        await api.updateAppointment(id, { start_iso: s, end_iso: e, technician_ids: tIds });
+        await refreshCompanyData();
+      }}
+      onCreateAppointment={async (job, ymd, tIds, daypart) => {
+        if (previewMode) return;
+        const dur = job.estimated_duration_minutes || 240;
+        const reservedDaypart = daypart && dur > 4 * 60 ? 'DAG' : daypart;
+        const startMin = reservedDaypart === 'NM' ? 13 * 60 : 8 * 60;
+        const endMin = reservedDaypart === 'VM' ? 12 * 60 : reservedDaypart === 'NM' ? 17 * 60 : reservedDaypart === 'DAG' ? 17 * 60 : startMin + dur;
+        const startHour = String(Math.floor(startMin / 60)).padStart(2, '0');
+        const startMinute = String(startMin % 60).padStart(2, '0');
+        const eh = String(Math.floor(endMin / 60)).padStart(2, '0');
+        const em = String(endMin % 60).padStart(2, '0');
+        await api.createAppointment({
+          company_id: activeCompanyId,
+          job_id: job.id,
+          title: `${job.reference_code} · ${job.customer_name}`,
+          start_iso: `${ymd}T${startHour}:${startMinute}:00`,
+          end_iso: `${ymd}T${eh}:${em}:00`,
+          technician_ids: tIds,
+          status: 'gereserveerd',
+        });
+        await refreshCompanyData();
+      }}
+      onUpdateStatus={async (id, status) => {
+        if (previewMode) return;
+        await api.updateAppointment(id, { status });
+        await refreshCompanyData();
+      }}
+      onDeleteAppointment={async (id) => {
+        if (previewMode) return;
+        await api.deleteAppointment(id);
+        await refreshCompanyData();
+      }}
+      onOpenJobDossier={(jid) => navigateTo('opdrachten', jid)}
+    />
+  );
+
   return (
     <div className="min-h-screen flex bg-[#F4F6FB] dark:bg-[#080B14] text-[#0F172A] dark:text-[#F3F5FF]">
-      <Sidebar
+      {!((route === 'planning-workflow' || route === 'kalender') && isWorkspaceWindow) && <Sidebar
         activeRoute={route}
         onNavigate={navigateTo}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         companies={companies}
         activeCompanyId={activeCompanyId}
-        onSelectCompany={(id) => setActiveCompanyId(id)}
+        onSelectCompany={handleSelectCompany}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((v) => !v)}
         openQuestionsCount={effectiveSummary?.open_ai_questions ?? 0}
@@ -595,10 +833,10 @@ export default function App() {
         isPlatformAdmin={isPlatformAdmin}
         onLogout={handleLogout}
         previewMode={previewMode}
-      />
+      />}
 
       <div className="flex-1 min-w-0 flex flex-col">
-        <Topbar
+        {!((route === 'planning-workflow' || route === 'kalender') && isWorkspaceWindow) && <Topbar
           companyName={activeCompany?.name || 'OptiGrid'}
           routeTitle={routeTitles[route]}
           aiStatus={effectiveSummary?.ai_status}
@@ -618,7 +856,14 @@ export default function App() {
           onNavigate={navigateTo}
           userName={auth.user.display_name}
           onLogout={handleLogout}
-        />
+        />}
+
+        {workspaceOpenBlocked && (
+          <div role="status" className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
+            <span>Firefox heeft één of meer werkplekvensters geblokkeerd. Open ze met de knop.</span>
+            <button type="button" className="rounded-lg bg-[#36D9AE] px-4 py-2 font-bold text-[#0B1220]" onClick={() => openWorkspace(workspaceScreens)}>Werkplek openen</button>
+          </div>
+        )}
 
         {/* Explicit Preview Mode Banner (only when toggled on by user) */}
         {previewMode && (
@@ -663,24 +908,33 @@ export default function App() {
         )}
 
         <div className="flex-1 flex min-w-0">
-          <main className="flex-1 min-w-0 p-4 lg:p-6 max-w-[1680px] w-full mx-auto">
-            {route === 'docs' && <DocsView />}
+          <main className={`flex-1 min-w-0 w-full mx-auto ${route === 'planning-workflow' && isWorkspaceWindow || route === 'kalender' && isWorkspaceWindow ? 'p-0 max-w-none' : 'p-4 lg:p-6 max-w-[1680px]'}`}>
+            {route === 'docs' && <DocsView initialFile={selectedDocFile} onSelectFile={(file) => navigateTo('docs', file)} />}
 
-            {route === 'dashboard' && (
-              <DashboardView
-                company={activeCompany}
-                summary={effectiveSummary}
-                loading={!previewMode && loading}
-                planningRunning={planningRunning}
-                onStartPlanning={() => void handleRunPlanning(undefined, false)}
-                onNavigate={navigateTo}
-                onQuickAction={handleQuickAction}
-                jobs={effectiveJobs}
-                appointments={effectiveAppointments}
-                workflowJobs={effectiveWorkflowJobs}
-                activeProvider={activeProvider}
-                reducedMotion={reducedMotion}
-                previewMode={previewMode}
+            {route === 'dashboard' && dashboardPanel}
+
+            {route === 'workspace' && (
+              <WorkspaceView
+                screens={workspaceScreens}
+                saving={workspaceSaving}
+                onSelectScreens={setWorkspaceScreens}
+                onOpen={() => workspaceScreens === 1 ? navigateTo('dashboard') : openWorkspace(workspaceScreens)}
+                onSave={async () => {
+                  setWorkspaceSaving(true);
+                  try {
+                    const saved = await api.updateUserPreferences({ workspace_screens: workspaceScreens });
+                    setWorkspaceScreens(saved.workspace_screens);
+                    setWorkspaceOpenBlocked(false);
+                    setBannerMsg({ type: 'ok', text: 'Werkplekprofiel opgeslagen.' });
+                    sendWorkspaceMessage({ type: 'preferences-changed' });
+                  } catch (error) {
+                    setBannerMsg({ type: 'err', text: error instanceof Error ? error.message : 'Werkplekprofiel opslaan is mislukt.' });
+                  } finally {
+                    setWorkspaceSaving(false);
+                  }
+                }}
+                dashboard={dashboardPanel}
+                calendar={calendarPanel}
               />
             )}
 
@@ -698,8 +952,7 @@ export default function App() {
                 onStartPlanning={() => void handleRunPlanning(undefined, false)}
                 onNavigate={navigateTo}
                 onOpenJob={(jid) => {
-                  setSelectedJobId(jid);
-                  navigateTo('opdrachten');
+                  navigateTo('opdrachten', jid);
                 }}
               />
             )}
@@ -730,8 +983,7 @@ export default function App() {
                   await refreshCompanyData();
                 }}
                 onOpenJobDossier={(jid) => {
-                  setSelectedJobId(jid);
-                  navigateTo('opdrachten');
+                  navigateTo('opdrachten', jid);
                 }}
                 onOpenQuestions={() => navigateTo('ai-vragen')}
                 onOpenWhatsApp={(jobId) => {
@@ -755,8 +1007,7 @@ export default function App() {
                   navigateTo('optigrid-live');
                 }}
                 onOpenJobDossier={(jid) => {
-                  setSelectedJobId(jid);
-                  navigateTo('opdrachten');
+                  navigateTo('opdrachten', jid);
                 }}
                 onStartPlanning={() => void handleRunPlanning(undefined, false)}
               />
@@ -768,8 +1019,7 @@ export default function App() {
                 previewJobs={previewMode ? effectiveWorkflowJobs : null}
                 onStartAdvice={handleStartWorkflowAdvice}
                 onOpenJob={(jobId) => {
-                  setSelectedJobId(jobId);
-                  navigateTo('opdrachten');
+                  navigateTo('opdrachten', jobId);
                 }}
                 onOpenLive={(jobId) => {
                   const latestRun = effectiveRuns.find((run) => run.job_id === jobId);
@@ -803,56 +1053,7 @@ export default function App() {
               />
             )}
 
-            {route === 'kalender' && (
-              <CalendarView
-                companyId={activeCompanyId}
-                appointments={effectiveAppointments}
-                jobs={effectiveJobs}
-                technicians={effectiveTechnicians}
-                teams={effectiveTeams}
-                warehouses={effectiveWarehouses}
-                onMoveAppointment={async (id, s, e, tIds) => {
-                  if (previewMode) return;
-                  await api.updateAppointment(id, { start_iso: s, end_iso: e, technician_ids: tIds });
-                  await refreshCompanyData();
-                }}
-                onCreateAppointment={async (job, ymd, tIds, daypart) => {
-                  if (previewMode) return;
-                  const dur = job.estimated_duration_minutes || 240;
-                  const reservedDaypart = daypart && dur > 4 * 60 ? 'DAG' : daypart;
-                  const startMin = reservedDaypart === 'NM' ? 13 * 60 : 8 * 60;
-                  const endMin = reservedDaypart === 'VM' ? 12 * 60 : reservedDaypart === 'NM' ? 17 * 60 : reservedDaypart === 'DAG' ? 17 * 60 : startMin + dur;
-                  const startHour = String(Math.floor(startMin / 60)).padStart(2, '0');
-                  const startMinute = String(startMin % 60).padStart(2, '0');
-                  const eh = String(Math.floor(endMin / 60)).padStart(2, '0');
-                  const em = String(endMin % 60).padStart(2, '0');
-                  await api.createAppointment({
-                    company_id: activeCompanyId,
-                    job_id: job.id,
-                    title: `${job.reference_code} · ${job.customer_name}`,
-                    start_iso: `${ymd}T${startHour}:${startMinute}:00`,
-                    end_iso: `${ymd}T${eh}:${em}:00`,
-                    technician_ids: tIds,
-                    status: 'gereserveerd',
-                  });
-                  await refreshCompanyData();
-                }}
-                onUpdateStatus={async (id, status) => {
-                  if (previewMode) return;
-                  await api.updateAppointment(id, { status });
-                  await refreshCompanyData();
-                }}
-                onDeleteAppointment={async (id) => {
-                  if (previewMode) return;
-                  await api.deleteAppointment(id);
-                  await refreshCompanyData();
-                }}
-                onOpenJobDossier={(jid) => {
-                  setSelectedJobId(jid);
-                  navigateTo('opdrachten');
-                }}
-              />
-            )}
+            {route === 'kalender' && calendarPanel}
 
             {route === 'opdrachten' && (
               <JobsView
@@ -860,7 +1061,7 @@ export default function App() {
                 jobs={effectiveJobs}
                 devices={effectiveDevices}
                 selectedJobId={selectedJobId}
-                onSelectJob={setSelectedJobId}
+                onSelectJob={(jobId) => navigateTo('opdrachten', jobId)}
                 onRefresh={() => refreshCompanyData()}
                 onRunPlannerForJob={(jid) => handleRunPlanning(jid, false)}
                 onGoToImport={() => {
@@ -895,8 +1096,7 @@ export default function App() {
                 previewExceptions={previewMode ? previewDataset?.exceptions : null}
                 onRefresh={() => refreshCompanyData()}
                 onOpenJobDossier={(jid) => {
-                  setSelectedJobId(jid);
-                  navigateTo('opdrachten');
+                  navigateTo('opdrachten', jid);
                 }}
               />
             )}
@@ -933,8 +1133,7 @@ export default function App() {
                 previewQuestions={previewMode ? previewDataset?.questions : null}
                 onRefresh={() => refreshCompanyData()}
                 onOpenJobDossier={(jid) => {
-                  setSelectedJobId(jid);
-                  navigateTo('opdrachten');
+                  navigateTo('opdrachten', jid);
                 }}
                 onPlanJobAfterAnswer={(jid) => handleRunPlanning(jid, false)}
               />
@@ -963,8 +1162,7 @@ export default function App() {
                 jobs={effectiveJobs}
                 warehouses={effectiveWarehouses}
                 onOpenJob={(jid) => {
-                  setSelectedJobId(jid);
-                  navigateTo('opdrachten');
+                  navigateTo('opdrachten', jid);
                 }}
               />
             )}
@@ -1050,8 +1248,7 @@ export default function App() {
         knowledge={effectiveKnowledge}
         onNavigate={navigateTo}
         onOpenJob={(jid) => {
-          setSelectedJobId(jid);
-          navigateTo('opdrachten');
+          navigateTo('opdrachten', jid);
         }}
         onStartPlanning={() => void handleRunPlanning(undefined, false)}
       />

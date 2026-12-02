@@ -71,6 +71,7 @@ export type NavRoute =
   | 'ai-instellingen'
   | 'activiteitenlog'
   | 'onboarding'
+  | 'workspace'
   | 'docs';
 
 interface SidebarProps {
@@ -124,6 +125,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       title: 'Werkruimte',
       items: [
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+        { id: 'workspace', label: 'Werkplek', icon: Layers },
         { id: 'planning-workflow', label: 'Planning Workflow', icon: Workflow },
         { id: 'kalender', label: 'Kalender', icon: Calendar },
         { id: 'opdrachten', label: 'Opdrachten', icon: Briefcase },

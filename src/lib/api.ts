@@ -41,6 +41,8 @@ export type AuthSession = {
   company: Company | null;
 };
 
+export type UserPreferences = { workspace_screens: 1 | 2 | 3 };
+
 export type WhatsAppConnection = {
   state: 'not_connected' | 'connecting' | 'waiting_for_qr' | 'connected' | 'stopped' | 'error';
   detail: string;
@@ -148,6 +150,10 @@ export const api = {
       { method: 'POST', body: JSON.stringify(body), cache: 'no-store' },
     ),
   getAuthSession: () => req<AuthSession>('/api/auth/session'),
+  getUserPreferences: () => req<UserPreferences>('/api/users/me/preferences'),
+  updateUserPreferences: (body: UserPreferences) => req<UserPreferences>('/api/users/me/preferences', {
+    method: 'PUT', body: JSON.stringify(body),
+  }),
   login: (username: string, password: string) => req<AuthSession>('/api/auth/login', {
     method: 'POST', body: JSON.stringify({ username, password }),
   }),

@@ -1,4 +1,4 @@
-# Roadmap en eerstvolgende stappen
+﻿# Roadmap en eerstvolgende stappen
 
 **Interne demo: 5–6 december 2026 · overleg: 16–17 december 2026**
 
@@ -39,3 +39,24 @@ flowchart LR
 ## Buiten de eerstvolgende release
 
 Geen Entra-integratie, Nova SDK/MCP, Bronze/Silver/Gold-pipeline, multi-sectorlancering, automatische opnameverwerking, autonome release, echte klantmessaging of production deploy zolang daarvoor geen contract, eigenaar, securitybewijs en expliciete goedkeuring bestaat.
+
+## P0 — Werkplek en URL-routing (2 december 2026)
+
+**Status: geïmplementeerd; lokale lint-, build-, unit- en browserchecks geslaagd.**
+
+- Een vaste URL voor iedere bestaande app-pagina, met browsergeschiedenis, refresh en directe detailkoppelingen.
+- Persoonlijk profiel voor één, twee of drie schermen.
+- Herbruikbare Kanban-, dashboard- en agendaweergaven in benoemde Firefox-vensters.
+- Synchronisatie van tenantselectie, werkbonnen, planning en sessie tussen vensters.
+- Blokkering van dubbele planningsruns die vanuit meerdere vensters gestart worden.
+- Periodieke verversing zodat klantbevestigingen zonder paginareload zichtbaar worden.
+
+### Volgende verificatie
+
+- Bevestig vensterplaatsing op één, twee en drie fysieke schermen met de uiteindelijke Firefox-configuratie.
+- Valideer dezelfde flows met echte tenantrollen en de MySQL-omgeving.
+- Geen productie-uitrol gedaan in deze fase.
+
+### Buiten deze fase
+
+- Storingplanning en storingsmonteurs worden pas in een volgende ontwikkelfase opgepakt.

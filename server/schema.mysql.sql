@@ -560,3 +560,10 @@
       KEY idx_auth_sessions_expiry (expires_at),
       CONSTRAINT fk_auth_sessions_user FOREIGN KEY (user_id) REFERENCES auth_users (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+    CREATE TABLE IF NOT EXISTS user_preferences (
+      user_id VARCHAR(191) PRIMARY KEY,
+      workspace_screens INT NOT NULL DEFAULT 1,
+      updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      CONSTRAINT fk_user_preferences_user FOREIGN KEY (user_id) REFERENCES auth_users (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

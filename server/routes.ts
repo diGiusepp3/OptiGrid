@@ -1732,6 +1732,27 @@ apiRouter.get('/health', async (_req: Request, res: Response) => {
   res.json({ ok: true, service: 'OptiGrid API', timezone: 'Europe/Brussels' });
 });
 
+apiRouter.get('/users/me/preferences', async (req: Request, res: Response) => {
+  const preference = await db.prepare('SELECT workspace_screens FROM user_preferences WHERE user_id = ?')
+    .get<{ workspace_screens: number }>(req.authUser!.userId);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ workspace_screens: [1, 2, 3].includes(Number(preference?.workspace_screens)) ? Number(preference?.workspace_screens) : 1 });
+});
+
+apiRouter.put('/users/me/preferences', async (req: Request, res: Response) => {
+  const screens = Number(req.body?.workspace_screens);
+  if (![1, 2, 3].includes(screens)) return res.status(400).json({ error: 'Werkplekprofiel moet 1, 2 of 3 schermen bevatten.' });
+  const userId = req.authUser!.userId;
+  const existing = await db.prepare('SELECT user_id FROM user_preferences WHERE user_id = ?').get<{ user_id: string }>(userId);
+  if (existing) {
+    await db.prepare('UPDATE user_preferences SET workspace_screens = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?').run(screens, userId);
+  } else {
+    await db.prepare('INSERT INTO user_preferences (user_id, workspace_screens) VALUES (?, ?)').run(userId, screens);
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ workspace_screens: screens });
+});
+
 // ---------------- WHATSAPP TEST CONNECTOR ----------------
 // This transport is never started during application boot. It only connects after an authenticated user presses Connect.
 apiRouter.get('/whatsapp/status', async (req: Request, res: Response) => {

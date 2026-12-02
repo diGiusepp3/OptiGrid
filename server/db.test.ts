@@ -51,6 +51,8 @@ test('MySQL schema creates the application tables without importing operational 
   assert.match(schema, /CREATE TABLE IF NOT EXISTS auth_users/);
   assert.match(schema, /FOREIGN KEY \(company_id\) REFERENCES companies \(id\) ON DELETE CASCADE/);
   assert.match(schema, /CREATE TABLE IF NOT EXISTS auth_sessions/);
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS user_preferences/);
+  assert.match(schema, /workspace_screens INT NOT NULL DEFAULT 1/);
   assert.match(schema, /FOREIGN KEY \(user_id\) REFERENCES auth_users \(id\) ON DELETE CASCADE/);
   assert.match(schema, /role = 'platform_admin' AND company_id IS NULL/);
   assert.doesNotMatch(schema, /INSERT\s+INTO\s+(warehouses|technicians|jobs)/i);
