@@ -1,6 +1,6 @@
 ﻿import test from 'node:test';
 import assert from 'node:assert/strict';
-import { approvedTeamMatches, canTransitionWorkflow, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired } from './workflow-security.ts';
+import { approvedTeamMatches, canTransitionWorkflow, deriveBookingToken, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired } from './workflow-security.ts';
 
 test('booking token hash is deterministic and does not expose raw token', () => {
   const token = 'a'.repeat(64);
@@ -9,6 +9,16 @@ test('booking token hash is deterministic and does not expose raw token', () => 
   assert.match(hash, /^[a-f0-9]+$/);
   assert.notEqual(hash, token);
   assert.equal(hashBookingToken(token), hash);
+});
+
+test('derived booking link tokens are repeatable, scoped to a link and never stored as hashes', () => {
+  const secret = 'secure-session-secret-for-isolated-test-123456';
+  const token = deriveBookingToken('link-a', secret);
+  assert.equal(token.length, 64);
+  assert.equal(deriveBookingToken('link-a', secret), token);
+  assert.notEqual(deriveBookingToken('link-b', secret), token);
+  assert.notEqual(hashBookingToken(token), token);
+  assert.throws(() => deriveBookingToken('link-a', 'short'));
 });
 
 test('booking expiry treats invalid or elapsed timestamps as expired', () => {

@@ -221,7 +221,7 @@ export const PlanningWorkflowView: React.FC<PlanningWorkflowViewProps> = ({
   };
 
   const copyBookingLink = async (jobId: string) => {
-    const link = bookingLinks[jobId]?.url;
+    const link = bookingLinks[jobId]?.url || jobs.find((job) => job.id === jobId)?.booking_url;
     if (!link) return;
     try {
       await navigator.clipboard.writeText(link);
@@ -525,6 +525,33 @@ export const PlanningWorkflowView: React.FC<PlanningWorkflowViewProps> = ({
                           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-[#A7B0C5]">
                             <span>Adviesstatus: <strong className="text-slate-800 dark:text-[#F3F5FF]">{job.latest_advice_status}</strong></span>
                             <span className="font-mono text-[10px]">v{job.workflow_version}</span>
+                          </div>
+                        )}
+
+                        {job.workflow_status === 'in_afwachting' && job.booking_url && (
+                          <div className="rounded-xl border border-emerald-300/60 dark:border-[#54E1B5]/25 bg-emerald-50/70 dark:bg-[#54E1B5]/6 p-2.5">
+                            <p className="text-[10px] text-slate-600 dark:text-[#A7B0C5]">
+                              Persoonlijke klantlink klaar voor de interne test. Er is geen bericht naar de klant verzonden.
+                              {job.booking_link_expires_at ? ` Geldig tot ${formatDateTimeBE(job.booking_link_expires_at)}.` : ''}
+                            </p>
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => window.open(job.booking_url!, '_blank', 'noopener,noreferrer')}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#0EA57A] dark:bg-[#54E1B5] px-2.5 py-1.5 text-[11px] font-bold text-[#080B14]"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Boekingspagina openen
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void copyBookingLink(job.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/12 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-[#F3F5FF]"
+                              >
+                                <Copy className="h-3 w-3" />
+                                {copiedJobId === job.id ? 'Gekopieerd' : 'Link kopiëren'}
+                              </button>
+                            </div>
                           </div>
                         )}
 

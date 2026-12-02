@@ -5,16 +5,15 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './server/db.ts';
-import { apiRouter, cleanupExpiredWhatsAppProposals, recoverInterruptedPlanningRuns, startWhatsAppBackgroundWorkers, startWhatsAppProposalCleanup } from './server/routes.ts';
+import { apiRouter, cleanupExpiredWhatsAppProposals, recoverInterruptedPlanningRuns, startAutomaticWonOfferPlanner, startWhatsAppBackgroundWorkers, startWhatsAppProposalCleanup } from './server/routes.ts';
 import { whatsappManager } from './server/whatsapp.ts';
-import { startSyntheticOfferGenerator } from './server/synthetic-offers.ts';
 
 async function startServer() {
   await initDatabase();
   await recoverInterruptedPlanningRuns();
+  startAutomaticWonOfferPlanner();
   await cleanupExpiredWhatsAppProposals();
   startWhatsAppProposalCleanup();
-  if (process.env.OPTIGRID_SYNTHETIC_OFFERS === '1') startSyntheticOfferGenerator();
   try {
     const restore = await whatsappManager.restoreAfterRestart();
     if (restore.restored) startWhatsAppBackgroundWorkers();

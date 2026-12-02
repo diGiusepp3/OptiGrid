@@ -35,7 +35,7 @@ import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWork
 import { isWhatsAppSlotExpired, whatsappSlotExpiresAt, WHATSAPP_PRECONSENT_APPOINTMENT_STATUS, WHATSAPP_PRECONSENT_JOB_STATUS } from './whatsapp-reservation.ts';
 import { isWhatsAppCustomerAnswerComplete } from './whatsapp-answer.ts';
 import { extractOfferFields } from './offer-extract.ts';
-import { approvedTeamMatches, canTransitionWorkflow, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired, isValidWorkflowState, workflowStates } from './workflow-security.ts';
+import { approvedTeamMatches, canTransitionWorkflow, deriveBookingToken, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired, isValidWorkflowState, workflowStates } from './workflow-security.ts';
 
 export const apiRouter = express.Router();
 const activePlannerCompanyLocks = new Set<string>();
@@ -378,7 +378,93 @@ function bookingLinkExpiry(): Date {
   return new Date(Date.now() + hours * 3_600_000);
 }
 
+const AUTO_BOOKING_LINK_ACTOR = 'OptiGrid automatische offerteflow';
+
+async function prepareWonOfferBookingLink(input: {
+  companyId: string;
+  job: Job;
+  run: PlanningRun;
+  photos: JobPhoto[];
+  proposal: Appointment;
+  publicOrigin: string;
+}): Promise<{ url: string; expires_at: string } | null> {
+  const secret = process.env.SESSION_SECRET || '';
+  if (input.job.source !== 'won_offer' || !secret || secret.length < 32) return null;
+  const approvedTeams = input.run.team_combinations
+    .filter((team) => team.feasible)
+    .map((team) => ({
+      team_id: team.team_id || null,
+      technician_ids: team.technician_ids,
+      label: team.label,
+      warehouse_id: team.warehouse_id,
+    }));
+  if (!approvedTeams.length || input.run.status !== 'voltooid') return null;
+
+  const durationMinutes = input.job.estimated_duration_minutes
+    ?? Math.round((Date.parse(input.proposal.end_iso) - Date.parse(input.proposal.start_iso)) / 60_000);
+  const durationSource = input.job.estimated_duration_minutes != null
+    ? 'duurwaarde op de werkbon'
+    : 'deterministische schedulerinschatting; geen gevalideerde historische duur gekoppeld';
+  const adviceId = uid('advice');
+  const linkId = uid('link');
+  const token = deriveBookingToken(linkId, secret);
+  const timestamp = nowIso();
+  const expiresAt = bookingLinkExpiry().toISOString();
+  const advice = {
+    duration_minutes: durationMinutes,
+    duration_source: durationSource,
+    duration_uncertainty: input.job.estimated_duration_minutes == null
+      ? 'voorlopige schedulerinschatting; toetsbaar aan historische uitvoering'
+      : 'bronwaarde aanwezig',
+    run_status: input.run.status,
+    approved_teams: approvedTeams,
+    approved_team_ids: approvedTeams.flatMap((team) => team.team_id ? [team.team_id] : []),
+    assumptions: [...input.run.events.map((event) => event.message), ...input.proposal.assumptions],
+    uncertainty: [],
+    candidate_rejections: input.run.candidates.filter((candidate) => !candidate.eligible)
+      .map((candidate) => ({ technician_id: candidate.technician_id, reasons: candidate.rejection_reasons })),
+    photo_count: input.photos.length,
+    photo_content_verified: Boolean(input.job.ai_analysis_validated),
+  };
+
+  const saved = await db.transaction(async (tx) => {
+    const job = await tx.prepare(`SELECT workflow_version FROM jobs WHERE company_id = ? AND id = ? FOR UPDATE`)
+      .get<any>(input.companyId, input.job.id);
+    if (!job) return null;
+    const existing = await tx.prepare(`SELECT id, expires_at FROM booking_links WHERE company_id = ? AND job_id = ? AND revoked_at IS NULL AND used_at IS NULL ORDER BY created_at DESC LIMIT 1 FOR UPDATE`)
+      .get<any>(input.companyId, input.job.id);
+    if (existing && !isBookingLinkExpired(existing.expires_at)) {
+      const owner = await tx.prepare(`SELECT created_by FROM booking_links WHERE id = ? AND company_id = ?`).get<any>(existing.id, input.companyId);
+      if (owner?.created_by === AUTO_BOOKING_LINK_ACTOR) return { id: existing.id, expiresAt: existing.expires_at };
+      return null;
+    }
+    const previous = await tx.prepare(`SELECT MAX(version) AS version FROM workflow_advice WHERE company_id = ? AND job_id = ?`)
+      .get<any>(input.companyId, input.job.id);
+    const version = Number(previous?.version || 0) + 1;
+    await tx.prepare(`INSERT INTO workflow_advice (id, company_id, job_id, version, run_id, status, summary_text, advice_json, decided_by, decided_at, created_at)
+      VALUES (?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?)`)
+      .run(adviceId, input.companyId, input.job.id, version, input.run.id, input.run.summary_text, JSON.stringify(advice), AUTO_BOOKING_LINK_ACTOR, timestamp, timestamp);
+    await tx.prepare(`UPDATE booking_links SET revoked_at = ? WHERE company_id = ? AND job_id = ? AND used_at IS NULL AND revoked_at IS NULL`)
+      .run(timestamp, input.companyId, input.job.id);
+    await tx.prepare(`INSERT INTO booking_links (id, company_id, job_id, advice_id, token_hash, expires_at, revoked_at, used_at, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`)
+      .run(linkId, input.companyId, input.job.id, adviceId, bookingTokenHash(token), expiresAt, AUTO_BOOKING_LINK_ACTOR, timestamp);
+    await tx.prepare(`UPDATE jobs SET workflow_status = 'in_afwachting', workflow_version = workflow_version + 1, updated_at = ? WHERE company_id = ? AND id = ?`)
+      .run(timestamp, input.companyId, input.job.id);
+    await saveWorkflowEvent(input.companyId, input.job.id, 'customer_booking_link_prepared', 'voltooid',
+      'Deterministische planning voltooid; beveiligde klantboekingslink is beschikbaar voor de gecontroleerde teststroom.',
+      { run_id: input.run.id, advice_id: adviceId, advice_version: version, expires_at: expiresAt, outbound_message_sent: false }, input.run.id, tx);
+    return { id: linkId, expiresAt };
+  });
+  if (!saved) return null;
+  return {
+    url: `${input.publicOrigin.replace(/\/$/, '')}/boeken/${deriveBookingToken(saved.id, secret)}`,
+    expires_at: saved.expiresAt,
+  };
+}
+
 apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, private');
   const companyId = String(req.query.companyId || '');
   const rows = await db.prepare(`
     SELECT j.*, (SELECT MAX(al.created_at) FROM activity_logs al WHERE al.entity_id = j.id) AS latest_activity_at,
@@ -394,6 +480,13 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
     if (!WORKFLOW_STATES.includes(row.workflow_status)) row.workflow_status = 'nieuw_binnengekomen';
     const photos = await db.prepare(`SELECT COUNT(*) AS c FROM job_photos WHERE company_id = ? AND job_id = ?`).get<any>(companyId, row.id);
     const questions = await db.prepare(`SELECT COUNT(*) AS c FROM ai_questions WHERE company_id = ? AND job_id = ? AND status = 'open'`).get<any>(companyId, row.id);
+    const activeAutoLink = await db.prepare(`SELECT id, expires_at FROM booking_links WHERE company_id = ? AND job_id = ? AND created_by = ? AND revoked_at IS NULL AND used_at IS NULL ORDER BY created_at DESC LIMIT 1`)
+      .get<any>(companyId, row.id, AUTO_BOOKING_LINK_ACTOR);
+    const tokenSecret = process.env.SESSION_SECRET || '';
+    const baseOrigin = String(process.env.PUBLIC_APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const bookingUrl = activeAutoLink && !isBookingLinkExpired(activeAutoLink.expires_at) && tokenSecret.length >= 32
+      ? `${baseOrigin}/boeken/${deriveBookingToken(activeAutoLink.id, tokenSecret)}`
+      : null;
     const missing: string[] = [];
     if (!Number(photos?.c)) missing.push('Werffoto ontbreekt');
     if (!row.installation_address && !row.city) missing.push('Installatielocatie ontbreekt');
@@ -404,8 +497,13 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
       indoor_unit_count: row.indoor_unit_count, estimated_duration_minutes: row.estimated_duration_minutes,
       workflow_status: row.workflow_status, workflow_version: Number(row.workflow_version || 1),
       latest_advice_id: row.latest_advice_id || null, latest_advice_status: row.latest_advice_status || null,
+      booking_url: bookingUrl, booking_link_expires_at: bookingUrl ? activeAutoLink.expires_at : null,
       proposed_team_name: row.proposed_team_name || null, missing_information: missing,
-      next_action: ({ nieuw_binnengekomen: 'Neem in voorbereiding', in_voorbereiding: 'Controleer dossier en start AI-planner', ai_planner: row.latest_advice_status === 'pending' ? 'Beoordeel planningsadvies' : 'Genereer planningsadvies', in_afwachting: 'Wacht op klantbevestiging', ingepland: 'Installatie uitvoeren' } as Record<string,string>)[row.workflow_status],
+      next_action: row.planning_status === 'wacht_op_info'
+        ? 'Beantwoord de open technische vraag'
+        : row.planning_status === 'uitzondering'
+          ? 'Controleer de planningsblokkade'
+          : ({ nieuw_binnengekomen: 'Neem in voorbereiding', in_voorbereiding: 'Controleer dossier en start AI-planner', ai_planner: row.latest_advice_status === 'pending' ? 'Beoordeel planningsadvies' : 'Genereer planningsadvies', in_afwachting: bookingUrl ? 'Klant kiest via persoonlijke boekingslink' : 'Wacht op klantbevestiging', ingepland: 'Installatie uitvoeren' } as Record<string,string>)[row.workflow_status],
       last_activity_at: row.latest_activity_at || row.updated_at,
       updated_at: row.updated_at,
     });
@@ -3361,7 +3459,7 @@ apiRouter.post('/ai-questions/:id/archive', async (req: Request, res: Response) 
 });
 
 // ---------------- SCHEDULER & OPTIGRID LIVE ----------------
-apiRouter.post('/planner/run', async (req: Request, res: Response) => {
+const plannerRunHandler = async (req: Request, res: Response) => {
   const lockCompanyId = String(req.body?.company_id || '');
   if (!lockCompanyId) return res.status(400).json({ error: 'company_id ontbreekt.' });
   if (activePlannerCompanyLocks.has(lockCompanyId)) return res.status(409).json({ error: 'Er wordt al één werkbon verwerkt voor dit bedrijf.', code: 'PLANNER_BUSY' });
@@ -3386,6 +3484,16 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Geen ongeplande opdrachten gevonden om te verwerken.' });
   }
   await db.prepare(`UPDATE planner_company_locks SET active_job_id = ? WHERE company_id = ? AND lock_token = ?`).run(jobsToPlan[0].id, lockCompanyId, persistentRunLockToken);
+  if (jobsToPlan[0].source === 'won_offer') {
+    const ts = nowIso();
+    const changed = await db.prepare(`UPDATE jobs SET workflow_status = 'ai_planner', workflow_version = workflow_version + 1, updated_at = ?
+      WHERE company_id = ? AND id = ? AND workflow_status <> 'ai_planner'`).run(ts, company_id, jobsToPlan[0].id);
+    if (changed.changes > 0) {
+      await saveWorkflowEvent(company_id, jobsToPlan[0].id, 'technical_analysis_started', 'actief',
+        'OptiGrid analyseert de ontvangen offerte en foto’s; daarna controleert de deterministische planner de haalbare ploeg en momenten.',
+        { run_id: null }, null);
+    }
+  }
 
   const technicians = (await db.prepare(`SELECT * FROM technicians WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapTechnician);
   const teams = (await db.prepare(`SELECT * FROM teams WHERE company_id = ? AND archived = 0`).all(company_id) as any[]).map(mapTeam);
@@ -3397,6 +3505,7 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
   const runs: PlanningRun[] = [];
   const allAppointments: Appointment[] = [];
   const codexWarnings: string[] = [];
+  const bookingLinks: { job_id: string; url: string; expires_at: string }[] = [];
 
   for (let job of jobsToPlan) {
     const runId = uid('run');
@@ -3508,7 +3617,7 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
       }
       await db.prepare(`UPDATE jobs SET planning_status = 'voorstel', updated_at = ? WHERE id = ?`).run(ts, job.id);
     } else if (result.run.status === 'wacht_op_info') {
-      await db.prepare(`UPDATE jobs SET planning_status = 'wacht_op_info', updated_at = ? WHERE id = ?`).run(ts, job.id);
+      await db.prepare(`UPDATE jobs SET planning_status = 'wacht_op_info', workflow_status = CASE WHEN source = 'won_offer' THEN 'in_voorbereiding' ELSE workflow_status END, workflow_version = CASE WHEN source = 'won_offer' THEN workflow_version + 1 ELSE workflow_version END, updated_at = ? WHERE id = ?`).run(ts, job.id);
       for (const q of result.createdQuestions) {
         const dup = await db.prepare(`SELECT id FROM ai_questions WHERE job_id = ? AND question = ? AND status = 'open'`).get(job.id, q.question);
         if (!dup) {
@@ -3519,11 +3628,29 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
         }
       }
     } else if (result.run.status === 'uitzondering') {
-      await db.prepare(`UPDATE jobs SET planning_status = 'uitzondering', updated_at = ? WHERE id = ?`).run(ts, job.id);
+      await db.prepare(`UPDATE jobs SET planning_status = 'uitzondering', workflow_status = CASE WHEN source = 'won_offer' THEN 'in_voorbereiding' ELSE workflow_status END, workflow_version = CASE WHEN source = 'won_offer' THEN workflow_version + 1 ELSE workflow_version END, updated_at = ? WHERE id = ?`).run(ts, job.id);
       await db.prepare(`
         INSERT INTO exceptions (id, company_id, job_id, title, reasons_json, severity, status, resolution_notes, created_at, resolved_at)
         VALUES (?, ?, ?, ?, ?, 'hoog', 'open', '', ?, NULL)
       `).run(uid('exc'), company_id, job.id, `Geen haalbare planning voor ${job.reference_code}`, JSON.stringify(result.exceptionReasons), ts);
+    }
+
+    if (job.source === 'won_offer' && result.run.status === 'voltooid' && openQuestionsCount === 0 && result.createdAppointments[0]) {
+      try {
+        const origin = String(process.env.PUBLIC_APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+        const bookingLink = await prepareWonOfferBookingLink({
+          companyId: company_id,
+          job,
+          run: result.run,
+          photos,
+          proposal: result.createdAppointments[0],
+          publicOrigin: origin,
+        });
+        if (bookingLink) bookingLinks.push({ job_id: job.id, ...bookingLink });
+      } catch (error) {
+        await logActivity(company_id, 'OptiGrid', 'Klantboekingslink niet voorbereid', 'job', job.id,
+          error instanceof Error ? error.message : 'Onbekende fout bij linkvoorbereiding.', 'deterministische_regels');
+      }
     }
 
     await db.prepare(`
@@ -3564,7 +3691,7 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
     processingRunId = null;
   }
 
-  res.json({ runs, latestRun: runs[0], createdAppointments: allAppointments, codexWarnings });
+  res.json({ runs, latestRun: runs[0], createdAppointments: allAppointments, codexWarnings, bookingLinks });
   } catch (error) {
     const failedAt = nowIso();
     if (processingRunId) {
@@ -3590,7 +3717,89 @@ apiRouter.post('/planner/run', async (req: Request, res: Response) => {
     activePlannerCompanyLocks.delete(lockCompanyId);
     await releasePersistentPlannerLock(lockCompanyId, persistentRunLockToken);
   }
-});
+};
+
+apiRouter.post('/planner/run', plannerRunHandler);
+
+let automaticOfferQueueTimer: ReturnType<typeof setInterval> | null = null;
+let automaticOfferQueueRunning = false;
+
+/**
+ * Server-side worker for the serial won-offer queue. It calls the exact same
+ * planner handler as the interactive endpoint, so scheduler validation,
+ * persistent locking and run/event writes stay on the existing path.
+ */
+export function startAutomaticWonOfferPlanner(): void {
+  if (automaticOfferQueueTimer) return;
+  const tick = async () => {
+    if (automaticOfferQueueRunning) return;
+    automaticOfferQueueRunning = true;
+    try {
+      const next = await db.prepare(`
+        SELECT j.id, j.company_id
+        FROM jobs j
+        LEFT JOIN planner_company_locks l ON l.company_id = j.company_id
+        WHERE j.archived = 0 AND j.source = 'won_offer' AND j.planning_status = 'ongepland'
+          AND COALESCE(l.paused, 0) = 0 AND l.lock_token IS NULL
+        ORDER BY CASE j.priority WHEN 'dringend' THEN 0 WHEN 'hoog' THEN 1 ELSE 2 END, j.created_at ASC
+        LIMIT 1
+      `).get<{ id: string; company_id: string }>();
+      if (!next) return;
+
+      let responseStatus = 200;
+      let responseBody: unknown;
+      const response = {
+        headersSent: false,
+        status(code: number) { responseStatus = code; return this; },
+        json(body: unknown) { responseBody = body; return this; },
+      } as unknown as Response;
+      const request = {
+        body: {
+          company_id: next.company_id,
+          job_id: next.id,
+          simulation_mode: false,
+          trigger_source: 'gewonnen-offerte-wachtrij',
+        },
+        protocol: 'http',
+        get: (name: string) => name.toLowerCase() === 'host' ? '127.0.0.1' : undefined,
+      } as Request;
+      await plannerRunHandler(request, response);
+      if (responseStatus >= 500) {
+        // A server error must not cause the four-second queue poll to repeat
+        // an expensive analysis forever. Keep the job and source files intact,
+        // surface it as an exception, and require an explicit retry after review.
+        const failedAt = nowIso();
+        await db.prepare(`UPDATE jobs SET planning_status = 'uitzondering', updated_at = ?
+          WHERE company_id = ? AND id = ? AND source = 'won_offer' AND planning_status = 'ongepland'`)
+          .run(failedAt, next.company_id, next.id);
+        await db.prepare(`INSERT INTO exceptions (id, company_id, job_id, title, reasons_json, severity, status, resolution_notes, created_at, resolved_at)
+          SELECT ?, ?, ?, ?, ?, 'hoog', 'open', '', ?, NULL
+          WHERE NOT EXISTS (SELECT 1 FROM exceptions WHERE company_id = ? AND job_id = ? AND status = 'open' AND title = ?)`)
+          .run(uid('exc'), next.company_id, next.id, 'Automatische offerteverwerking onderbroken',
+            JSON.stringify([(responseBody as any)?.error || 'Planner-serverfout']), failedAt,
+            next.company_id, next.id, 'Automatische offerteverwerking onderbroken');
+        await saveWorkflowEvent(next.company_id, next.id, 'automatic_planning_failed', 'geblokkeerd',
+          'Automatische verwerking is gestopt na een serverfout. Controleer de blokkade voordat u opnieuw start.',
+          { code: (responseBody as any)?.code || 'PLANNER_REQUEST_FAILED' });
+        console.error('[OptiGrid offer queue] planner run failed', {
+          job_id: next.id,
+          company_id: next.company_id,
+          code: (responseBody as any)?.code || 'PLANNER_REQUEST_FAILED',
+        });
+      }
+    } catch (error) {
+      console.error('[OptiGrid offer queue] tick failed', {
+        error: error instanceof Error ? error.message : 'UnknownError',
+      });
+    } finally {
+      automaticOfferQueueRunning = false;
+    }
+  };
+
+  automaticOfferQueueTimer = setInterval(() => void tick(), 4_000);
+  automaticOfferQueueTimer.unref?.();
+  void tick();
+}
 
 apiRouter.get('/planner/runs', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');

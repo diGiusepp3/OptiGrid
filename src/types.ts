@@ -565,6 +565,8 @@ export interface WorkflowJob {
   workflow_version: number;
   latest_advice_id: string | null;
   latest_advice_status: string | null;
+  booking_url?: string | null;
+  booking_link_expires_at?: string | null;
   proposed_team_name: string | null;
   missing_information: string[];
   next_action: string;
