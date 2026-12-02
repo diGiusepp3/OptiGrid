@@ -300,9 +300,12 @@ export async function initDatabase(): Promise<void> {
       await ensureJobColumn('whatsapp_consent', 'TINYINT NOT NULL DEFAULT 0');
       await ensureJobColumn('whatsapp_consent_updated_at', 'LONGTEXT NULL');
       await ensureJobColumn('whatsapp_consent_updated_by', 'LONGTEXT NULL');
-      await ensureJobColumn('advisor_name', "LONGTEXT NOT NULL DEFAULT ''");
-      await ensureJobDocumentColumn('mime_type', "LONGTEXT NOT NULL DEFAULT 'text/plain'");
-      await ensureJobDocumentColumn('file_data_url', "LONGTEXT NOT NULL DEFAULT ''");
+      // MySQL permits defaults on TEXT/BLOB only as parenthesized expressions.
+      // Keep these migration definitions aligned with schema.mysql.sql or a
+      // production migration will fall back to the in-memory SQLite adapter.
+      await ensureJobColumn('advisor_name', "LONGTEXT NOT NULL DEFAULT ('')");
+      await ensureJobDocumentColumn('mime_type', "LONGTEXT NOT NULL DEFAULT ('text/plain')");
+      await ensureJobDocumentColumn('file_data_url', "LONGTEXT NOT NULL DEFAULT ('')");
       await ensurePlannerLockColumn('paused', 'TINYINT NOT NULL DEFAULT 0');
       await ensureAICostColumnNullable();
     } catch (err: any) {
