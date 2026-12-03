@@ -20,6 +20,7 @@ const ROUTE_PATHS: Record<NavRoute, string> = {
   'technische-kennis': '/technische-kennis',
   'knowledge-network': '/knowledge-network',
   'optigrid-live': '/optigrid-live',
+  'test-lab': '/test',
   'decision-explorer': '/decision-explorer',
   'ai-runtime': '/ai-runtime',
   'model-factory': '/model-factory',

@@ -65,6 +65,8 @@ interface OptiGridLiveViewProps {
   onOpenQuestions: () => void;
   running: boolean;
   previewMode?: boolean;
+  testMode?: boolean;
+  readOnlyMode?: boolean;
 }
 
 type NodeCategory = 'Trigger' | 'Kennis' | 'AI' | 'Logica' | 'Optimalisatie' | 'Goedkeuring' | 'Communicatie';
@@ -208,6 +210,8 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   onOpenWhatsApp,
   running,
   previewMode = false,
+  testMode = false,
+  readOnlyMode = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
@@ -280,10 +284,11 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
     };
   }, [companyId, previewMode, selectedJobId]);
 
+  const jobRuns = useMemo(() => runs.filter((run) => run.job_id === selectedJobId), [runs, selectedJobId]);
   const activeRun = useMemo(() => {
-    if (activeRunId) return runs.find((r) => r.id === activeRunId) || runs[0] || null;
-    return runs[0] || null;
-  }, [runs, activeRunId]);
+    if (activeRunId) return jobRuns.find((run) => run.id === activeRunId) || jobRuns[0] || null;
+    return jobRuns[0] || null;
+  }, [jobRuns, activeRunId]);
 
   useEffect(() => {
     if (previewMode || !companyId || !selectedJobId) {
@@ -320,7 +325,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   }, [jobs, selectedJobId]);
 
   const startWorkflowAdvice = async () => {
-    if (previewMode || !selectedJobId || workflowAdviceRunning) return;
+    if (previewMode || readOnlyMode || !selectedJobId || workflowAdviceRunning) return;
     setWorkflowAdviceRunning(true);
     setWorkflowAdviceError('');
     try {
@@ -552,11 +557,12 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const centerPct = 100 - leftPct - rightPct;
 
   const liveCalendarItems = useMemo(() => {
+    if (testMode) return proposalsVisible;
     const map = new Map<string, Appointment>();
     for (const a of appointments) map.set(a.id, a);
     for (const p of proposalsVisible) map.set(p.id, p);
     return Array.from(map.values()).sort((a, b) => a.start_iso.localeCompare(b.start_iso));
-  }, [appointments, proposalsVisible]);
+  }, [appointments, proposalsVisible, testMode]);
 
   return (
     <div
@@ -570,7 +576,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="font-display font-bold text-sm text-slate-900 dark:text-[#F3F5FF] mr-1 flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-[#54E1B5]" />
-            OptiGrid Live
+            {testMode ? 'OptiGrid Test Lab · alleen-lezen' : 'OptiGrid Live'}
           </div>
           <div
             title="Providerstatus is serverconfiguratie; runs en workflow-events zijn persistent en worden gepolld."
@@ -582,7 +588,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           <select
             value={selectedJobId}
             onChange={(e) => setSelectedJobId(e.target.value)}
-            disabled={workflowMode}
+            disabled={workflowMode && !testMode}
             aria-label="Selecteer opdracht voor planning"
             className="rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#151927] px-2.5 py-1.5 text-xs font-medium text-slate-900 dark:text-[#F3F5FF] max-w-[230px]"
           >
@@ -597,7 +603,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           {workflowMode ? (
             <button
               type="button"
-              disabled={!selectedJobId || running || workflowAdviceRunning || previewMode}
+              disabled={!selectedJobId || running || workflowAdviceRunning || previewMode || readOnlyMode}
               onClick={() => void startWorkflowAdvice()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] px-3.5 py-1.5 text-xs font-bold text-[#080B14] hover:opacity-95 disabled:opacity-50"
             >
@@ -617,7 +623,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
               </label>
               <button
                 type="button"
-                disabled={!selectedJobId || running || previewMode}
+                disabled={!selectedJobId || running || previewMode || readOnlyMode}
                 onClick={() => selectedJobId && onRunPlanning(selectedJobId, simulationMode)}
                 className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] px-3.5 py-1.5 text-xs font-bold text-[#080B14] hover:opacity-95 disabled:opacity-50"
               >
@@ -629,14 +635,14 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {runs.length > 0 && (
+          {jobRuns.length > 0 && (
             <select
               value={activeRun?.id || ''}
               onChange={(e) => onSelectRun(e.target.value)}
               aria-label="Kies eerdere uitvoering"
               className="rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#151927] px-2.5 py-1.5 text-xs text-slate-700 dark:text-[#F3F5FF] max-w-[210px]"
             >
-              {runs.map((r) => {
+              {jobRuns.map((r) => {
                 const j = jobs.find((x) => x.id === r.job_id);
                 return (
                   <option key={r.id} value={r.id}>
@@ -774,7 +780,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
               </div>
             </>
           )}
-          {!running && activeRun?.status === 'wacht_op_info' && (
+          {!readOnlyMode && !running && activeRun?.status === 'wacht_op_info' && (
             <button
               type="button"
               onClick={onOpenQuestions}
@@ -783,7 +789,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
               Beantwoord openstaande AI-vragen
             </button>
           )}
-          {!running && activeRun && activeRunIsWhatsAppTest && (
+          {!readOnlyMode && !running && activeRun && activeRunIsWhatsAppTest && (
             <button
               type="button"
               onClick={() => activeRunJob && onOpenWhatsApp(activeRunJob.id)}
@@ -884,7 +890,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                 }`}
               >
                 <div className="font-semibold text-slate-900 dark:text-[#F3F5FF]">{activeRun.summary_text}</div>
-                {activeRun.status === 'wacht_op_info' && (
+                {!readOnlyMode && activeRun.status === 'wacht_op_info' && (
                   <button
                     type="button"
                     onClick={onOpenQuestions}
@@ -934,7 +940,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                     <strong>Aannames:</strong> {selectedProposal.assumptions.join(' · ')}
                   </p>
                 )}
-                {(() => {
+                {!readOnlyMode && (() => {
                   const job = jobs.find((item) => item.id === activeRun.job_id);
                   const testOnly = Boolean(
                     job && (job.reference_code.startsWith('SIM-') || job.id.startsWith('fc_scenario_quote_')),
@@ -1007,7 +1013,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                         {whName ? ` · ${whName}` : ''}
                       </div>
 
-                      {appt.status === 'voorstel' && !appt.is_simulation && !previewMode && (
+                      {appt.status === 'voorstel' && !appt.is_simulation && !previewMode && !readOnlyMode && (
                         <div className="mt-2.5 flex justify-end">
                           <button
                             type="button"
@@ -1270,8 +1276,8 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                 companyId={companyId}
                 jobId={selectedJobId}
                 job={jobs.find((j) => j.id === selectedJobId) || null}
-                appointments={appointments}
-                runs={runs}
+                appointments={testMode ? proposalsVisible : appointments}
+                runs={testMode ? (activeRun ? [activeRun] : []) : runs}
               />
             )}
           </div>

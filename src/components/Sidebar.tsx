@@ -56,6 +56,7 @@ export type NavRoute =
   | 'technische-kennis'
   | 'knowledge-network'
   | 'optigrid-live'
+  | 'test-lab'
   | 'decision-explorer'
   | 'ai-runtime'
   | 'model-factory'
@@ -138,6 +139,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       title: 'Intelligentie',
       items: [
         { id: 'optigrid-live', label: 'OptiGrid Live', icon: Activity },
+        { id: 'test-lab', label: 'Test Lab', icon: ShieldCheck },
         { id: 'decision-explorer', label: 'Decision Explorer', icon: Compass },
         { id: 'ai-vragen', label: 'AI Vragen', icon: HelpCircle, badgeCount: openQuestionsCount },
         { id: 'zelflerend-systeem', label: 'Zelflerend systeem', icon: Bot },
