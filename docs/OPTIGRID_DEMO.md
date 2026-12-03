@@ -2,7 +2,7 @@
 
 ## Scope and isolation
 
-The `/demo` routes are a browser-only presentation using fictitious example records. The demo state is stored in its own versioned browser key and synchronized between same-origin demo windows. Demo screens do not initialize the operational React app or call `/api`; the `/demo` response sets a Content Security Policy with `connect-src 'none'` as a browser-enforced safeguard. No customer message, appointment, production work order, BLOX record, or paid AI request is sent or changed.
+The `/demo` routes are a browser-only presentation using fictitious example records. The demo state is stored in its own versioned browser key and synchronized between same-origin demo windows. Demo screens do not initialize the operational React app or call `/api`; the demo HTML applies a Content Security Policy with `connect-src 'none'` as a browser-enforced safeguard. No customer message, appointment, production work order, BLOX record, or paid AI request is sent or changed. This protects the demo page itself; existing API authorization remains the server-side boundary for requests made outside the demo.
 
 Every screen labels sample content as demonstration data. Planning and optimization results must be labeled simulated unless the actual planning engine is invoked in a separately authorized isolated environment.
 

@@ -61,17 +61,6 @@ async function startServer() {
     res.status(404).json({ error: 'API-endpoint niet gevonden.' });
   });
 
-  // Demo screens contain synthetic data and run without production APIs. This
-  // page-level policy blocks fetch/XHR/WebSocket/beacon traffic from /demo so a
-  // demo control can never mutate production records or contact a customer.
-  app.use('/demo', (_req, res, next) => {
-    res.setHeader('Cache-Control', 'no-store, private');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'");
-    next();
-  });
-
   const previewDir = path.resolve(process.cwd(), 'public/preview');
   app.use('/preview', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, private');

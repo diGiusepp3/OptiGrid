@@ -19,6 +19,14 @@
   </head>
   <body class="bg-[#F4F6FB] text-[#0F172A] dark:bg-[#080B14] dark:text-[#F3F5FF] antialiased selection:bg-[#54E1B5]/25 selection:text-[#0F172A] dark:selection:text-[#F3F5FF]">
     <div id="root"></div>
+    <script>
+      if (/^\/demo(?:\/|$)/.test(window.location.pathname)) {
+        const demoPolicy = document.createElement('meta');
+        demoPolicy.httpEquiv = 'Content-Security-Policy';
+        demoPolicy.content = "connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'";
+        document.head.appendChild(demoPolicy);
+      }
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
