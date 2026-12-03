@@ -701,7 +701,9 @@ export default function App() {
   const effectiveRuns = previewMode && previewDataset ? previewDataset.runs : runs;
   const effectiveRules = previewMode && previewDataset ? previewDataset.rules : rules;
   const testLabJobs = testLabMode
-    ? previewMode ? [] : jobs.filter((job) => /^SIM-[A-Z0-9][A-Z0-9-]*$/i.test(job.reference_code))
+    ? previewMode ? [] : jobs.filter((job) =>
+      (job.source as string) === 'synthetische_leerdata' || /^SIM-[A-Z0-9][A-Z0-9-]*$/i.test(job.reference_code),
+    )
     : effectiveJobs;
   const testLabAppointments = testLabMode ? appointments.filter((appointment) => appointment.is_simulation) : effectiveAppointments;
   const testLabRuns = testLabMode ? runs.filter((run) => testLabJobs.some((job) => job.id === run.job_id)) : effectiveRuns;
