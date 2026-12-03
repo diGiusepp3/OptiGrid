@@ -29,7 +29,7 @@ const FLOW = [
   ['Afspraak bevestigen', 'Agenda · ploeg'],
 ];
 const TEAMS = DEMO_TEAMS.slice(0, 5).map((team) => team.name);
-const DAYS = ['MA 07', 'DI 08', 'WO 09', 'DO 10', 'VR 11'];
+const DAYS = ['MA 07 DEC', 'DI 08', 'WO 09', 'DO 10', 'VR 11'];
 const EXAMPLE_JOBS = [
   { id: 'FC-DEMO-2841', name: 'Verbeek', town: 'Leuven', type: 'Lucht-water warmtepomp', units: '2 / 1', stage: 'AI-analyse', duration: '1 werkdag · demo' },
   { id: 'FC-D-2842', name: 'Vermeulen', town: 'Herent', type: 'Multi-split', units: '3 / 1', stage: 'Technische voorbereiding', duration: '-' },
@@ -174,7 +174,7 @@ function DashboardPage({ demo, currentStage, onAnswer, questionDraft, setQuestio
     <Panel title="Operationele Kanban" icon={Layers3} action={<a className="text-link" href="/demo/kanban">Volledig bord <ArrowUpRight size={13} /></a>} className="mini-kanban-panel">
       <div className="mini-kanban">{[['Voorbereiding', 12, 'blue'], ['Planning', 8, 'violet'], ['Klant kiest', 6, 'amber'], ['Ingepland', 24, 'green']].map(([label, count, tone], col) => <div className="mini-kanban-col" key={label as string}><div className="mini-col-head"><i className={tone as string} />{label}<b>{count}</b></div>{(col === 0 ? EXAMPLE_JOBS.slice(0, 2) : col === 1 ? EXAMPLE_JOBS.slice(2, 3) : col === 2 ? EXAMPLE_JOBS.slice(2, 4) : EXAMPLE_JOBS.slice(4)).map((j) => <div className={`mini-job ${j.id === 'FC-DEMO-2841' ? 'selected' : ''}`} key={j.id}><b>{j.id}</b><span>{j.name} · {j.town}</span></div>)}</div>)}</div>
     </Panel>
-    <Panel title="Ploegenplanning · week 24" icon={CalendarDays} action={<a className="text-link" href="/demo/planning">Vergroot <ArrowUpRight size={13} /></a>} className="mini-calendar-panel">
+     <Panel title="Ploegenplanning · week 50" icon={CalendarDays} action={<a className="text-link" href="/demo/planning">Vergroot <ArrowUpRight size={13} /></a>} className="mini-calendar-panel">
       <MiniCalendar demo={demo} />
     </Panel>
     <Panel title="Live activiteit" icon={Activity} action={<span className="live-badge"><i /> LIVE</span>} className="activity-panel">
@@ -203,6 +203,7 @@ function WorkspacePage({ demo, currentStage, selectedNode, setSelectedNode, ques
       <WorkflowTrack phase={demo.state.phase} stepIndex={demo.state.stepIndex} selectedNode={selectedNode} onSelect={setSelectedNode} roomy />
       <div className="workflow-insight"><div className="insight-mark"><Sparkles size={16} /></div><div><b>{demo.state.phase === 'vraag' ? 'OptiGrid vindt ontbrekende informatie' : demo.state.phase === 'bevestigd' ? 'Afspraak staat definitief in de demoplanning' : 'OptiGrid verwerkt het dossier stap voor stap'}</b><span>{demo.state.questionAnswered ? 'Antwoord adviseur ontvangen · duur en materiaal worden bijgewerkt.' : 'Feiten uit offerte en beelden worden gecontroleerd. Onbekende waarden blijven open.'}</span></div><small>DEMO · geen productieactie</small></div>
       <div className="canvas-lower"><div className="canvas-checks"><span><CheckCircle2 size={14} /> Offerte gelezen</span><span><CheckCircle2 size={14} /> Foto's geladen</span><span className={demo.state.questionAnswered ? '' : 'wait-check'}>{demo.state.questionAnswered ? <CheckCircle2 size={14} /> : <CircleHelp size={14} />} Leidinglengte {demo.state.questionAnswered ? 'bevestigd' : 'nog onbekend'}</span></div><button className="button button-secondary" onClick={demo.next}>Volgende controle <ArrowRight size={14} /></button></div>
+      <div className="workflow-trace"><div className="trace-heading"><b>RUNLOG · D-01</b><span>Laatste controleerbare gebeurtenissen</span></div><div className="trace-events">{demo.state.events.slice(-3).reverse().map((event: any) => <div className="trace-event" key={event.id}><time>{event.time}</time><i className={event.category} /><div><b>{event.label}</b><small>{event.detail || 'Demo-workflow bijgewerkt.'}</small></div></div>)}</div></div>
     </Panel>
     <Panel title="Beslissingsinspecteur" icon={Cpu} action={<span className="inspect-run">NODE {String(selectedNode + 1).padStart(2, '0')}</span>} className="inspector-panel">
       <div className="inspector-title"><StatusTag tone={demo.state.phase === 'vraag' ? 'amber' : 'blue'}>{selectedNode === currentStage ? (demo.state.phase === 'vraag' ? 'Wacht op informatie' : 'Actief') : selectedNode < currentStage ? 'Voltooid' : 'Nog niet gestart'}</StatusTag><h3>{FLOW[selectedNode]?.[0] || 'Werkvoorbereiding'}</h3><p>Run D-01 · FC-DEMO-2841 · {selectedNode === 1 ? 'Documentanalyse' : 'Technische voorbereiding'}</p></div>
@@ -220,7 +221,7 @@ function ActivityList({ events }: { events: any[] }) {
   return <div className="activity-list">{events.map((event) => <div className="activity-item" key={event.id}><time>{event.time}</time><i className={colors[event.category] || 'blue'} /><div><b>{event.label}</b>{event.detail && <small>{event.detail}</small>}</div></div>)}</div>;
 }
 function MiniCalendar({ demo }: any) {
-  return <div className="mini-calendar"><div className="mini-cal-head"><span />{DAYS.map((d) => <b key={d}>{d}</b>)}</div>{TEAMS.slice(0, 3).map((team, ti) => <div className="mini-cal-row" key={team}><b>{team}</b>{DAYS.map((day, di) => {const isNew = demo.state.reservations.some((r: any) => r.status === 'bevestigd' && r.team === team && new Date(`${r.date}T12:00:00`).getDay() === ((di + 1) % 7)); const booked = [[1, 4], [2], [0, 3]][ti].includes(di); return <span key={day} className={isNew ? 'new-slot' : booked ? 'busy-slot' : 'free-slot'}>{isNew ? 'FC-DEMO-2841' : booked ? `FC-D-${2835 - ti * 3 - di}` : 'Vrij'}</span>})}</div>)}</div>;
+  return <div className="mini-calendar"><div className="mini-cal-head"><span />{DAYS.map((d) => <b key={d}>{d}</b>)}</div>{TEAMS.slice(0, 3).map((team, ti) => <div className="mini-cal-row" key={team}><b>{team}</b>{DAYS.map((day, di) => {const reservation = demo.state.reservations.find((r: any) => r.status !== 'vrijgegeven' && r.team === team && new Date(`${r.date}T12:00:00`).getDay() === ((di + 1) % 7)); const booked = [[1, 4], [2], [0, 3]][ti].includes(di); return <span key={day} title={reservation ? `${reservation.status === 'bevestigd' ? 'Bevestigd' : 'Voorstel'} · ${reservation.date} · ${team}` : booked ? 'Bestaande fictieve afspraak' : 'Beschikbaar · voorbeeldgegevens'} className={reservation ? (reservation.status === 'bevestigd' ? 'new-slot' : 'proposal-slot') : booked ? 'busy-slot' : 'free-slot'}>{reservation ? 'FC-DEMO-2841' : booked ? `FC-D-${2835 - ti * 3 - di}` : 'Vrij'}</span>})}</div>)}</div>;
 }
 
 function KanbanPage({ demo, currentStage, search, setSearch }: any) {

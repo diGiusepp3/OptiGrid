@@ -1,21 +1,19 @@
-﻿import {createRoot} from 'react-dom/client';
-import App from './App.tsx';
-import { CustomerBookingPage } from './components/CustomerBookingPage';
-import { DemoApp } from './demo/DemoApp';
+import { createRoot } from 'react-dom/client';
 import './index.css';
 
-const bookingMatch = window.location.pathname.match(/^\/boeken\/([^/]+)\/?$/);
-let page = <App />;
-if (bookingMatch) {
-  try {
-    page = <CustomerBookingPage token={decodeURIComponent(bookingMatch[1])} />;
-  } catch {
-    page = <CustomerBookingPage token={bookingMatch[1]} />;
-  }
-} else if (/^\/demo(?:\/|$)/.test(window.location.pathname)) {
-  // The demonstration uses synthetic, browser-local state only. It deliberately
-  // bypasses the operational app shell and does not initialize production APIs.
-  page = <DemoApp />;
-}
+const root = createRoot(document.getElementById('root')!);
+const pathname = window.location.pathname;
+const bookingMatch = pathname.match(/^\/boeken\/([^/]+)\/?$/);
 
-createRoot(document.getElementById('root')!).render(page);
+if (/^\/demo(?:\/|$)/.test(pathname)) {
+  // Keep the presentation bundle separate from operational APIs and views.
+  void import('./demo/DemoApp').then(({ DemoApp }) => root.render(<DemoApp />));
+} else if (bookingMatch) {
+  let token = bookingMatch[1];
+  try {
+    token = decodeURIComponent(token);
+  } catch { /* Keep the raw path token for the existing invalid-token screen. */ }
+  void import('./components/CustomerBookingPage').then(({ CustomerBookingPage }) => root.render(<CustomerBookingPage token={token} />));
+} else {
+  void import('./App.tsx').then(({ default: App }) => root.render(<App />));
+}
