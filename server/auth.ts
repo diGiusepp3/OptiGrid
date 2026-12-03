@@ -102,11 +102,19 @@ function isHttpsRequest(req: Request): boolean {
 
 function setSessionCookie(req: Request, res: Response, token: string): void {
   const https = isHttpsRequest(req);
-  res.cookie(SESSION_COOKIE, token, {
+  // Session authorization also protects authenticated non-API pages such as /preview.
+  // Remove the previous API-only cookie scope so an older token cannot shadow this one.
+  res.clearCookie(SESSION_COOKIE, {
     httpOnly: true,
     secure: https,
     sameSite: https ? 'none' : 'lax',
     path: '/api',
+  });
+  res.cookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: https,
+    sameSite: https ? 'none' : 'lax',
+    path: '/',
     maxAge: SESSION_LIFETIME_MS,
   });
 }
@@ -118,6 +126,12 @@ function clearSessionCookie(req: Request, res: Response): void {
     secure: https,
     sameSite: https ? 'none' : 'lax',
     path: '/api',
+  });
+  res.clearCookie(SESSION_COOKIE, {
+    httpOnly: true,
+    secure: https,
+    sameSite: https ? 'none' : 'lax',
+    path: '/',
   });
 }
 
@@ -220,7 +234,19 @@ authRouter.post('/login', asyncHandler(async (req, res) => {
 
 authRouter.get('/session', asyncHandler(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  let identity = await sessionForToken(readCookie(req, SESSION_COOKIE));
+  const sessionToken = readCookie(req, SESSION_COOKIE);
+  let identity = await sessionForToken(sessionToken);
+  if (identity && sessionToken) {
+    const https = isHttpsRequest(req);
+    // Upgrade existing API-scoped sessions without forcing a fresh login.
+    res.cookie(SESSION_COOKIE, sessionToken, {
+      httpOnly: true,
+      secure: https,
+      sameSite: https ? 'none' : 'lax',
+      path: '/',
+      maxAge: SESSION_LIFETIME_MS,
+    });
+  }
   if (!identity && readCookie(req, SESSION_COOKIE)) clearSessionCookie(req, res);
   if (!identity && isInMemoryDatabase() && readCookie(req, LOGOUT_COOKIE) !== '1') {
     const previewUser = await db.prepare(
