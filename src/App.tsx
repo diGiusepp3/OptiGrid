@@ -923,7 +923,7 @@ export default function App() {
         )}
 
         <div className="flex-1 flex min-w-0">
-          <main className={`flex-1 min-w-0 w-full mx-auto ${route === 'planning-workflow' && isWorkspaceWindow || route === 'kalender' && isWorkspaceWindow ? 'p-0 max-w-none' : 'p-4 lg:p-6 max-w-[1680px]'}`}>
+          <main className={`flex-1 min-w-0 w-full ${route === 'planning-workflow' && isWorkspaceWindow || route === 'kalender' && isWorkspaceWindow ? 'p-0 max-w-none' : 'p-4 lg:p-6 max-w-none'}`}>
             {route === 'docs' && <DocsView initialFile={selectedDocFile} onSelectFile={(file) => navigateTo('docs', file)} />}
 
             {route === 'dashboard' && dashboardPanel}

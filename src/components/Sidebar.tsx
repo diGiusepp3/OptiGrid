@@ -103,6 +103,7 @@ interface NavItem {
 interface NavSection {
   title: string;
   items: NavItem[];
+  collapsible?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -121,34 +122,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onLogout,
   previewMode = false,
 }) => {
+  const [expandedSections, setExpandedSections] = React.useState<Record<string, boolean>>({});
+
   const sections: NavSection[] = [
     {
-      title: 'Werkruimte',
+      title: 'Werkplek',
       items: [
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        { id: 'workspace', label: 'Werkplek', icon: Layers },
-        { id: 'planning-workflow', label: 'Planning Workflow', icon: Workflow },
-        { id: 'kalender', label: 'Kalender', icon: Calendar },
+        { id: 'planning-workflow', label: 'Kanban', icon: Workflow },
+        { id: 'kalender', label: 'Planning', icon: Calendar },
         { id: 'opdrachten', label: 'Opdrachten', icon: Briefcase },
-        { id: 'ai-planner', label: 'AI Planner', icon: Sparkles },
         { id: 'uitzonderingen', label: 'Uitzonderingen', icon: AlertTriangle, badgeCount: openExceptionsCount },
-        { id: 'mission-control', label: 'Mission Control', icon: Radar },
       ],
     },
     {
-      title: 'Intelligentie',
+      title: 'Proces & inzichten',
+      collapsible: true,
       items: [
+        { id: 'ai-vragen', label: 'AI Vragen', icon: HelpCircle, badgeCount: openQuestionsCount },
+        { id: 'ai-planner', label: 'AI Planner', icon: Sparkles },
         { id: 'optigrid-live', label: 'OptiGrid Live', icon: Activity },
         { id: 'test-lab', label: 'Test Lab', icon: ShieldCheck },
         { id: 'decision-explorer', label: 'Decision Explorer', icon: Compass },
-        { id: 'ai-vragen', label: 'AI Vragen', icon: HelpCircle, badgeCount: openQuestionsCount },
+        { id: 'mission-control', label: 'Mission Control', icon: Radar },
         { id: 'zelflerend-systeem', label: 'Zelflerend systeem', icon: Bot },
-        { id: 'ai-runtime', label: 'AI Runtime', icon: Cpu, isConcept: true },
-        { id: 'model-factory', label: 'Model Factory', icon: GitBranch, isConcept: true },
       ],
     },
     {
-      title: 'Kennisbanken',
+      title: 'Beheer',
+      collapsible: true,
       items: [
         { id: 'techniekers', label: 'Techniekers', icon: Users },
         { id: 'teams', label: 'Teams', icon: UsersRound },
@@ -157,26 +159,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'voertuigen', label: 'Voertuigen', icon: Truck },
         { id: 'gereedschappen', label: 'Gereedschappen', icon: Wrench },
         { id: 'technische-kennis', label: 'Technische kennis', icon: BookOpen },
-        { id: 'knowledge-network', label: 'Knowledge Network', icon: Network, isConcept: true },
-      ],
-    },
-    {
-      title: 'Communicatie & Ruimte',
-      items: [
-        { id: 'whatsapp', label: 'WhatsApp Connect', icon: MessageCircle },
-        { id: 'dispatch-map', label: 'Dispatch Map', icon: Map, isConcept: true },
-        { id: 'digital-twin', label: 'Digital Twin', icon: Layers, isConcept: true },
-      ],
-    },
-    {
-      title: 'Beheer',
-      items: [
-        { id: 'onboarding', label: 'Bedrijfs-onboarding', icon: Rocket },
-        { id: 'bedrijven', label: 'Bedrijven', icon: Building2 },
         { id: 'bedrijfsregels', label: 'Bedrijfsregels', icon: ShieldCheck },
+        { id: 'bedrijven', label: 'Bedrijven', icon: Building2 },
+        { id: 'onboarding', label: 'Bedrijfs-onboarding', icon: Rocket },
         { id: 'importcentrum', label: 'Importcentrum', icon: FileSpreadsheet },
         { id: 'integraties', label: 'Integraties', icon: Plug },
         { id: 'ai-instellingen', label: 'AI-instellingen', icon: Sliders },
+      ],
+    },
+    {
+      title: 'Meer onderdelen',
+      collapsible: true,
+      items: [
+        { id: 'workspace', label: 'Werkplekprofiel', icon: Layers },
+        { id: 'whatsapp', label: 'WhatsApp Connect', icon: MessageCircle },
+        { id: 'dispatch-map', label: 'Dispatch Map', icon: Map, isConcept: true },
+        { id: 'digital-twin', label: 'Digital Twin', icon: Layers, isConcept: true },
+        { id: 'knowledge-network', label: 'Knowledge Network', icon: Network, isConcept: true },
+        { id: 'ai-runtime', label: 'AI Runtime', icon: Cpu, isConcept: true },
+        { id: 'model-factory', label: 'Model Factory', icon: GitBranch, isConcept: true },
         { id: 'activiteitenlog', label: 'Activiteitenlog', icon: Activity },
         { id: 'docs', label: 'Documentatie', icon: BookOpen },
       ],
@@ -191,14 +192,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }));
   const activeCompany = companies.find((c) => c.id === activeCompanyId);
 
+  React.useEffect(() => {
+    const activeSection = visibleSections.find((section) => section.items.some((item) => item.id === activeRoute));
+    if (activeSection?.collapsible) {
+      setExpandedSections((current) => ({ ...current, [activeSection.title]: true }));
+    }
+  }, [activeRoute]);
+
   return (
     <aside
-      className={`flex flex-col shrink-0 border-r border-slate-200/80 dark:border-white/8 bg-white/95 dark:bg-[#080B14] transition-all duration-200 ${
+      className={`flex flex-col shrink-0 border-r border-[#263650] bg-[#101B31] text-[#D4DEEC] transition-all duration-200 ${
         collapsed ? 'w-[72px]' : 'w-[264px]'
       } h-screen sticky top-0 z-30`}
     >
       {/* Top logo + collapse button */}
-      <div className="flex items-center justify-between px-4 h-16 border-b border-slate-200/80 dark:border-white/8">
+      <div className="flex items-center justify-between px-4 h-16 border-b border-[#263650]">
         <button
           type="button"
           onClick={() => onNavigate('dashboard')}
@@ -210,7 +218,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           type="button"
           onClick={onToggleCollapse}
           aria-label={collapsed ? 'Zijbalk uitklappen' : 'Zijbalk inklappen'}
-          className="p-1.5 rounded-lg text-slate-500 dark:text-[#A7B0C5] hover:text-slate-900 dark:hover:text-[#F3F5FF] hover:bg-slate-100 dark:hover:bg-white/6 transition-colors"
+          className="p-1.5 rounded-lg text-[#9FB0C6] hover:text-white hover:bg-white/8 transition-colors"
         >
           {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
         </button>
@@ -218,9 +226,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Company selector */}
       {!collapsed ? (
-        <div className="px-3.5 py-3 border-b border-slate-200/80 dark:border-white/8">
+        <div className="px-3.5 py-3 border-b border-[#263650]">
           <div className="flex items-center justify-between px-1 mb-1.5">
-            <label htmlFor="company-selector" className="text-[11px] font-medium text-slate-500 dark:text-[#758096]">
+            <label htmlFor="company-selector" className="text-[11px] font-medium text-[#95A8C2]">
               Werkomgeving
             </label>
             {previewMode && (
@@ -235,7 +243,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               value={activeCompanyId}
               onChange={(e) => onSelectCompany(e.target.value)}
               disabled={!isPlatformAdmin}
-              className="w-full appearance-none rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#151927] px-3 py-2 pr-8 text-xs font-semibold text-slate-900 dark:text-[#F3F5FF] focus:outline-none focus:ring-2 focus:ring-[#54E1B5]/50 cursor-pointer"
+              className="w-full appearance-none rounded-xl border border-[#344862] bg-[#182641] px-3 py-2 pr-8 text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-[#4E8DFF]/60 cursor-pointer disabled:cursor-default"
             >
               {companies.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -243,10 +251,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </option>
               ))}
             </select>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
+            <ChevronDown className="w-3.5 h-3.5 text-[#95A8C2] pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
           </div>
           {activeCompany && (
-            <div className="mt-1.5 px-1 text-[11px] text-slate-500 dark:text-[#758096] truncate">
+            <div className="mt-1.5 px-1 text-[11px] text-[#95A8C2] truncate">
               {activeCompany.is_demo
                 ? 'Pilotomgeving · FavorCool data'
                 : `${activeCompany.sector} · max ${activeCompany.max_indoor_units} BU`}
@@ -255,25 +263,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       ) : (
         <div
-          className="py-3 flex justify-center border-b border-slate-200/80 dark:border-white/8"
+          className="py-3 flex justify-center border-b border-[#263650]"
           title={activeCompany?.name || 'Bedrijf'}
         >
-          <div className="w-9 h-9 rounded-xl bg-[#151927] border border-[#54E1B5]/30 text-[#54E1B5] flex items-center justify-center font-display font-bold text-xs">
+          <div className="w-9 h-9 rounded-xl bg-[#1C365A] border border-[#4E8DFF]/45 text-[#BFD6FF] flex items-center justify-center font-display font-bold text-xs">
             {(activeCompany?.name || 'FC').slice(0, 2).toUpperCase()}
           </div>
         </div>
       )}
 
       {/* Navigation Sections */}
-      <nav className="og-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 py-3 space-y-5">
+      <nav className="og-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 py-3 space-y-3">
         {visibleSections.map((section) => (
           <div key={section.title}>
-            {!collapsed && (
-              <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400 dark:text-[#758096] uppercase">
+            {!collapsed && (section.collapsible ? (
+              <button
+                type="button"
+                aria-expanded={Boolean(expandedSections[section.title])}
+                onClick={() => setExpandedSections((current) => ({ ...current, [section.title]: !current[section.title] }))}
+                className="w-full px-2.5 mb-1.5 flex items-center justify-between text-[10px] font-semibold tracking-[.12em] text-[#8FA2BD] uppercase hover:text-white"
+              >
+                <span>{section.title}</span>
+                {expandedSections[section.title] ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+              </button>
+            ) : (
+              <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-[.12em] text-[#8FA2BD] uppercase">
                 {section.title}
               </div>
-            )}
-            <div className="space-y-0.5">
+            ))}
+            {(!section.collapsible || collapsed || expandedSections[section.title]) && <div className="space-y-0.5">
               {section.items.map((item) => {
                 const Icon = item.icon;
                 const active = activeRoute === item.id;
@@ -285,20 +303,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     title={collapsed ? item.label : undefined}
                     className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-all whitespace-nowrap ${
                       active
-                        ? 'bg-[#0EA57A]/12 dark:bg-[#54E1B5]/12 text-[#0B7A5A] dark:text-[#54E1B5] border border-[#0EA57A]/25 dark:border-[#54E1B5]/30'
-                        : 'border border-transparent text-slate-600 dark:text-[#A7B0C5] hover:bg-slate-100 dark:hover:bg-white/5 hover:text-slate-900 dark:hover:text-[#F3F5FF]'
+                        ? 'bg-[#23436D] text-white border border-[#477DC4]/45 shadow-[inset_3px_0_0_#67A4FF]'
+                        : 'border border-transparent text-[#B9C8DC] hover:bg-[#192A43] hover:text-white'
                     } ${collapsed ? 'justify-center px-0' : ''}`}
                   >
                     <Icon
                       className={`w-4 h-4 shrink-0 ${
-                        active ? 'text-[#0EA57A] dark:text-[#54E1B5]' : 'text-slate-400 dark:text-[#758096]'
+                        active ? 'text-[#9CC5FF]' : 'text-[#8FA2BD]'
                       }`}
                     />
                     {!collapsed && (
                       <>
                         <span className="flex-1 text-left truncate">{item.label}</span>
                         {item.isConcept && (
-                          <span className="text-[9px] font-mono uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/8 text-slate-500 dark:text-[#758096]">
+                          <span className="text-[9px] font-mono uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#24354F] text-[#AFC2DC]">
                             Concept
                           </span>
                         )}
@@ -306,8 +324,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <span
                             className={`text-[11px] font-mono font-bold tabular-nums px-1.5 py-0.5 rounded-md ${
                               active
-                                ? 'bg-[#0EA57A]/20 dark:bg-[#54E1B5]/20 text-[#0B7A5A] dark:text-[#54E1B5]'
-                                : 'bg-amber-500/15 text-amber-700 dark:text-[#F5B942]'
+                                ? 'bg-[#2C537D] text-[#D8E9FF]'
+                                : 'bg-[#694A32] text-[#FFD18B]'
                             }`}
                           >
                             {item.badgeCount}
@@ -318,25 +336,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </button>
                 );
               })}
-            </div>
+            </div>}
           </div>
         ))}
       </nav>
 
       {/* Bottom utilities */}
-      <div className="p-3 border-t border-slate-200/80 dark:border-white/8 space-y-1.5">
+      <div className="p-3 border-t border-[#263650] space-y-1.5">
         <button
           type="button"
           onClick={onToggleDarkMode}
-          className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-[#A7B0C5] hover:bg-slate-100 dark:hover:bg-white/5 transition-colors ${
+          className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium text-[#B9C8DC] hover:bg-[#192A43] transition-colors ${
             collapsed ? 'justify-center px-0' : ''
           }`}
           title={darkMode ? 'Schakel naar lichte modus' : 'Schakel naar donkere modus'}
         >
           {darkMode ? (
-            <Sun className="w-4 h-4 text-[#54E1B5] shrink-0" />
+            <Sun className="w-4 h-4 text-[#F2C874] shrink-0" />
           ) : (
-            <Moon className="w-4 h-4 text-slate-500 shrink-0" />
+            <Moon className="w-4 h-4 text-[#AFC2DC] shrink-0" />
           )}
           {!collapsed && <span>{darkMode ? 'Lichte modus' : 'Donkere modus'}</span>}
         </button>
@@ -344,7 +362,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           type="button"
           onClick={onLogout}
           title="Afmelden"
-          className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-[#A7B0C5] hover:bg-rose-50 dark:hover:bg-rose-950/30 hover:text-rose-700 dark:hover:text-[#F46B6B] transition-colors ${
+          className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium text-[#B9C8DC] hover:bg-[#3F2631] hover:text-[#FFB5AB] transition-colors ${
             collapsed ? 'justify-center px-0' : ''
           }`}
         >
