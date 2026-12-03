@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './server/db.ts';
 import { apiRouter, cleanupExpiredWhatsAppProposals, recoverInterruptedPlanningRuns, startAutomaticWonOfferPlanner, startWhatsAppBackgroundWorkers, startWhatsAppProposalCleanup } from './server/routes.ts';
 import { whatsappManager } from './server/whatsapp.ts';
+import { requirePasswordChangeComplete, requireSession } from './server/auth.ts';
 
 async function startServer() {
   await initDatabase();
@@ -58,6 +59,22 @@ async function startServer() {
   // fall through from the mounted router and return index.html with HTTP 200.
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API-endpoint niet gevonden.' });
+  });
+
+  const previewDir = path.resolve(process.cwd(), 'public/preview');
+  app.use('/preview', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    if (!(_req.headers.cookie || '').split(';').some((cookie) => cookie.trim().startsWith('og_session='))) {
+      res.redirect(302, '/');
+      return;
+    }
+    next();
+  });
+  app.use('/preview', requireSession, requirePasswordChangeComplete, express.static(previewDir));
+  app.use('/preview', requireSession, requirePasswordChangeComplete, (_req, res) => {
+    res.status(404).send('Conceptpagina niet gevonden.');
   });
 
   const isProd = process.env.NODE_ENV === 'production';
