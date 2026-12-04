@@ -5,15 +5,16 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './server/db.ts';
-import { apiRouter, cleanupExpiredWhatsAppProposals, recoverInterruptedPlanningRuns, startAutomaticWonOfferPlanner, startWhatsAppBackgroundWorkers, startWhatsAppProposalCleanup } from './server/routes.ts';
+import { apiRouter, cleanupExpiredWhatsAppProposals, recoverInterruptedPlanningRuns, startWhatsAppBackgroundWorkers, startWhatsAppProposalCleanup } from './server/routes.ts';
 import { whatsappManager } from './server/whatsapp.ts';
+import { startSyntheticOfferGenerator } from './server/synthetic-offers.ts';
 
 async function startServer() {
   await initDatabase();
   await recoverInterruptedPlanningRuns();
-  startAutomaticWonOfferPlanner();
   await cleanupExpiredWhatsAppProposals();
   startWhatsAppProposalCleanup();
+  if (process.env.OPTIGRID_SYNTHETIC_OFFERS === '1') startSyntheticOfferGenerator();
   try {
     const restore = await whatsappManager.restoreAfterRestart();
     if (restore.restored) startWhatsAppBackgroundWorkers();
@@ -53,11 +54,6 @@ async function startServer() {
       return;
     }
     res.status(500).json({ error: 'Interne serverfout.' });
-  });
-  // Keep unknown API URLs out of the SPA fallback. Otherwise Express can
-  // fall through from the mounted router and return index.html with HTTP 200.
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API-endpoint niet gevonden.' });
   });
 
   const isProd = process.env.NODE_ENV === 'production';

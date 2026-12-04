@@ -41,8 +41,6 @@ export type AuthSession = {
   company: Company | null;
 };
 
-export type UserPreferences = { workspace_screens: 1 | 2 | 3 };
-
 export type WhatsAppConnection = {
   state: 'not_connected' | 'connecting' | 'waiting_for_qr' | 'connected' | 'stopped' | 'error';
   detail: string;
@@ -150,10 +148,6 @@ export const api = {
       { method: 'POST', body: JSON.stringify(body), cache: 'no-store' },
     ),
   getAuthSession: () => req<AuthSession>('/api/auth/session'),
-  getUserPreferences: () => req<UserPreferences>('/api/users/me/preferences'),
-  updateUserPreferences: (body: UserPreferences) => req<UserPreferences>('/api/users/me/preferences', {
-    method: 'PUT', body: JSON.stringify(body),
-  }),
   login: (username: string, password: string) => req<AuthSession>('/api/auth/login', {
     method: 'POST', body: JSON.stringify({ username, password }),
   }),
@@ -268,21 +262,6 @@ export const api = {
     req<Job[]>(`/api/jobs?companyId=${encodeURIComponent(companyId)}${archived ? '&archived=1' : ''}`),
   createJob: (body: Partial<Job> & { company_id: string; customer_name: string }) =>
     req<Job>('/api/jobs', { method: 'POST', body: JSON.stringify(body) }),
-  createWonOffer: (body: {
-    company_id: string;
-    customer_name: string;
-    customer_email?: string;
-    customer_phone?: string;
-    installation_address?: string;
-    postal_code?: string;
-    city?: string;
-    advisor_name?: string;
-    description?: string;
-    indoor_unit_count?: number | null;
-    outdoor_unit_count?: number | null;
-    signed_offer: { filename: string; mime_type: string; data_url: string; extracted_text?: string };
-    photos: { filename: string; mime_type: string; data_url: string }[];
-  }) => req<{ job: Job; duplicate: boolean }>('/api/jobs/won-offer', { method: 'POST', body: JSON.stringify(body) }),
   updateJob: (id: string, body: Partial<Job>) =>
     req<Job>(`/api/jobs/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   getJobDetails: (id: string) =>
@@ -305,8 +284,6 @@ export const api = {
     req<{ ok: boolean }>(`/api/jobs/${jobId}/photos/${photoId}`, { method: 'DELETE' }),
   addJobDocument: (jobId: string, body: { filename: string; doc_type: string; content_text: string }) =>
     req<JobDocument>(`/api/jobs/${jobId}/documents`, { method: 'POST', body: JSON.stringify(body) }),
-  getJobDocumentContent: (jobId: string, documentId: string) =>
-    req<{ filename: string; mime_type: string; data_url: string }>(`/api/jobs/${jobId}/documents/${documentId}/content`),
   addJobCommunication: (jobId: string, body: { channel: string; sender: string; message: string; direction: string }) =>
     req<JobCommunication>(`/api/jobs/${jobId}/communications`, { method: 'POST', body: JSON.stringify(body) }),
   analyzeJob: (jobId: string, forceRefresh = false) =>
@@ -323,8 +300,6 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getPlanningRuns: (companyId: string) => req<PlanningRun[]>(`/api/planner/runs?companyId=${encodeURIComponent(companyId)}`),
-  getPlannerQueue: (companyId: string) => req<{ paused: boolean; active_job_id: string | null; locked_at: string | null; queued: Pick<Job, 'id' | 'reference_code' | 'customer_name' | 'created_at'>[] }>(`/api/planner/queue?companyId=${encodeURIComponent(companyId)}`),
-  setPlannerQueuePaused: (company_id: string, paused: boolean) => req<{ paused: boolean }>('/api/planner/queue/pause', { method: 'POST', body: JSON.stringify({ company_id, paused }) }),
 
   getAppointments: (companyId: string) => req<Appointment[]>(`/api/appointments?companyId=${encodeURIComponent(companyId)}`),
   createAppointment: (body: Partial<Appointment> & { company_id: string; job_id: string; start_iso: string; end_iso: string }) =>

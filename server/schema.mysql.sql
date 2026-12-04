@@ -177,7 +177,6 @@
       estimated_duration_minutes INT,
       suggested_team_size INT,
       customer_preferences LONGTEXT NOT NULL DEFAULT (''),
-      advisor_name LONGTEXT NOT NULL DEFAULT (''),
       planning_status LONGTEXT NOT NULL DEFAULT ('ongepland'),
       workflow_status VARCHAR(32) NOT NULL DEFAULT 'nieuw_binnengekomen',
       workflow_version INT NOT NULL DEFAULT 1,
@@ -209,25 +208,6 @@
       CONSTRAINT fk_job_photos_job_id FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-    CREATE TABLE IF NOT EXISTS won_offer_intake_keys (
-      company_id VARCHAR(191) NOT NULL,
-      offer_hash VARCHAR(64) NOT NULL,
-      job_id VARCHAR(191) NOT NULL,
-      created_at LONGTEXT NOT NULL,
-      PRIMARY KEY (company_id, offer_hash),
-      CONSTRAINT fk_won_offer_intake_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE,
-      CONSTRAINT fk_won_offer_intake_job FOREIGN KEY (company_id, job_id) REFERENCES jobs (company_id, id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
-    CREATE TABLE IF NOT EXISTS planner_company_locks (
-      company_id VARCHAR(191) PRIMARY KEY,
-      active_job_id VARCHAR(191),
-      lock_token VARCHAR(64),
-      locked_at LONGTEXT,
-      paused TINYINT NOT NULL DEFAULT 0,
-      CONSTRAINT fk_planner_company_lock_company FOREIGN KEY (company_id) REFERENCES companies (id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
     CREATE TABLE IF NOT EXISTS job_documents (
       id VARCHAR(191) PRIMARY KEY,
       company_id VARCHAR(191) NOT NULL,
@@ -235,8 +215,6 @@
       filename LONGTEXT NOT NULL,
       doc_type LONGTEXT NOT NULL DEFAULT ('overig'),
       file_hash LONGTEXT NOT NULL,
-      mime_type LONGTEXT NOT NULL DEFAULT ('text/plain'),
-      file_data_url LONGTEXT NOT NULL DEFAULT (''),
       content_text LONGTEXT NOT NULL DEFAULT (''),
       extracted_json LONGTEXT,
       created_at LONGTEXT NOT NULL,
@@ -581,11 +559,4 @@
       KEY idx_auth_sessions_user_id (user_id),
       KEY idx_auth_sessions_expiry (expires_at),
       CONSTRAINT fk_auth_sessions_user FOREIGN KEY (user_id) REFERENCES auth_users (id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
-    CREATE TABLE IF NOT EXISTS user_preferences (
-      user_id VARCHAR(191) PRIMARY KEY,
-      workspace_screens INT NOT NULL DEFAULT 1,
-      updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-      CONSTRAINT fk_user_preferences_user FOREIGN KEY (user_id) REFERENCES auth_users (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

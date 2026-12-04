@@ -9,8 +9,7 @@ export type ResultSourceType =
   | 'handmatige_invoer'
   | 'csv_import'
   | 'excel_import'
-  | 'json_import'
-  | 'won_offer';
+  | 'json_import';
 
 export interface Company {
   id: string;
@@ -229,7 +228,6 @@ export interface Job {
   estimated_duration_minutes: number | null;
   suggested_team_size: number | null;
   customer_preferences: string;
-  advisor_name?: string;
   planning_status: JobPlanningStatus;
   ai_analysis: JobAIAnalysis | null;
   ai_analysis_validated: boolean;
@@ -261,8 +259,6 @@ export interface JobDocument {
   filename: string;
   doc_type: 'offerte' | 'werkbon' | 'technische_fiche' | 'overig';
   file_hash: string;
-  mime_type?: string;
-  has_file?: boolean | number;
   content_text: string;
   extracted: Record<string, unknown> | null;
   created_at: string;
@@ -555,22 +551,17 @@ export interface WorkflowJob {
   reference_code: string;
   customer_name: string;
   city: string;
-  advisor_name?: string;
   description: string;
   products: { device_id?: string; name: string; quantity: number; unit_type?: string }[];
   indoor_unit_count: number | null;
-  outdoor_unit_count?: number | null;
   estimated_duration_minutes: number | null;
   workflow_status: WorkflowStatus;
   workflow_version: number;
   latest_advice_id: string | null;
   latest_advice_status: string | null;
-  booking_url?: string | null;
-  booking_link_expires_at?: string | null;
   proposed_team_name: string | null;
   missing_information: string[];
   next_action: string;
-  last_activity_at?: string | null;
   updated_at: string;
 }
 

@@ -1,7 +1,5 @@
 ﻿import { createHash } from 'node:crypto';
 
-import { createHmac } from 'node:crypto';
-
 export const workflowStates = ['nieuw_binnengekomen', 'in_voorbereiding', 'ai_planner', 'in_afwachting', 'ingepland'] as const;
 export type WorkflowState = typeof workflowStates[number];
 export const workflowTransitions: Readonly<Record<WorkflowState, readonly WorkflowState[]>> = {
@@ -14,11 +12,6 @@ export const workflowTransitions: Readonly<Record<WorkflowState, readonly Workfl
 
 export function hashBookingToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
-}
-
-export function deriveBookingToken(linkId: string, secret: string): string {
-  if (!linkId || secret.length < 32) throw new Error('Booking token secret is not configured securely.');
-  return createHmac('sha256', secret).update(`optigrid-booking-v1:${linkId}`).digest('hex');
 }
 
 export function isBookingLinkExpired(expiresAt: string, now = Date.now()): boolean {

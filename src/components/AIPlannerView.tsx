@@ -1,13 +1,11 @@
-import { AlertTriangle, Cpu, FlaskConical, Pause, Play, Sparkles } from 'lucide-react';
+import { AlertTriangle, Cpu, FlaskConical, Play, Sparkles } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { formatDateTimeBE, JOB_STATUS_LABELS } from '../lib/format';
 import type { Job, PlanningRun } from '../types';
-import { api } from '../lib/api';
 import { PlanningEstimateCard } from './PlanningEstimateCard';
 import { BentoCard, HeroCard, StatusIndicator } from './ui/OptiGridUI';
 
 interface AIPlannerViewProps {
-  companyId: string;
   jobs: Job[];
   runs: PlanningRun[];
   running: boolean;
@@ -20,7 +18,6 @@ interface AIPlannerViewProps {
 }
 
 export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
-  companyId,
   jobs,
   runs,
   running,
@@ -42,30 +39,9 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
   const [testCycleBusy, setTestCycleBusy] = useState(false);
   const [testCycleStatus, setTestCycleStatus] = useState('');
   const [testCycleResults, setTestCycleResults] = useState<{ sequence: number; job: Job; run: PlanningRun }[]>([]);
-  const [queuePaused, setQueuePaused] = useState(false);
-  const [queueCount, setQueueCount] = useState(0);
-  const [activeQueueJob, setActiveQueueJob] = useState<{ reference_code: string; customer_name: string } | null>(null);
   const testCycleActiveRef = useRef(false);
   const testCycleTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
-
-  useEffect(() => {
-    let active = true;
-    const refreshQueue = async () => {
-      try {
-        const status = await api.getPlannerQueue(companyId);
-        if (!active) return;
-        setQueuePaused(status.paused);
-        setQueueCount(status.queued.length);
-        setActiveQueueJob(status.active_job_id && status.active_job_id !== 'queue'
-          ? jobs.find((job) => job.id === status.active_job_id) || null
-          : null);
-      } catch { /* Queue status stays at its last successful read. */ }
-    };
-    void refreshQueue();
-    const timer = window.setInterval(() => void refreshQueue(), 4000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [companyId, jobs]);
 
   const testTemplates = jobs.filter((job) => job.reference_code.startsWith('SIM-') && !job.archived);
 
@@ -162,7 +138,9 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
     });
   };
 
-  const candidateJobs = jobs.filter((job) => job.planning_status === 'ongepland' && !job.archived);
+  const candidateJobs = jobs.filter((j) =>
+    ['ongepland', 'wacht_op_info', 'uitzondering'].includes(j.planning_status),
+  );
 
   return (
     <div className="space-y-6">
@@ -184,30 +162,17 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
               AI Planner
             </h1>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-[#A7B0C5] max-w-2xl">
-              Verwerkt één te plannen werkbon per keer. Werkbonnen die op informatie wachten blijven in de wachtrij staan tot hun antwoorden zijn opgeslagen.
+              Deterministische constraint-gebaseerde planning gecombineerd met opgeslagen toestel- en werfkennis. Start altijd eerst een voorstel in OptiGrid Live voordat een klant wordt uitgenodigd.
             </p>
           </div>
           <button
             type="button"
-            disabled={running || queuePaused || candidateJobs.length === 0}
+            disabled={running || candidateJobs.length === 0}
             onClick={() => onRunBatch(simulationMode, startDate || undefined)}
             className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] hover:opacity-95 disabled:opacity-50 text-[#080B14] text-sm font-bold shadow-sm whitespace-nowrap shrink-0"
           >
             <Play className="w-4 h-4 fill-current" />
-            <span>{running ? 'Werkbon wordt verwerkt…' : queuePaused ? 'Wachtrij gepauzeerd' : `Volgende werkbon verwerken (${candidateJobs.length})`}</span>
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-white/10 bg-white/70 dark:bg-[#111827] px-4 py-3 text-xs">
-          <div className="space-y-1">
-            <div className="font-semibold text-slate-800 dark:text-[#F3F5FF]">{queuePaused ? 'Verwerking gepauzeerd' : activeQueueJob ? `Actief: ${activeQueueJob.reference_code} · ${activeQueueJob.customer_name}` : 'Geen actieve werkbon'}</div>
-            <div className="text-slate-500 dark:text-[#A7B0C5]">{queueCount} bon(nen) staan op Te plannen. Een actieve berekening wordt veilig afgerond voordat de pauze ingaat.</div>
-          </div>
-          <button type="button" disabled={running} onClick={async () => {
-            const result = await api.setPlannerQueuePaused(companyId, !queuePaused);
-            setQueuePaused(result.paused);
-          }} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/15 px-3 py-2 font-semibold disabled:opacity-50">
-            <Pause className="w-3.5 h-3.5" />{queuePaused ? 'Wachtrij hervatten' : 'Wachtrij pauzeren'}
+            <span>{running ? 'Bezig met plannen...' : `Start AI Planner (${candidateJobs.length})`}</span>
           </button>
         </div>
 
@@ -249,12 +214,15 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
             </button>
             <button
               type="button"
-              disabled
-              title="Testinstroom blijft uitgeschakeld tot een geïsoleerde testomgeving is bevestigd."
-              className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-400 opacity-70"
+              onClick={() => setSubTab('test')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                subTab === 'test'
+                  ? 'bg-[#635BFF]/15 dark:bg-[#8275FF]/18 text-[#5046E5] dark:text-[#A99EFF]'
+                  : 'text-slate-500 dark:text-[#A7B0C5]'
+              }`}
             >
               <FlaskConical className="w-3.5 h-3.5" />
-              Testinstroom gepauzeerd
+              Test &amp; Simulatie ({testTemplates.length})
             </button>
           </div>
         </div>

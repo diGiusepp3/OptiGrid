@@ -54,14 +54,11 @@ function MermaidBlock({ source }: { source: string }) {
   return <div className="og-doc-diagram" dangerouslySetInnerHTML={{ __html: svg }} />;
 }
 
-export function DocsView({ initialFile, onSelectFile }: { initialFile?: string; onSelectFile?: (file: string) => void }) {
-  const [selectedFile, setSelectedFile] = useState<string>(initialFile || DOCUMENTS[0].file);
+export function DocsView() {
+  const [selectedFile, setSelectedFile] = useState<string>(DOCUMENTS[0].file);
   const [query, setQuery] = useState('');
   const selected = DOCUMENTS.find((document) => document.file === selectedFile) || DOCUMENTS[0];
   const content = markdownFiles[`/docs/content/${selected.file}`];
-  useEffect(() => {
-    if (initialFile && DOCUMENTS.some((document) => document.file === initialFile)) setSelectedFile(initialFile);
-  }, [initialFile]);
   const groups = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase('nl-BE');
     const visible = DOCUMENTS.filter((document) =>
@@ -96,7 +93,7 @@ export function DocsView({ initialFile, onSelectFile }: { initialFile?: string; 
                   type="button"
                   key={document.file}
                   className={document.file === selected.file ? 'active' : ''}
-                  onClick={() => { setSelectedFile(document.file); onSelectFile?.(document.file); }}
+                  onClick={() => setSelectedFile(document.file)}
                 >
                   <FileText className="h-4 w-4" />
                   <span>{document.title}</span>
