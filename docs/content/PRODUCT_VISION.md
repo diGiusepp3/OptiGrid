@@ -4,7 +4,7 @@
 
 ## Waar OptiGrid voor bedoeld is
 
-OptiGrid is Fourth Grids zelfstandige, sectorspecifieke planningsproduct. Het helpt een installatiebedrijf werkbonnen, geschikte ploegen en beschikbare tijd met elkaar te verbinden. FavorCool is de eerste beoogde praktijkomgeving en wordt als bedrijfsprofiel behandeld; de productidentiteit blijft OptiGrid. De eerste productfocus is HVAC-airco-installatie met maximaal twee binnenunits per opdracht. Storings-, onderhouds- en serviceplanning vallen buiten deze eerste scope.
+OptiGrid is Fourth Grids zelfstandige, sectorspecifieke planningsproduct. Het helpt een installatiebedrijf werkbonnen, geschikte ploegen en beschikbare tijd met elkaar te verbinden. FavorCool is de eerste beoogde praktijkomgeving en wordt als bedrijfsprofiel behandeld; de productidentiteit blijft OptiGrid. De eerste productfocus is HVAC-airco-installatie met een configureerbare bedrijfslimiet tot zeven binnenunits per opdracht. Storings-, onderhouds- en serviceplanning vallen buiten deze eerste scope.
 
 De waarde zit in de combinatie van praktijkkennis, controleerbare bedrijfsregels en planningssoftware. De planner moet niet alleen een datum tonen, maar ook duidelijk maken welke gegevens en beperkingen tot een voorstel hebben geleid. Een bevoegde medewerker houdt de controle over uitzonderingen, klantbeloften en uiteindelijke afspraken.
 

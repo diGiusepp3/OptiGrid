@@ -317,11 +317,70 @@ export const api = {
   validateJobAnalysis: (jobId: string, body: Record<string, any>) =>
     req<{ job: Job }>(`/api/jobs/${jobId}/validate-analysis`, { method: 'POST', body: JSON.stringify(body) }),
 
-  runPlanner: (body: { company_id: string; job_id?: string; simulation_mode?: boolean; target_start_date?: string; trigger_source?: string }) =>
-    req<{ runs: PlanningRun[]; latestRun: PlanningRun; createdAppointments: Appointment[]; codexWarnings?: string[] }>('/api/planner/run', {
+  runPlanner: async (
+    body: { company_id: string; job_id?: string; simulation_mode?: boolean; target_start_date?: string; trigger_source?: string },
+    onStepProgress?: (step: WorkflowStepState) => void,
+  ) => {
+    const response = await fetch('/api/planner/run', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      credentials: 'same-origin',
       body: JSON.stringify(body),
-    }),
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      if (data.code === 'AUTH_REQUIRED') window.dispatchEvent(new Event('og-auth-required'));
+      throw new ApiError(data.error || `Serverfout (${response.status})`, response.status, data.code, data);
+    }
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream') || !response.body) {
+      return response.json() as Promise<{
+        runs: PlanningRun[];
+        latestRun: PlanningRun;
+        createdAppointments: Appointment[];
+        codexWarnings?: string[];
+      }>;
+    }
+
+    type RunResponse = {
+      runs: PlanningRun[];
+      latestRun: PlanningRun;
+      createdAppointments: Appointment[];
+      codexWarnings?: string[];
+    };
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let result: RunResponse | null = null;
+    let streamError: { error?: string; code?: string; run_id?: string } | null = null;
+    const consumeEvent = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
+      const dataLine = lines.find((line) => line.startsWith('data:'))?.slice(5).trim();
+      if (!event || !dataLine) return;
+      const data = JSON.parse(dataLine);
+      if (event === 'step') onStepProgress?.(data as WorkflowStepState);
+      if (event === 'complete') result = data as RunResponse;
+      if (event === 'error') streamError = data;
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      blocks.forEach(consumeEvent);
+      if (done) break;
+    }
+    if (buffer.trim()) consumeEvent(buffer);
+    if (streamError) {
+      const error = streamError as { error?: string; code?: string; run_id?: string };
+      throw new ApiError(error.error || 'De planningrun is mislukt.', 500, error.code, error);
+    }
+    if (!result) throw new ApiError('De planner heeft geen eindresultaat teruggestuurd.', 502, 'PLANNER_STREAM_INCOMPLETE');
+    return result;
+  },
   getPlanningRuns: (companyId: string) => req<PlanningRun[]>(`/api/planner/runs?companyId=${encodeURIComponent(companyId)}`),
   getPlannerQueue: (companyId: string) => req<{ paused: boolean; active_job_id: string | null; locked_at: string | null; queued: Pick<Job, 'id' | 'reference_code' | 'customer_name' | 'created_at'>[] }>(`/api/planner/queue?companyId=${encodeURIComponent(companyId)}`),
   setPlannerQueuePaused: (company_id: string, paused: boolean) => req<{ paused: boolean }>('/api/planner/queue/pause', { method: 'POST', body: JSON.stringify({ company_id, paused }) }),
@@ -333,9 +392,9 @@ export const api = {
     req<Appointment>(`/api/appointments/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteAppointment: (id: string) => req<{ ok: boolean }>(`/api/appointments/${id}`, { method: 'DELETE' }),
 
-  getAIQuestions: (companyId: string, status?: string) =>
+  getAIQuestions: (companyId: string, status?: string, jobId?: string) =>
     req<(AIQuestion & { job_reference?: string; job_customer?: string })[]>(
-      `/api/ai-questions?companyId=${encodeURIComponent(companyId)}${status ? `&status=${status}` : ''}`
+      `/api/ai-questions?companyId=${encodeURIComponent(companyId)}${status ? `&status=${encodeURIComponent(status)}` : ''}${jobId ? `&jobId=${encodeURIComponent(jobId)}` : ''}`
     ),
   answerAIQuestion: (id: string, body: { answer: string; scope: string; apply_duration_minutes?: number; apply_team_size?: number; apply_indoor_units?: number }) =>
     req<{ ok: boolean; knowledge_id: string }>(`/api/ai-questions/${id}/answer`, { method: 'POST', body: JSON.stringify(body) }),

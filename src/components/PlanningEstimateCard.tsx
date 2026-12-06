@@ -56,10 +56,10 @@ export const PlanningEstimateCard: React.FC = () => {
                 aria-label="Aantal binnenunits"
                 type="number"
                 min={1}
-                max={2}
+                max={7}
                 step={1}
                 value={indoorUnits}
-                onChange={(event) => updateNumber(event.target.value, 1, 2, setIndoorUnits)}
+                onChange={(event) => updateNumber(event.target.value, 1, 7, setIndoorUnits)}
                 className="rounded-xl border border-slate-200 dark:border-white/12 bg-slate-50 dark:bg-[#151927] px-3 py-2 text-sm font-mono text-slate-900 dark:text-[#F3F5FF]"
               />
             </label>

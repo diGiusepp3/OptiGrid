@@ -32,6 +32,7 @@ type WhatsAppManagerOptions = {
 
 export const normalizeWhatsAppPhone = (value: string) => value.replace(/\D/g, '').replace(/^00/, '');
 export const WHATSAPP_PLANNER_NUMBER = process.env.WHATSAPP_PLANNER_NUMBER || '';
+export const WHATSAPP_CUSTOMER_CONTACT_NUMBER = process.env.WHATSAPP_CUSTOMER_CONTACT_NUMBER || '';
 export const WHATSAPP_TEST_NUMBER = process.env.WHATSAPP_TEST_NUMBER || '';
 export type WhatsAppSendMode = 'SIMULATIE' | 'TEST' | 'DEMO' | 'PRODUCTIE';
 

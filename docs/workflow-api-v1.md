@@ -30,7 +30,7 @@ Expected token errors: 404 invalid/revoked, 410 expired, 409 changed advice/stat
 
 New tables store advice versions, booking-link hashes, and workflow events. Existing `jobs` receive `workflow_status` and `workflow_version`; the one-time backfill maps confirmed jobs to `ingepland`, old proposal/reservation jobs to `ai_planner`, info/exception jobs to preparation, and other jobs to new intake. This backfill only runs when the new column is first added. `appointments.idempotency_key` is nullable and uniquely indexed per company.
 
-The app seeds missing preliminary-duration configuration values (60 fixed minutes + 180 per indoor unit, experienced crew size 2) without overwriting existing company values. The deterministic solver consumes these values only for a known 1–2 BU scope when no stronger duration source exists. It records the fallback source and unknown confidence; it is not a measured FavorCool rule.
+The app seeds missing preliminary-duration configuration values (60 fixed minutes + 180 per indoor unit, experienced crew size 2) without overwriting existing company values. The deterministic solver consumes these values only for a known unit count within the company's configured limit (up to 7 BU) when no stronger duration source exists. It records the fallback source and unknown confidence; it is not a measured FavorCool rule.
 
 ## Verification limits
 

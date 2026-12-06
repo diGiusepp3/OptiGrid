@@ -96,7 +96,7 @@ export const CustomerJourneyTimeline: React.FC<CustomerJourneyTimelineProps> = (
   const adviceAdjustedEv = hasEvent('planning_advice_adjusted');
   const bookingConfirmedEv = events.find((e) => e.step_id === 'customer_booking_confirmed');
   const hasAddress = Boolean(job?.installation_address || job?.city);
-  const hasIndoorScope = Boolean(job?.indoor_unit_count && job.indoor_unit_count >= 1 && job.indoor_unit_count <= 2);
+  const hasIndoorScope = Boolean(job?.indoor_unit_count && job.indoor_unit_count >= 1 && job.indoor_unit_count <= 50);
   const inboundWa = communications.filter((c) => c.direction === 'inkomend');
   const outboundWa = communications.filter((c) => c.direction === 'uitgaand');
   const inviteFailed = events.some((e) => e.message.toLowerCase().includes('niet verzonden') || e.message.toLowerCase().includes('mislukt'));
@@ -120,7 +120,7 @@ export const CustomerJourneyTimeline: React.FC<CustomerJourneyTimelineProps> = (
     {
       stepNumber: 3,
       title: 'Binnenunits & scope vastgesteld',
-      description: hasIndoorScope ? `${job?.indoor_unit_count} binnenunit(s) binnen scope (1–2).` : `Aantal binnenunits: ${job?.indoor_unit_count ?? 'onbekend'} (validatie vereist).`,
+      description: hasIndoorScope ? `${job?.indoor_unit_count} binnenunit(s) geregistreerd; controleer de bedrijfsgrens.` : `Aantal binnenunits: ${job?.indoor_unit_count ?? 'onbekend'} (validatie vereist).`,
       status: hasIndoorScope ? 'voltooid' : 'aandacht',
       icon: Sparkles,
     },
