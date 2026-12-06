@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "OptiGrid Adviseur",
+  "name": "OptiGrid",
   "short_name": "OptiGrid",
-  "description": "Offertes en installatiewerven voorbereiden voor OptiGrid.",
+  "description": "Werkbonnen, planning en operationele opvolging in OptiGrid.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

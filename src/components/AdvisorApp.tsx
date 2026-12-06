@@ -1,0 +1,262 @@
+import React, { useEffect, useState } from 'react';
+import { ArrowUpRight, CheckCircle2, Loader2, LogOut, Plus, Upload } from 'lucide-react';
+import { api, type AuthSession } from '../lib/api';
+import { ChangePasswordScreen, LoginScreen } from './AuthGate';
+import { PhotoAnnotationEditor } from './PhotoAnnotationEditor';
+import { PWAInstallButton } from './PWAInstallButton';
+
+const emptySession: AuthSession = { user: null, company: null };
+
+export const AdvisorApp: React.FC = () => {
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [loadingSession, setLoadingSession] = useState(true);
+  const [customerName, setCustomerName] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [postalCode, setPostalCode] = useState('');
+  const [city, setCity] = useState('');
+  const [deviceType, setDeviceType] = useState('');
+  const [indoorUnits, setIndoorUnits] = useState('1');
+  const [outdoorUnits, setOutdoorUnits] = useState('1');
+  const [description, setDescription] = useState('');
+  const [offerFile, setOfferFile] = useState<File | null>(null);
+  const [worksitePhotos, setWorksitePhotos] = useState<File[]>([]);
+  const [annotatingIndex, setAnnotatingIndex] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [created, setCreated] = useState<{ reference: string; duplicate: boolean } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const handleAuthRequired = () => setSession(emptySession);
+    window.addEventListener('og-auth-required', handleAuthRequired);
+    api.getAuthSession()
+      .then((result) => { if (active) setSession(result); })
+      .catch(() => { if (active) setSession(emptySession); })
+      .finally(() => { if (active) setLoadingSession(false); });
+    return () => {
+      active = false;
+      window.removeEventListener('og-auth-required', handleAuthRequired);
+    };
+  }, []);
+
+  const resetForm = () => {
+    setCustomerName('');
+    setCustomerEmail('');
+    setCustomerPhone('');
+    setAddress('');
+    setPostalCode('');
+    setCity('');
+    setDeviceType('');
+    setIndoorUnits('1');
+    setOutdoorUnits('1');
+    setDescription('');
+    setOfferFile(null);
+    setWorksitePhotos([]);
+    setCreated(null);
+    setError('');
+  };
+
+  const logout = async () => {
+    try { await api.logout(); } finally { setSession(emptySession); }
+  };
+
+  const toDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(`Kon ${file.name} niet lezen.`));
+    reader.readAsDataURL(file);
+  });
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setError('');
+    if (!session?.user || !session.company) {
+      setError('Meld aan met het bedrijfsaccount van de adviseur.');
+      return;
+    }
+    if (!customerEmail.trim() && !customerPhone.trim()) {
+      setError('Vul een telefoonnummer of e-mailadres in.');
+      return;
+    }
+    if (!offerFile) {
+      setError('Voeg de ondertekende offerte toe.');
+      return;
+    }
+    if (!worksitePhotos.length) {
+      setError('Voeg minstens één werffoto toe. Een foto van het toestel is niet nodig.');
+      return;
+    }
+    const files = [offerFile, ...worksitePhotos];
+    if (files.reduce((total, file) => total + file.size, 0) > 16 * 1024 * 1024) {
+      setError('De offerte en werffoto’s zijn samen groter dan 16 MB.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const [offerData, ...photoData] = await Promise.all(files.map(toDataUrl));
+      const result = await api.createWonOffer({
+        company_id: session.company.id,
+        customer_name: customerName.trim(),
+        customer_email: customerEmail.trim(),
+        customer_phone: customerPhone.trim(),
+        installation_address: address.trim(),
+        postal_code: postalCode.trim(),
+        city: city.trim(),
+        advisor_name: session.user.display_name,
+        description: description.trim(),
+        indoor_unit_count: indoorUnits ? Number(indoorUnits) : null,
+        outdoor_unit_count: outdoorUnits ? Number(outdoorUnits) : null,
+        products: [{ name: deviceType.trim(), quantity: Number(indoorUnits) || 1 }],
+        signed_offer: { filename: offerFile.name, mime_type: offerFile.type || 'application/pdf', data_url: offerData },
+        photos: worksitePhotos.map((file, index) => ({
+          filename: file.name,
+          mime_type: file.type || 'image/jpeg',
+          data_url: photoData[index],
+        })),
+      });
+      setCreated({ reference: result.job.reference_code, duplicate: result.duplicate });
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : 'De bon kon niet naar OptiGrid worden gestuurd.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loadingSession) {
+    return <main className="min-h-screen grid place-items-center bg-[#080B14] text-white"><Loader2 className="h-7 w-7 animate-spin text-[#54E1B5]" /></main>;
+  }
+  if (!session?.user) return <LoginScreen onLogin={setSession} />;
+  if (session.user.must_change_password) return <ChangePasswordScreen onChanged={setSession} onLogout={logout} />;
+  if (!session.company) {
+    return (
+      <main className="min-h-screen grid place-items-center bg-[#080B14] p-5 text-white">
+        <div className="max-w-md rounded-3xl border border-white/10 bg-white/5 p-7 text-center">
+          <img src="/assets/optigrid-splash.png" alt="" className="mx-auto mb-4 h-16 w-16 object-contain" />
+          <h1 className="text-xl font-bold">OptiGrid Adviseur</h1>
+          <p className="mt-2 text-sm text-slate-300">Deze app vereist een adviseursaccount dat aan een bedrijfsomgeving gekoppeld is.</p>
+          <button onClick={logout} className="mt-5 rounded-xl border border-white/15 px-4 py-2 text-sm">Afmelden</button>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen bg-[#F4F6FB] pb-24 text-[#0B1220] dark:bg-[#080B14] dark:text-[#F3F5FF]">
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur dark:border-white/10 dark:bg-[#0B1220]/95">
+        <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <img src="/assets/optigrid-splash.png" alt="OptiGrid" className="h-10 w-10 shrink-0 rounded-xl bg-[#080B14] p-1.5 object-contain" />
+            <div className="min-w-0">
+              <div className="text-sm font-bold">OptiGrid Adviseur</div>
+              <div className="truncate text-xs text-slate-500 dark:text-slate-400">{session.company.name} · {session.user.display_name}</div>
+            </div>
+          </div>
+          <button type="button" onClick={logout} title="Afmelden" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-white/10"><LogOut className="h-5 w-5" /></button>
+        </div>
+      </header>
+
+      <div className="mx-auto max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
+        {created ? (
+          <section className="rounded-3xl border border-emerald-200 bg-white p-6 shadow-sm dark:border-emerald-900/60 dark:bg-[#111C30] sm:p-8">
+            <div className="mb-5 grid h-14 w-14 place-items-center rounded-2xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-300"><CheckCircle2 className="h-8 w-8" /></div>
+            <p className="text-xs font-bold uppercase tracking-[0.16em] text-emerald-700 dark:text-emerald-300">{created.duplicate ? 'Bon stond al in OptiGrid' : 'Naar OptiGrid verstuurd'}</p>
+            <h1 className="mt-2 text-2xl font-bold">Bon {created.reference}</h1>
+            <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">De bon, ondertekende offerte, werffoto’s en aantekeningen zijn toegevoegd aan de bestaande OptiGrid-werkruimte van {session.company.name}.</p>
+            <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+              <a href="/opdrachten" className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#36D9AE] px-4 py-3 text-sm font-bold text-[#0B1220]">Open OptiGrid <ArrowUpRight className="h-4 w-4" /></a>
+              <button onClick={resetForm} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 px-4 py-3 text-sm font-bold dark:border-white/15"><Plus className="h-4 w-4" /> Nieuwe bon</button>
+            </div>
+          </section>
+        ) : (
+          <>
+            <div className="mb-6">
+              <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#0C9473] dark:text-[#54E1B5]">Adviseursapp</p>
+              <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">Nieuwe installatiebon</h1>
+              <p className="mt-2 max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-300">Vul de klant- en installatiegegevens in. Na verzenden verschijnt de bon direct in OptiGrid.</p>
+            </div>
+
+            <form onSubmit={submit} className="space-y-5">
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-[#111C30] sm:p-6">
+                <h2 className="mb-4 text-base font-bold">Klant en installatieadres</h2>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <Field label="Klantnaam *" className="sm:col-span-2"><input required autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Naam klant of bedrijf" className={inputClass} /></Field>
+                  <Field label={customerPhone ? 'E-mailadres' : 'E-mailadres of telefoon *'}><input type="email" required={!customerPhone} autoComplete="email" value={customerEmail} onChange={(event) => setCustomerEmail(event.target.value)} placeholder="naam@bedrijf.be" className={inputClass} /></Field>
+                  <Field label={customerEmail ? 'Telefoonnummer' : 'Telefoonnummer of e-mailadres *'}><input required={!customerEmail} autoComplete="tel" value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="+32 ..." className={inputClass} /></Field>
+                  <Field label="Installatieadres *" className="sm:col-span-2"><input required autoComplete="street-address" value={address} onChange={(event) => setAddress(event.target.value)} placeholder="Straat en huisnummer" className={inputClass} /></Field>
+                  <Field label="Postcode *"><input required autoComplete="postal-code" value={postalCode} onChange={(event) => setPostalCode(event.target.value)} placeholder="9690" className={inputClass} /></Field>
+                  <Field label="Gemeente *"><input required autoComplete="address-level2" value={city} onChange={(event) => setCity(event.target.value)} placeholder="Kluisbergen" className={inputClass} /></Field>
+                </div>
+              </section>
+
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-[#111C30] sm:p-6">
+                <h2 className="mb-1 text-base font-bold">Installatiegegevens</h2>
+                <p className="mb-4 text-xs text-slate-500 dark:text-slate-400">Geen foto van het toestel nodig. Geef het toesteltype en de aantallen op.</p>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <Field label="Type toestel / model *" className="sm:col-span-2"><input required value={deviceType} onChange={(event) => setDeviceType(event.target.value)} placeholder="bv. lucht-lucht airco, monosplit, multisplit of warmtepomp" className={inputClass} /></Field>
+                  <Field label="Aantal binnenunits"><input type="number" min="0" max="50" value={indoorUnits} onChange={(event) => setIndoorUnits(event.target.value)} className={inputClass} /></Field>
+                  <Field label="Aantal buitenunits"><input type="number" min="0" max="10" value={outdoorUnits} onChange={(event) => setOutdoorUnits(event.target.value)} className={inputClass} /></Field>
+                  <Field label="Werkomschrijving (optioneel)" className="sm:col-span-2"><textarea rows={3} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Bijzonderheden voor de installateurs" className={inputClass} /></Field>
+                </div>
+              </section>
+
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-[#111C30] sm:p-6">
+                <h2 className="mb-1 text-base font-bold">Offerte en werffoto’s</h2>
+                <p className="mb-4 text-xs text-slate-500 dark:text-slate-400">De werffoto mag je intekenen: plaats de units en teken de leidingroutes.</p>
+                <div className="space-y-4">
+                  <Field label="Ondertekende offerte (PDF of afbeelding) *">
+                    <input required type="file" accept="application/pdf,image/jpeg,image/png,image/webp" onChange={(event) => setOfferFile(event.target.files?.[0] || null)} className={fileInputClass} />
+                  </Field>
+                  <Field label="Werffoto’s (minstens 1) *">
+                    <input required type="file" multiple accept="image/jpeg,image/png,image/webp" onChange={(event) => { setWorksitePhotos(Array.from(event.target.files || [])); setAnnotatingIndex(null); }} className={fileInputClass} />
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Een foto van de plaatsingsruimte of werfsituatie volstaat.</p>
+                    {worksitePhotos.length > 0 && (
+                      <ul className="mt-3 space-y-2">
+                        {worksitePhotos.map((file, index) => (
+                          <li key={`${file.name}-${index}`} className="flex min-w-0 items-center justify-between gap-3 rounded-xl bg-slate-50 px-3 py-2 dark:bg-[#0B1220]">
+                            <span className="truncate text-xs">{file.name}</span>
+                            <button type="button" onClick={() => setAnnotatingIndex(index)} className="shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-bold dark:border-white/15">Foto intekenen</button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </Field>
+                </div>
+              </section>
+
+              {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-300">{error}</p>}
+              <button type="submit" disabled={saving} className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#36D9AE] px-5 py-4 text-base font-extrabold text-[#0B1220] shadow-sm disabled:opacity-60">
+                {saving ? <><Loader2 className="h-5 w-5 animate-spin" /> Bon naar OptiGrid sturen</> : <><Upload className="h-5 w-5" /> Bon maken en naar OptiGrid sturen</>}
+              </button>
+              <p className="text-center text-xs text-slate-500 dark:text-slate-400">De bon wordt opgeslagen in {session.company.name} en is daarna zichtbaar in de bestaande OptiGrid-app.</p>
+            </form>
+          </>
+        )}
+      </div>
+
+      <PWAInstallButton />
+      {annotatingIndex !== null && worksitePhotos[annotatingIndex] && (
+        <PhotoAnnotationEditor
+          file={worksitePhotos[annotatingIndex]}
+          onCancel={() => setAnnotatingIndex(null)}
+          onSave={(annotated) => {
+            setWorksitePhotos((current) => current.map((file, index) => index === annotatingIndex ? annotated : file));
+            setAnnotatingIndex(null);
+          }}
+        />
+      )}
+    </main>
+  );
+};
+
+const Field: React.FC<React.PropsWithChildren<{ label: string; className?: string }>> = ({ label, className = '', children }) => (
+  <label className={`block text-sm font-semibold ${className}`}>
+    {label}
+    {children}
+  </label>
+);
+
+const inputClass = 'mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-sm text-slate-900 outline-none focus:border-[#36D9AE] focus:ring-2 focus:ring-[#36D9AE]/20 dark:border-white/10 dark:bg-[#0B1220] dark:text-white';
+const fileInputClass = 'mt-1.5 block w-full rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3.5 py-3 text-sm dark:border-white/20 dark:bg-[#0B1220]';

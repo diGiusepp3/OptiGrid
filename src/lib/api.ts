@@ -280,6 +280,7 @@ export const api = {
     description?: string;
     indoor_unit_count?: number | null;
     outdoor_unit_count?: number | null;
+    products?: { device_id?: string; name: string; quantity: number; unit_type?: string }[];
     signed_offer: { filename: string; mime_type: string; data_url: string; extracted_text?: string };
     photos: { filename: string; mime_type: string; data_url: string }[];
   }) => req<{ job: Job; duplicate: boolean }>('/api/jobs/won-offer', { method: 'POST', body: JSON.stringify(body) }),

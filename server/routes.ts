@@ -2925,7 +2925,7 @@ apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
     }
   }
   const extractedFields = extractOfferFields(extractedOfferText);
-  const submittedProducts = Array.isArray(b.products) ? b.products as { name?: string }[] : [];
+  const submittedProducts = Array.isArray(b.products) ? b.products as { name?: string; device_id?: string; quantity?: number; unit_type?: string }[] : [];
   const submittedDeviceType = String(b.device_type || submittedProducts.find((product) => String(product.name || '').trim())?.name || extractedFields.product_name || '').trim();
   if (!photos.length) return res.status(400).json({ error: 'Voeg minstens één werffoto toe. Een foto van het toestel is niet nodig.' });
   if (!submittedDeviceType) return res.status(400).json({ error: 'Vul het type toestel of model in.' });
