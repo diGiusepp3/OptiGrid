@@ -426,7 +426,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <input
                 type="number"
                 min={1}
-                max={20}
+                max={50}
                 value={compMaxBU}
                 onChange={(e) => setCompMaxBU(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2"

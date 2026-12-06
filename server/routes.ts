@@ -28,7 +28,7 @@ import { resolveAIProviderConfig } from './ai-provider-manager.ts';
 import { defaultScheduler } from './scheduler.ts';
 import { authRoutes, requestOriginIsSame, requirePasswordChangeComplete, requireSameOrigin, requireSession } from './auth.ts';
 import { hashPassword } from './auth-crypto.ts';
-import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppE164, resolveWhatsAppRecipient, whatsappManager, WHATSAPP_PLANNER_NUMBER, WHATSAPP_TEST_NUMBER, type WhatsAppSendMode } from './whatsapp.ts';
+import { isAllowedWhatsAppCustomerNumber, normalizeWhatsAppE164, resolveWhatsAppRecipient, whatsappManager, WHATSAPP_PLANNER_NUMBER, WHATSAPP_CUSTOMER_CONTACT_NUMBER, WHATSAPP_TEST_NUMBER, type WhatsAppSendMode } from './whatsapp.ts';
 import { isExplicitAppointmentAgreement } from './whatsapp-conversation.ts';
 import { validatedPhotoQuestionHash } from './photo-question-cache.ts';
 import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWorkers } from './whatsapp-queue.ts';
@@ -696,7 +696,8 @@ apiRouter.post('/jobs/:id/planning-advice/:adviceId/decision', async (req: Reque
     input.job.estimated_duration_minutes = adviceDuration(adviceRow.advice_json, input.job.estimated_duration_minutes);
     if (!input.photos.length) return res.status(409).json({ error: 'Voeg eerst een werffoto toe.', code: 'SITE_PHOTO_REQUIRED' });
     if (input.openQuestionsCount > 0) return res.status(409).json({ error: 'Beantwoord de open technische vragen voordat het advies wordt goedgekeurd.', code: 'OPEN_TECHNICAL_QUESTIONS' });
-    if (!input.job.indoor_unit_count || input.job.indoor_unit_count < 1 || input.job.indoor_unit_count > 2) return res.status(409).json({ error: 'Het aantal binnenunits moet binnen de gevalideerde initiële scope van 1 tot 2 bevestigd zijn.', code: 'INDOOR_UNIT_COUNT_REQUIRED' });
+    const maxIndoorUnits = Math.max(1, Math.min(50, Number(input.rules.find((rule: any) => rule.rule_key === 'max_indoor_units' && rule.enabled)?.value ?? 2) || 2));
+    if (!input.job.indoor_unit_count || input.job.indoor_unit_count < 1 || input.job.indoor_unit_count > maxIndoorUnits) return res.status(409).json({ error: `Het aantal binnenunits moet binnen de ingestelde scope van 1 tot ${maxIndoorUnits} bevestigd zijn.`, code: 'INDOOR_UNIT_COUNT_REQUIRED' });
     if (!input.job.installation_address && !input.job.city) return res.status(409).json({ error: 'Vul eerst de installatielocatie in.', code: 'INSTALLATION_LOCATION_REQUIRED' });
   }
   const result = await db.transaction(async (tx) => {
@@ -1256,7 +1257,15 @@ async function sendWhatsAppConversationMessage(companyId: string, jobId: string,
     await logActivity(companyId, 'OptiGrid WhatsApp', 'WhatsApp-bericht niet verzonden', 'job', jobId, target.reason, 'handmatige_invoer');
     return null;
   }
-  return enqueueWhatsAppOutbound({ companyId, jobId, recipient: target.recipient, text: message, mode: resolvedMode, consent });
+  const contactNumber = normalizeWhatsAppE164(WHATSAPP_CUSTOMER_CONTACT_NUMBER);
+  let customerMessage = message;
+  if (contactNumber && !message.includes(contactNumber) && !message.includes(`wa.me/${contactNumber.slice(1)}`)) {
+    const displayNumber = contactNumber.startsWith('+32')
+      ? `0${contactNumber.slice(3).replace(/(\d{3})(\d{2})(\d{2})(\d{2})/, '$1 $2 $3 $4')}`
+      : contactNumber;
+    customerMessage = `${message.trim()}\n\nRechtstreeks contact via Zoomiezz op WhatsApp: ${displayNumber}\nhttps://wa.me/${contactNumber.slice(1)}`;
+  }
+  return enqueueWhatsAppOutbound({ companyId, jobId, recipient: target.recipient, text: customerMessage, mode: resolvedMode, consent });
 }
 
 async function deleteWhatsAppProposals(companyId: string, jobId: string, appointmentIds: string[]) {
@@ -1374,7 +1383,7 @@ async function storeWhatsAppCustomerAnswer(companyId: string, jobId: string, que
   // Customer answers can provide preferences/facts, never installation duration or crew size.
   const duration = null;
   const teamMatch = null;
-  const unitsMatch = /binnenunit|\bBU\b/i.test(String(question.question || '')) ? value.match(/\b([1-4])\b/) : null;
+  const unitsMatch = /binnenunit|\bBU\b/i.test(String(question.question || '')) ? value.match(/\b([1-7])\b/) : null;
   const hasDatePreference = /wanneer|datum|dag|tijd/i.test(String(question.question || ''))
     && /\b(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|morgen|overmorgen|\d{1,2}[/-]\d{1,2})\b/i.test(value);
   const needsDuration = /duur|minuten|uren/i.test(String(question.question || ''));
@@ -3293,15 +3302,26 @@ apiRouter.post('/jobs/:id/validate-analysis', async (req: Request, res: Response
 apiRouter.get('/ai-questions', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
   const statusFilter = req.query.status ? String(req.query.status) : null;
+  const jobIdFilter = req.query.jobId ? String(req.query.jobId) : null;
+  const params: any[] = [companyId];
+  const filters = [`q.company_id = ?`];
+  if (statusFilter) {
+    filters.push('q.status = ?');
+    params.push(statusFilter);
+  }
+  if (jobIdFilter) {
+    filters.push('q.job_id = ?');
+    params.push(jobIdFilter);
+  }
   const rows = await db
     .prepare(
       `SELECT q.*, j.reference_code as job_reference, j.customer_name as job_customer
        FROM ai_questions q
        LEFT JOIN jobs j ON q.job_id = j.id
-       WHERE q.company_id = ? ${statusFilter ? 'AND q.status = ?' : ''}
-       ORDER BY CASE WHEN q.status = 'open' THEN 0 ELSE 1 END, q.created_at DESC`
+       WHERE ${filters.join(' AND ')}
+       ORDER BY CASE WHEN q.status = 'open' THEN 0 ELSE 1 END, q.created_at DESC${jobIdFilter ? ' LIMIT 100' : ''}`
     )
-    .all(...(statusFilter ? [companyId, statusFilter] : [companyId])) as any[];
+    .all(...params) as any[];
 
   res.json(
     rows.map((r) => ({
@@ -3344,7 +3364,7 @@ apiRouter.post('/ai-questions/:id/answer', async (req: Request, res: Response) =
   let parsedBU: number | null = apply_indoor_units ? Number(apply_indoor_units) : null;
   if (!parsedBU && /binnenunit|BU\b/i.test(qRow.question)) {
     const numMatch = String(answer).match(/(\d+)/);
-    if (numMatch) parsedBU = Number(numMatch[1]);
+    if (numMatch && Number(numMatch[1]) <= 7) parsedBU = Number(numMatch[1]);
   }
   const parsedTeamSize: number | null = apply_team_size ? Number(apply_team_size) : null;
 
@@ -3460,6 +3480,11 @@ apiRouter.post('/ai-questions/:id/archive', async (req: Request, res: Response) 
 
 // ---------------- SCHEDULER & OPTIGRID LIVE ----------------
 const plannerRunHandler = async (req: Request, res: Response) => {
+  const wantsEventStream = req.get('accept')?.includes('text/event-stream') === true;
+  const sendProgress = (event: string, payload: unknown) => {
+    if (!wantsEventStream || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
   const lockCompanyId = String(req.body?.company_id || '');
   if (!lockCompanyId) return res.status(400).json({ error: 'company_id ontbreekt.' });
   if (activePlannerCompanyLocks.has(lockCompanyId)) return res.status(409).json({ error: 'Er wordt al één werkbon verwerkt voor dit bedrijf.', code: 'PLANNER_BUSY' });
@@ -3506,6 +3531,17 @@ const plannerRunHandler = async (req: Request, res: Response) => {
   const allAppointments: Appointment[] = [];
   const codexWarnings: string[] = [];
   const bookingLinks: { job_id: string; url: string; expires_at: string }[] = [];
+
+  if (wantsEventStream) {
+    res.status(200).set({
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    sendProgress('status', { message: 'Planner voorbereiden…' });
+  }
 
   for (let job of jobsToPlan) {
     const runId = uid('run');
@@ -3563,6 +3599,7 @@ const plannerRunHandler = async (req: Request, res: Response) => {
       targetStartDate: target_start_date,
       runId,
       startedAt: runStartedAt,
+      onStepProgress: (step) => sendProgress('step', { ...step, run_id: runId }),
     });
 
     const usedKnowledgeIds = result.run.events.flatMap((event) => event.knowledge_item_id ? [event.knowledge_item_id] : []);
@@ -3691,7 +3728,13 @@ const plannerRunHandler = async (req: Request, res: Response) => {
     processingRunId = null;
   }
 
-  res.json({ runs, latestRun: runs[0], createdAppointments: allAppointments, codexWarnings, bookingLinks });
+  const responsePayload = { runs, latestRun: runs[0], createdAppointments: allAppointments, codexWarnings, bookingLinks };
+  if (wantsEventStream) {
+    sendProgress('complete', responsePayload);
+    res.end();
+  } else {
+    res.json(responsePayload);
+  }
   } catch (error) {
     const failedAt = nowIso();
     if (processingRunId) {
@@ -3706,7 +3749,14 @@ const plannerRunHandler = async (req: Request, res: Response) => {
       run_id: processingRunId,
       error: error instanceof Error ? error.message : 'Onbekende serverfout',
     });
-    if (!res.headersSent) {
+    if (wantsEventStream && res.headersSent) {
+      sendProgress('error', {
+        error: 'De AI Planner kon deze opdracht niet verwerken. De mislukte run is geregistreerd; probeer de opdracht opnieuw.',
+        code: 'PLANNER_REQUEST_FAILED',
+        run_id: processingRunId,
+      });
+      res.end();
+    } else if (!res.headersSent) {
       res.status(500).json({
         error: 'De AI Planner kon deze opdracht niet verwerken. De mislukte run is geregistreerd; probeer de opdracht opnieuw.',
         code: 'PLANNER_REQUEST_FAILED',
@@ -3877,8 +3927,13 @@ apiRouter.put('/appointments/:id', async (req: Request, res: Response) => {
     const nextStatus = b.status ?? ex.status; const ts = nowIso();
     await tx.prepare(`UPDATE appointments SET start_iso=?, end_iso=?, technician_ids_json=?, warehouse_id=?, status=?, is_simulation=?, notes=?, updated_at=? WHERE id=? AND company_id=?`)
       .run(startIso, endIso, JSON.stringify(techIds), b.warehouse_id !== undefined ? b.warehouse_id : ex.warehouse_id, nextStatus, b.is_simulation !== undefined ? (b.is_simulation ? 1 : 0) : ex.is_simulation, b.notes ?? ex.notes, ts, req.params.id, ex.company_id);
-    if (['bevestigd', 'gereserveerd', 'voorstel'].includes(nextStatus)) await tx.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ? AND company_id = ?`).run(nextStatus, ts, ex.job_id, ex.company_id);
-    await saveWorkflowEvent(ex.company_id, ex.job_id, 'appointment_updated', 'voltooid', 'Planner wijzigde afspraak via kalender.', { appointment_id: req.params.id, start_iso: startIso, end_iso: endIso }, null, tx);
+    if (nextStatus === 'bevestigd') {
+      await tx.prepare(`UPDATE jobs SET planning_status = 'bevestigd', workflow_status = 'ingepland', workflow_version = workflow_version + 1, updated_at = ? WHERE id = ? AND company_id = ?`).run(ts, ex.job_id, ex.company_id);
+      await saveWorkflowEvent(ex.company_id, ex.job_id, 'appointment_confirmed', 'voltooid', 'Planner bevestigde het voorstel; de afspraak staat nu ingepland.', { appointment_id: req.params.id, start_iso: startIso, end_iso: endIso }, null, tx);
+    } else {
+      if (['gereserveerd', 'voorstel'].includes(nextStatus)) await tx.prepare(`UPDATE jobs SET planning_status = ?, updated_at = ? WHERE id = ? AND company_id = ?`).run(nextStatus, ts, ex.job_id, ex.company_id);
+      await saveWorkflowEvent(ex.company_id, ex.job_id, 'appointment_updated', 'voltooid', 'Planner wijzigde afspraak via kalender.', { appointment_id: req.params.id, start_iso: startIso, end_iso: endIso }, null, tx);
+    }
     return { status: 'ok' as const, companyId: ex.company_id, title: ex.title, startIso, nextStatus };
   });
   if (result.status === 'missing') return res.status(404).json({ error: 'Afspraak niet gevonden.' });

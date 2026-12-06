@@ -5,6 +5,7 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './server/db.ts';
+import { createBloxImport } from './server/blox-import.mjs';
 import { apiRouter, cleanupExpiredWhatsAppProposals, recoverInterruptedPlanningRuns, startAutomaticWonOfferPlanner, startWhatsAppBackgroundWorkers, startWhatsAppProposalCleanup } from './server/routes.ts';
 import { whatsappManager } from './server/whatsapp.ts';
 import { requirePasswordChangeComplete, requireSession } from './server/auth.ts';
@@ -39,6 +40,15 @@ async function startServer() {
   });
   const httpServer = http.createServer(app);
   const PORT = Number(process.env.PORT) || 3000;
+
+  if (process.env.BLOX_IMPORT_TOKEN && process.env.BLOX_IMPORT_DIR) {
+    app.use('/api/blox-import/v1', createBloxImport({
+      root: process.env.BLOX_IMPORT_DIR,
+      token: process.env.BLOX_IMPORT_TOKEN,
+    }));
+  } else if (process.env.BLOX_IMPORT_TOKEN || process.env.BLOX_IMPORT_DIR) {
+    throw new Error('BLOX-import vereist zowel BLOX_IMPORT_TOKEN als BLOX_IMPORT_DIR');
+  }
 
   app.use(express.json({ limit: '25mb' }));
   app.use('/api', apiRouter);

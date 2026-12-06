@@ -55,6 +55,7 @@ import type {
   Vehicle,
   Warehouse,
   WorkflowJob,
+  WorkflowStepState,
 } from './types';
 
 export default function App() {
@@ -463,7 +464,12 @@ export default function App() {
     sendWorkspaceMessage({ type: 'tenant-change', companyId });
   };
 
-  const handleRunPlanning = async (jobId?: string, simulationMode = false, targetStartDate?: string) => {
+  const handleRunPlanning = async (
+    jobId?: string,
+    simulationMode = false,
+    targetStartDate?: string,
+    onStepProgress?: (step: WorkflowStepState) => void,
+  ) => {
     if (!activeCompanyId) return;
     if (planningRunLock.current || externalPlanningActive) {
       setBannerMsg({ type: 'err', text: 'Er draait al een planningsactie in een ander OptiGrid-venster.' });
@@ -516,7 +522,7 @@ export default function App() {
           simulation_mode: simulationMode,
           target_start_date: targetStartDate,
           trigger_source: jobId ? 'Handmatige opdrachtplanning' : 'Start intelligente planning',
-        });
+      }, onStepProgress);
         completed += 1;
         latestRun = res.latestRun || latestRun;
         proposalCount += res.createdAppointments.length;
@@ -986,7 +992,7 @@ export default function App() {
                 runs={testLabRuns}
                 activeRunId={activeRunId}
                 onSelectRun={setActiveRunId}
-                onRunPlanning={(jid, sim) => handleRunPlanning(jid, sim)}
+                onRunPlanning={(jid, sim, onProgress) => handleRunPlanning(jid, sim, undefined, onProgress)}
                 onWorkflowAdviceComplete={async (jobId, runId) => {
                   await refreshCompanyData();
                   const updatedRuns = await api.getPlanningRuns(activeCompanyId);
@@ -999,10 +1005,10 @@ export default function App() {
                   await api.updateAppointment(apptId, { status: 'bevestigd' });
                   await refreshCompanyData();
                 }}
+                onRefresh={refreshCompanyData}
                 onOpenJobDossier={(jid) => {
                   navigateTo('opdrachten', jid);
                 }}
-                onOpenQuestions={() => navigateTo('ai-vragen')}
                 onOpenWhatsApp={(jobId) => {
                   setSelectedWhatsAppJobId(jobId);
                   navigateTo('whatsapp');

@@ -1291,7 +1291,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
                 <input
                   type="number"
                   min={0}
-                  max={10}
+                  max={50}
                   value={newIndoorCount}
                   onChange={(e) => setNewIndoorCount(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2"

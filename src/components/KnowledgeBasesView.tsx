@@ -72,6 +72,9 @@ const MULTISPLIT_SKILL_OPTIONS = [
   'Multi-split montage tot 2 binnenunits',
   'Multi-split montage tot 3 binnenunits',
   'Multi-split montage tot 4 binnenunits',
+  'Multi-split montage tot 5 binnenunits',
+  'Multi-split montage tot 6 binnenunits',
+  'Multi-split montage tot 7 binnenunits',
   'Multi-split inbedrijfstelling',
   'Multi-split vacumeren en druk-/lektest',
 ] as const;

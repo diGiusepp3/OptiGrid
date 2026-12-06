@@ -36,6 +36,7 @@ export interface SchedulingInput {
   simulationMode: boolean;
   triggerSource: string;
   targetStartDate?: string; // YYYY-MM-DD
+  onStepProgress?: (step: WorkflowStepState) => void;
   runId?: string;
   startedAt?: string;
 }
@@ -229,6 +230,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
         message: detail,
         source_type: sourceType,
       });
+      if (s) input.onStepProgress?.({ ...s });
     };
 
     const job = input.job;
@@ -369,7 +371,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     }
 
     // 5. Technische vereisten bepalen
-    const maxIndoorUnits = Math.min(2, Number(getRuleValue(input.rules, 'max_indoor_units', 2)));
+    const maxIndoorUnits = Math.max(1, Number(getRuleValue(input.rules, 'max_indoor_units', 2)) || 2);
     const indoorUnits = job.indoor_unit_count ?? inferIndoorUnitCount(job);
     const complexitySkills = matchedDevices.some((device) => device.installation_complexity === 'hoog')
       ? ['Complexe installatie']
@@ -393,7 +395,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
     const fallbackFixedMinutes = getIntegerRuleValue(input.rules, 'preliminary_duration_fixed_minutes', 60, 0);
     const fallbackMinutesPerIndoorUnit = getIntegerRuleValue(input.rules, 'preliminary_duration_per_indoor_unit_minutes', 180, 1);
     const fallbackTeamSize = getIntegerRuleValue(input.rules, 'preliminary_duration_team_size', 2, 1);
-    const fallbackUnitCount = indoorUnits !== null && indoorUnits <= 2 ? indoorUnits : null;
+    const fallbackUnitCount = indoorUnits !== null && indoorUnits <= maxIndoorUnits ? indoorUnits : null;
 
     let effectiveDuration =
       job.estimated_duration_minutes ??
@@ -496,7 +498,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       missingItems.push('Aantal binnenunits (BU) is onbekend');
       createdQuestions.push({
         question: `Hoeveel binnenunits (BU) omvat opdracht ${job.reference_code}?`,
-        reason: 'Het aantal binnenunits bepaalt of de opdracht binnen de toegestane scope (max 2 BU) valt.',
+        reason: `Het aantal binnenunits bepaalt of de opdracht binnen de toegestane scope (max ${maxIndoorUnits} BU) valt.`,
         suggested_answer: '1',
         scope: 'opdracht',
         target_ref: job.id,

@@ -293,20 +293,19 @@ test('blocks planning when BU count is unknown even in simulation mode', () => {
   assert.equal(result.createdQuestions.some((question) => /hoeveel binnenunits/i.test(question.question)), true);
 });
 
-test('keeps the initial scheduling scope capped at two BU even if tenant config is higher', () => {
+test('honors the configured scheduling scope up to seven BU', () => {
   const base = makeInput();
   const result = new DeterministicConstraintScheduler().solveJobPlanning({
     ...base,
-    job: { ...base.job, description: 'Multi-split - 3 - test', indoor_unit_count: 3, estimated_duration_minutes: null },
+    job: { ...base.job, description: 'Multi-split - 7 - test', indoor_unit_count: 7, estimated_duration_minutes: 900 },
     rules: [{
       id: 'rule_max_indoor_units', company_id: base.companyId, category: 'Planning', rule_key: 'max_indoor_units',
-      label: 'Max binnenunits', description: '', rule_type: 'harde_beperking', value: 4, enabled: true, updated_at: '2030-01-01T00:00:00.000Z',
+      label: 'Max binnenunits', description: '', rule_type: 'harde_beperking', value: 7, enabled: true, updated_at: '2030-01-01T00:00:00.000Z',
     }],
   });
 
-  assert.equal(result.run.status, 'uitzondering');
-  assert.match(result.run.summary_text, /maximaal 2 binnenunits/i);
-  assert.equal(result.createdAppointments.length, 0);
+  assert.match(result.run.events.find((event) => event.step_id === 'technische_vereisten_bepalen')?.message || '', /Duur: 900 min/);
+  assert.doesNotMatch(result.run.summary_text, /maximaal 2 binnenunits/i);
 });
 
 test('rejects a fixed team when one member lacks a required skill', () => {

@@ -14,7 +14,7 @@ De planner combineert verschillende soorten intelligentie. Ze zijn niet uitwisse
 
 ## Regelcategorieën
 
-Voor de eerste HVAC-scope zijn relevante checks: maximaal twee binnenunits, benodigde vaardigheden, ondersteund toestelmerk, ploegbezetting, werktijden, afwezigheid en overlapping met bestaande afspraken. Afhankelijk van ingevulde data kunnen ook reistijdschattingen, magazijnkeuze en capaciteit meespelen. Onbekend mag niet als “beschikbaar” of “compatibel” worden geïnterpreteerd.
+Voor de eerste HVAC-scope zijn relevante checks: de ingestelde bedrijfslimiet (tot zeven binnenunits), benodigde vaardigheden, ondersteund toestelmerk, ploegbezetting, werktijden, afwezigheid en overlapping met bestaande afspraken. Afhankelijk van ingevulde data kunnen ook reistijdschattingen, magazijnkeuze en capaciteit meespelen. Onbekend mag niet als “beschikbaar” of “compatibel” worden geïnterpreteerd.
 
 Merkcompatibiliteit is een feitelijke competentie-/autorisatiedatawaarde. Een instructie om iedereen Daikin-compatibel te maken is geen grond om die waarde automatisch voor elke technicus te wijzigen; dat vereist verificatie en eventueel opleiding/attest. De planner hoort ontbrekende of tegenstrijdige merkdata als controlepunt zichtbaar te maken.
 

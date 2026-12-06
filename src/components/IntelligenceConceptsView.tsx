@@ -313,7 +313,7 @@ export const AIRuntimeView: React.FC<{
       {[
         {
           step: '01. Trigger & Dossiervalidatie',
-          desc: 'Controleert postcode, 1–2 binnenunits, aanwezigheid werffoto en klanttoestemming.',
+          desc: 'Controleert postcode, ingestelde limiet tot 7 binnenunits, aanwezigheid werffoto en klanttoestemming.',
         },
         {
           step: '02. Kennisbank + AI-analyse',

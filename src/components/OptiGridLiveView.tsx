@@ -8,6 +8,7 @@ import {
   type Edge,
   type Node,
   type NodeProps,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -24,8 +25,11 @@ import {
   Pause,
   Play,
   RotateCcw,
+  SkipBack,
   SkipForward,
+  StepBack,
   Sparkles,
+  Timer,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -33,6 +37,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type WhatsAppMessage } from '../lib/api';
 import { formatDateBE, formatDuration, formatTimeBE, SOURCE_LABELS } from '../lib/format';
 import type {
+  AIQuestion,
   Appointment,
   CandidateEvaluation,
   Job,
@@ -57,12 +62,16 @@ interface OptiGridLiveViewProps {
   runs: PlanningRun[];
   activeRunId: string | null;
   onSelectRun: (runId: string) => void;
-  onRunPlanning: (jobId: string, simulationMode: boolean) => Promise<void>;
+  onRunPlanning: (
+    jobId: string,
+    simulationMode: boolean,
+    onStepProgress?: (step: WorkflowStepState) => void,
+  ) => Promise<void>;
   onWorkflowAdviceComplete: (jobId: string, runId?: string) => Promise<void>;
   onConfirmAppointment: (appointmentId: string) => Promise<void>;
+  onRefresh: () => Promise<void>;
   onOpenJobDossier: (jobId: string) => void;
   onOpenWhatsApp: (jobId: string) => void;
-  onOpenQuestions: () => void;
   running: boolean;
   previewMode?: boolean;
   testMode?: boolean;
@@ -70,6 +79,31 @@ interface OptiGridLiveViewProps {
 }
 
 type NodeCategory = 'Trigger' | 'Kennis' | 'AI' | 'Logica' | 'Optimalisatie' | 'Goedkeuring' | 'Communicatie';
+
+const WORKFLOW_STEP_TEMPLATE: Pick<WorkflowStepState, 'id' | 'label'>[] = [
+  { id: 'opdracht_ontvangen', label: 'Opdracht ontvangen' },
+  { id: 'kennisbank_raadplegen', label: 'Kennisbank raadplegen' },
+  { id: 'toestellen_herkennen', label: 'Toestellen herkennen' },
+  { id: 'fotos_analyseren', label: "Foto's analyseren" },
+  { id: 'technische_vereisten_bepalen', label: 'Technische vereisten bepalen' },
+  { id: 'ontbrekende_informatie_opvragen', label: 'Ontbrekende informatie opvragen' },
+  { id: 'techniekers_zoeken', label: 'Techniekers zoeken' },
+  { id: 'beschikbaarheid_controleren', label: 'Beschikbaarheid controleren' },
+  { id: 'teams_samenstellen', label: 'Teams samenstellen' },
+  { id: 'reistijden_bepalen', label: 'Reistijden bepalen' },
+  { id: 'planning_optimaliseren', label: 'Planning optimaliseren' },
+  { id: 'resultaat_valideren', label: 'Resultaat valideren' },
+  { id: 'planning_opslaan', label: 'Planning opslaan' },
+];
+
+const makeWaitingWorkflowSteps = (): WorkflowStepState[] =>
+  WORKFLOW_STEP_TEMPLATE.map((step) => ({
+    ...step,
+    status: 'wachtend',
+    started_at: null,
+    ended_at: null,
+    detail: '',
+  }));
 
 const STEP_CATEGORY: Record<string, NodeCategory> = {
   opdracht_ontvangen: 'Trigger',
@@ -132,6 +166,7 @@ type WorkflowNodeData = {
   step: WorkflowStepState;
   index: number;
   selected: boolean;
+  durationLabel: string;
 };
 
 const renderStatusIcon = (status: WorkflowNodeStatus) => {
@@ -145,7 +180,7 @@ const renderStatusIcon = (status: WorkflowNodeStatus) => {
 const getNodeCardStyle = (status: WorkflowNodeStatus) => {
   switch (status) {
     case 'actief':
-      return 'border-[#8275FF] bg-[#151927] text-[#F3F5FF] shadow-[0_0_26px_rgba(130,117,255,0.42)]';
+      return 'border-[#54E1B5]/75 bg-[#151927] text-[#F3F5FF] shadow-[0_0_20px_rgba(130,117,255,0.22),0_0_12px_rgba(84,225,181,0.12)]';
     case 'voltooid':
       return 'border-[#54E1B5]/60 bg-[#0E111C]/95 text-[#F3F5FF] shadow-[0_0_16px_rgba(84,225,181,0.16)]';
     case 'geblokkeerd':
@@ -163,9 +198,9 @@ const WorkflowStepNode: React.FC<NodeProps<Node<WorkflowNodeData>>> = ({ data })
   const catStyle = CATEGORY_ACCENTS[cat];
   return (
     <div
-      className={`w-[232px] rounded-2xl border px-3.5 py-2.5 text-left transition-all cursor-pointer backdrop-blur-md ${getNodeCardStyle(
+      className={`og-workflow-node w-[232px] rounded-2xl border px-3.5 py-2.5 text-left transition-all duration-300 cursor-pointer backdrop-blur-md ${getNodeCardStyle(
         step.status,
-      )} ${selected ? 'ring-2 ring-[#54E1B5] ring-offset-2 ring-offset-[#080B14]' : ''}`}
+      )} ${step.status === 'actief' ? 'og-node-active' : ''} ${selected ? 'ring-2 ring-[#54E1B5] ring-offset-2 ring-offset-[#080B14]' : ''}`}
       style={{ borderTop: `2px solid ${catStyle.accent}` }}
     >
       <Handle type="target" position={Position.Top} className="!w-2 !h-2 !bg-[#54E1B5] !border-0 opacity-75" />
@@ -178,7 +213,10 @@ const WorkflowStepNode: React.FC<NodeProps<Node<WorkflowNodeData>>> = ({ data })
             {cat}
           </span>
         </div>
-        {renderStatusIcon(step.status)}
+        <div className="flex items-center gap-1.5">
+          {data.durationLabel && <span className="text-[9px] font-mono tabular-nums text-[#A7B0C5]">{data.durationLabel}</span>}
+          {renderStatusIcon(step.status)}
+        </div>
       </div>
       <div className="mt-1.5 text-xs font-semibold truncate">{step.label}</div>
       {step.detail && <div className="mt-0.5 text-[10px] opacity-75 truncate">{step.detail}</div>}
@@ -205,8 +243,8 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   onRunPlanning,
   onWorkflowAdviceComplete,
   onConfirmAppointment,
+  onRefresh,
   onOpenJobDossier,
-  onOpenQuestions,
   onOpenWhatsApp,
   running,
   previewMode = false,
@@ -214,6 +252,8 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   readOnlyMode = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const flowInstanceRef = useRef<ReactFlowInstance<Node<WorkflowNodeData>, Edge> | null>(null);
+  const [flowReady, setFlowReady] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [simulationMode, setSimulationMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -223,23 +263,42 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const draggingRef = useRef<'left' | 'right' | null>(null);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [streamedSteps, setStreamedSteps] = useState<WorkflowStepState[]>([]);
   const [expandedCandidateId, setExpandedCandidateId] = useState<string | null>(null);
+  const [confirmingAppointmentId, setConfirmingAppointmentId] = useState<string | null>(null);
+  const [appointmentConfirmError, setAppointmentConfirmError] = useState('');
 
   const [replayIndex, setReplayIndex] = useState<number | null>(null);
   const [replayPlaying, setReplayPlaying] = useState(false);
   const [replaySpeed, setReplaySpeed] = useState<number>(1);
+  const [elapsedClock, setElapsedClock] = useState(() => Date.now());
+  const [clientRunStartedAt, setClientRunStartedAt] = useState<number | null>(null);
+  const [proposalHistoryExpanded, setProposalHistoryExpanded] = useState(false);
+  const [candidateFilter, setCandidateFilter] = useState<'geschikt' | 'uitgesloten' | 'alles'>('geschikt');
+  const [showAllCandidates, setShowAllCandidates] = useState(false);
   const [whatsAppMessages, setWhatsAppMessages] = useState<WhatsAppMessage[]>([]);
   const [workflowEvents, setWorkflowEvents] = useState<WorkflowEventRecord[]>([]);
   const [workflowEventsError, setWorkflowEventsError] = useState('');
   const [expandedWorkflowEvent, setExpandedWorkflowEvent] = useState<string | null>(null);
   const [workflowAdviceRunning, setWorkflowAdviceRunning] = useState(false);
   const [workflowAdviceError, setWorkflowAdviceError] = useState('');
+  const [openQuestions, setOpenQuestions] = useState<(AIQuestion & { job_reference?: string; job_customer?: string })[]>([]);
+  const [questionsLoading, setQuestionsLoading] = useState(false);
+  const [questionAnswers, setQuestionAnswers] = useState<Record<string, string>>({});
+  const [questionScopes, setQuestionScopes] = useState<Record<string, AIQuestion['scope']>>({});
+  const [questionSavingId, setQuestionSavingId] = useState<string | null>(null);
+  const [questionError, setQuestionError] = useState('');
+  const [questionsExpanded, setQuestionsExpanded] = useState(false);
   const [aiProviderStatus, setAIProviderStatus] = useState<any>(null);
   const [rightTab, setRightTab] = useState<'kandidaten' | 'events' | 'whatsapp' | 'klantreis'>('kandidaten');
 
   useEffect(() => {
     if (initialJobId) setSelectedJobId(initialJobId);
   }, [initialJobId]);
+
+  useEffect(() => {
+    setSelectedNodeId(selectedJobId ? 'opdracht_ontvangen' : null);
+  }, [selectedJobId]);
 
   useEffect(() => {
     if (previewMode) return;
@@ -291,6 +350,87 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   }, [jobRuns, activeRunId]);
 
   useEffect(() => {
+    if (previewMode || readOnlyMode || !companyId || !selectedJobId) {
+      setOpenQuestions([]);
+      setQuestionError('');
+      setQuestionsLoading(false);
+      return;
+    }
+    let active = true;
+    setOpenQuestions([]);
+    setQuestionsLoading(true);
+    const loadQuestions = async () => {
+      try {
+        const forJob = await api.getAIQuestions(companyId, 'open', selectedJobId);
+        if (!active) return;
+        setOpenQuestions(forJob);
+        setQuestionAnswers((current) => {
+          const next = { ...current };
+          for (const question of forJob) {
+            if (next[question.id] === undefined) next[question.id] = question.suggested_answer || '';
+          }
+          return next;
+        });
+        setQuestionScopes((current) => {
+          const next = { ...current };
+          for (const question of forJob) {
+            if (next[question.id] === undefined) next[question.id] = question.scope || 'opdracht';
+          }
+          return next;
+        });
+        setQuestionError('');
+        setQuestionsLoading(false);
+        if (forJob.length > 0 && activeRun?.status === 'wacht_op_info') setQuestionsExpanded(true);
+      } catch (error) {
+        if (active) {
+          setQuestionError(error instanceof Error ? error.message : 'Open AI-vragen konden niet worden geladen.');
+          setQuestionsLoading(false);
+        }
+      }
+    };
+    void loadQuestions();
+    const timer = window.setInterval(() => void loadQuestions(), 8000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [activeRun?.status, companyId, previewMode, readOnlyMode, selectedJobId]);
+
+  const saveInlineQuestion = async (question: AIQuestion) => {
+    const answer = (questionAnswers[question.id] || '').trim();
+    if (!answer) {
+      setQuestionError('Vul eerst een antwoord in.');
+      return;
+    }
+    setQuestionSavingId(question.id);
+    setQuestionError('');
+    try {
+      await api.answerAIQuestion(question.id, {
+        answer,
+        scope: questionScopes[question.id] || question.scope || 'opdracht',
+      });
+      setOpenQuestions((current) => current.filter((item) => item.id !== question.id));
+      await onRefresh();
+    } catch (error) {
+      setQuestionError(error instanceof Error ? error.message : 'Het antwoord kon niet worden opgeslagen.');
+    } finally {
+      setQuestionSavingId(null);
+    }
+  };
+
+  const confirmAppointment = async (appointmentId: string) => {
+    setConfirmingAppointmentId(appointmentId);
+    setAppointmentConfirmError('');
+    try {
+      await onConfirmAppointment(appointmentId);
+    } catch (error) {
+      setAppointmentConfirmError(error instanceof Error ? error.message : 'Het voorstel kon niet worden bevestigd.');
+    } finally {
+      setConfirmingAppointmentId(null);
+    }
+  };
+
+  useEffect(() => {
     if (previewMode || !companyId || !selectedJobId) {
       setWorkflowEvents([]);
       return;
@@ -339,6 +479,53 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
       setWorkflowAdviceRunning(false);
     }
   };
+
+  const receivePlanningStep = (step: WorkflowStepState) => {
+    setStreamedSteps((current) => {
+      const base = current.length ? current : makeWaitingWorkflowSteps();
+      const stepIndex = base.findIndex((item) => item.id === step.id);
+      if (stepIndex < 0) return base;
+      return base.map((item, index) => {
+        if (index < stepIndex) {
+          return item.status === 'geblokkeerd' || item.status === 'mislukt'
+            ? item
+            : { ...item, status: 'voltooid' };
+        }
+        if (index === stepIndex) {
+          return step;
+        }
+        return item;
+      });
+    });
+    setSelectedNodeId(step.id);
+  };
+
+  const startPlanning = () => {
+    if (!selectedJobId) return;
+    setReplayIndex(null);
+    setReplayPlaying(false);
+    setSelectedNodeId(null);
+    setClientRunStartedAt(Date.now());
+    // Wait for the first backend step event; never show invented progress.
+    setStreamedSteps([]);
+    void onRunPlanning(selectedJobId, simulationMode, receivePlanningStep).catch(() => {
+      setStreamedSteps([]);
+    });
+  };
+
+  useEffect(() => {
+    if (!running) setStreamedSteps([]);
+  }, [running]);
+
+  useEffect(() => {
+    if (!running) setClientRunStartedAt(null);
+  }, [running]);
+
+  useEffect(() => {
+    if (!running && !replayPlaying) return;
+    const timer = window.setInterval(() => setElapsedClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running, replayPlaying]);
 
   useEffect(() => {
     setReplayIndex(null);
@@ -419,9 +606,39 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
     return orderedEvents.slice(0, replayIndex);
   }, [activeRun, orderedEvents, replayIndex]);
 
+  const inspectorEvents = useMemo(() => {
+    const unique = new Map<string, WorkflowEventRecord>();
+    const sourceEvents = activeRun
+      ? visibleEvents.map((event) => ({ ...event, evidence: undefined }))
+      : workflowEvents;
+    for (const event of sourceEvents) {
+      unique.set(event.id || `${event.timestamp}:${event.step_id}:${event.status}:${event.message}`, event);
+    }
+    return [...unique.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  }, [activeRun, workflowEvents, visibleEvents]);
+
+  const formatElapsed = (milliseconds: number) => {
+    if (!Number.isFinite(milliseconds) || milliseconds < 0) return '—';
+    const totalSeconds = Math.floor(milliseconds / 1000);
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return minutes > 0 ? `${minutes}m ${String(seconds).padStart(2, '0')}s` : `${seconds}s`;
+  };
+
+  const stepDuration = (step: WorkflowStepState) => {
+    if (!step.started_at) return '';
+    const start = Date.parse(step.started_at);
+    if (!Number.isFinite(start)) return '';
+    const end = step.ended_at ? Date.parse(step.ended_at) : step.status === 'actief' && running ? elapsedClock : NaN;
+    return Number.isFinite(end) ? formatElapsed(Math.max(0, end - start)) : '';
+  };
+
   const displayedSteps: WorkflowStepState[] = useMemo(() => {
-    if (!activeRun) return [];
-    if (replayIndex === null) return activeRun.workflow_steps;
+    if (running) return streamedSteps.length ? streamedSteps : makeWaitingWorkflowSteps();
+    if (!activeRun) return selectedJobId ? makeWaitingWorkflowSteps() : [];
+    const storedSteps = WORKFLOW_STEP_TEMPLATE.map((template) => activeRun.workflow_steps.find((step) => step.id === template.id)
+      || { ...template, status: 'wachtend' as const, started_at: null, ended_at: null, detail: '' });
+    if (replayIndex === null) return storedSteps;
 
     const latestByStep = new Map<string, { status: WorkflowNodeStatus; detail: string; timestamp: string; source_type: any }>();
     for (const ev of visibleEvents) {
@@ -432,10 +649,10 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         source_type: ev.source_type,
       });
     }
-    return activeRun.workflow_steps.map((s) => {
+    return storedSteps.map((s) => {
       const hit = latestByStep.get(s.id);
       if (!hit) {
-        return { ...s, status: 'wachtend', detail: '' };
+        return { ...s, status: 'wachtend', detail: '', started_at: null, ended_at: null };
       }
       return {
         ...s,
@@ -444,7 +661,23 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         source_type: hit.source_type,
       };
     });
-  }, [activeRun, replayIndex, visibleEvents]);
+  }, [activeRun, replayIndex, running, selectedJobId, streamedSteps, visibleEvents]);
+
+  const currentLiveStep = displayedSteps.find((step) => step.status === 'actief') || null;
+
+  useEffect(() => {
+    if (!currentLiveStep || !flowInstanceRef.current) return;
+    const reducedMotion = document.documentElement.classList.contains('og-reduced-motion')
+      || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const frame = window.requestAnimationFrame(() => {
+      void flowInstanceRef.current?.fitView({
+        nodes: [{ id: currentLiveStep.id }],
+        duration: reducedMotion ? 0 : 420,
+        padding: 0.32,
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [currentLiveStep?.id, flowReady]);
 
   const flowNodes: Node<WorkflowNodeData>[] = useMemo(
     () =>
@@ -462,14 +695,16 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
             step,
             index: idx,
             selected: selectedNodeId === step.id,
+              durationLabel: stepDuration(step),
           },
         };
       }),
-    [displayedSteps, selectedNodeId],
+    [displayedSteps, elapsedClock, running, selectedNodeId],
   );
 
   const flowEdges: Edge[] = useMemo(() => {
     const edges: Edge[] = [];
+    const latestProgressStepId = [...displayedSteps].reverse().find((step) => step.status !== 'wachtend')?.id;
     for (const [fromId, toId] of EDGES) {
       if (!displayedSteps.some((step) => step.id === fromId) || !displayedSteps.some((step) => step.id === toId)) {
         continue;
@@ -493,7 +728,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         source: fromId,
         target: toId,
         type: 'smoothstep',
-        animated: s2 === 'actief' || (replayPlaying && isActiveEdge) || (running && s1 === 'actief'),
+        animated: s2 === 'actief' || ((replayPlaying || running) && toId === latestProgressStepId),
         style: {
           stroke,
           strokeWidth: isActiveEdge || isBlocked || isFailed ? 2.4 : 1.5,
@@ -553,6 +788,67 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const selectedCandidate = activeRun?.candidates.find((candidate) => candidate.selected && candidate.eligible) || null;
   const selectedChecks = selectedCandidate?.checks.filter((check) => check.passed === true).slice(0, 3) || [];
 
+  const candidateList = useMemo(() => {
+    if (!activeRun || !candidatesVisible) return [];
+    return [...activeRun.candidates]
+      .sort((a, b) => {
+        if (a.selected !== b.selected) return a.selected ? -1 : 1;
+        if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+        return (a.estimated_travel_minutes ?? Number.MAX_SAFE_INTEGER) - (b.estimated_travel_minutes ?? Number.MAX_SAFE_INTEGER);
+      })
+      .filter((candidate) => candidateFilter === 'alles' || (candidateFilter === 'geschikt' ? candidate.eligible : !candidate.eligible));
+  }, [activeRun, candidatesVisible, candidateFilter]);
+
+  const currentStepIndex = currentLiveStep
+    ? displayedSteps.findIndex((step) => step.id === currentLiveStep.id) + 1
+    : (() => {
+      const blockingIndex = displayedSteps.findIndex((step) => step.status === 'geblokkeerd' || step.status === 'mislukt');
+      if (blockingIndex >= 0) return blockingIndex + 1;
+      return displayedSteps.reduce((last, step, index) => (step.status === 'voltooid' ? index + 1 : last), 0);
+    })();
+  const blockingLiveStep = displayedSteps.find((step) => step.status === 'geblokkeerd' || step.status === 'mislukt') || null;
+  const latestCompletedStep = [...displayedSteps].reverse().find((step) => step.status === 'voltooid') || null;
+  const runStartedAt = running && clientRunStartedAt ? clientRunStartedAt : activeRun?.started_at ? Date.parse(activeRun.started_at) : null;
+  const runElapsed = runStartedAt
+    ? Math.max(0, (running ? elapsedClock : activeRun?.completed_at ? Date.parse(activeRun.completed_at) : elapsedClock) - runStartedAt)
+    : 0;
+  const liveStepDescriptions: Record<string, string> = {
+    opdracht_ontvangen: 'Ik lees de opdracht en de bijbehorende klantgegevens.',
+    kennisbank_raadplegen: 'Ik controleer relevante regels uit de kennisbank.',
+    toestellen_herkennen: 'Ik herken de toestellen en controleer de combinatie.',
+    fotos_analyseren: 'Ik beoordeel de beschikbare foto’s en installatiecontext.',
+    technische_vereisten_bepalen: 'Ik bepaal de technische vereisten en benodigde tijd.',
+    ontbrekende_informatie_opvragen: 'Ik controleer of essentiële informatie ontbreekt.',
+    techniekers_zoeken: 'Ik zoek techniekers met de vereiste vaardigheden.',
+    beschikbaarheid_controleren: 'Ik controleer agenda’s en beschikbaarheid.',
+    teams_samenstellen: 'Ik vergelijk haalbare installatieploegen.',
+    reistijden_bepalen: 'Ik bereken reistijden vanaf het juiste magazijn.',
+    planning_optimaliseren: 'Ik zoek de best passende datum en ploeg.',
+    resultaat_valideren: 'Ik controleer de planning op technische en praktische eisen.',
+    planning_opslaan: 'Ik sla de uitkomst en het voorstel bij de opdracht op.',
+  };
+  const completedStepDescriptions: Record<string, string> = {
+    opdracht_ontvangen: 'De opdracht en klantgegevens zijn ingelezen.',
+    kennisbank_raadplegen: 'De relevante kennisbankregels zijn gecontroleerd.',
+    toestellen_herkennen: 'De toestellen en hun combinatie zijn herkend.',
+    fotos_analyseren: 'De beschikbare foto’s en installatiecontext zijn beoordeeld.',
+    technische_vereisten_bepalen: 'De technische vereisten en benodigde tijd zijn bepaald.',
+    ontbrekende_informatie_opvragen: 'De noodzakelijke opdrachtinformatie is gecontroleerd.',
+    techniekers_zoeken: 'Techniekers met de vereiste vaardigheden zijn gevonden.',
+    beschikbaarheid_controleren: 'De beschikbaarheid en agenda-conflicten zijn gecontroleerd.',
+    teams_samenstellen: 'Haalbare installatieploegen zijn vergeleken.',
+    reistijden_bepalen: 'Reistijden vanaf het magazijn zijn berekend.',
+    planning_optimaliseren: 'De best passende datum en ploeg zijn geselecteerd.',
+    resultaat_valideren: 'De planning is technisch en praktisch gevalideerd.',
+    planning_opslaan: 'Het voorstel en de workflowresultaten zijn opgeslagen.',
+  };
+  const liveStepDescription = currentLiveStep
+    ? liveStepDescriptions[currentLiveStep.id] || currentLiveStep.detail
+    : blockingLiveStep?.detail
+      || (latestCompletedStep ? completedStepDescriptions[latestCompletedStep.id] || latestCompletedStep.detail : '')
+      || (running ? 'Ik wacht op het eerste voortgangsbericht van de planner.' : activeRun?.summary_text || 'Selecteer een opdracht of uitvoering om de voortgang te bekijken.');
+  const liveStepTitle = currentLiveStep?.label || blockingLiveStep?.label || latestCompletedStep?.label || (running ? 'Planner voorbereiden' : 'Stappen');
+
   const selectedNode = displayedSteps.find((s) => s.id === selectedNodeId) || null;
   const centerPct = 100 - leftPct - rightPct;
 
@@ -563,6 +859,26 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
     for (const p of proposalsVisible) map.set(p.id, p);
     return Array.from(map.values()).sort((a, b) => a.start_iso.localeCompare(b.start_iso));
   }, [appointments, proposalsVisible, testMode]);
+
+  const currentProposal = selectedProposal || liveCalendarItems.find((appointment) => appointment.job_id === selectedJobId) || null;
+  const historicalAppointments = liveCalendarItems.filter((appointment) => appointment.id !== currentProposal?.id);
+  const selectedCrewName = selectedTeam?.label || selectedCandidate?.technician_name || currentProposal?.technician_ids
+    .map((id) => technicians.find((technician) => technician.id === id)?.name || 'Technieker')
+    .join(' + ');
+  const reservedBlockMinutes = currentProposal
+    ? Math.max(0, (Date.parse(currentProposal.end_iso) - Date.parse(currentProposal.start_iso)) / 60000)
+    : null;
+  const replayPosition = replayIndex === null ? orderedEvents.length : replayIndex;
+
+  const focusWorkflow = (stepId?: string) => {
+    const reducedMotion = document.documentElement.classList.contains('og-reduced-motion')
+      || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    void flowInstanceRef.current?.fitView({
+      ...(stepId ? { nodes: [{ id: stepId }] } : {}),
+      duration: reducedMotion ? 0 : 420,
+      padding: stepId ? 0.32 : 0.14,
+    });
+  };
 
   return (
     <div
@@ -624,7 +940,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
               <button
                 type="button"
                 disabled={!selectedJobId || running || previewMode || readOnlyMode}
-                onClick={() => selectedJobId && onRunPlanning(selectedJobId, simulationMode)}
+                onClick={startPlanning}
                 className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] px-3.5 py-1.5 text-xs font-bold text-[#080B14] hover:opacity-95 disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
@@ -654,21 +970,40 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           )}
 
           {activeRun && (
-            <div className="flex items-center gap-1 rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#151927] p-1">
+            <div className="flex min-w-0 items-center gap-1 rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#151927] p-1">
               <button
                 type="button"
+                disabled={!orderedEvents.length}
+                onClick={() => { setReplayPlaying(false); setReplayIndex(0); }}
+                title="Naar begin van replay"
+                aria-label="Naar begin van replay"
+                className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-40"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!orderedEvents.length || replayPosition <= 0}
+                onClick={() => { setReplayPlaying(false); setReplayIndex(Math.max(0, replayPosition - 1)); }}
+                title="Eén gebeurtenis terug"
+                aria-label="Eén gebeurtenis terug"
+                className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-40"
+              >
+                <StepBack className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!orderedEvents.length}
                 onClick={() => {
                   if (replayPlaying) {
                     setReplayPlaying(false);
                   } else {
-                    if (replayIndex === null || replayIndex >= activeRun.events.length) {
-                      setReplayIndex(1);
-                    }
+                    if (replayIndex === null || replayIndex >= orderedEvents.length) setReplayIndex(1);
                     setReplayPlaying(true);
                   }
                 }}
                 title={replayPlaying ? 'Pauzeer replay' : 'Start replay'}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold text-slate-900 dark:text-[#F3F5FF] hover:bg-slate-100 dark:hover:bg-white/6"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold text-slate-900 dark:text-[#F3F5FF] hover:bg-slate-100 dark:hover:bg-white/6 disabled:opacity-40"
               >
                 {replayPlaying ? (
                   <Pause className="w-3.5 h-3.5 text-[#54E1B5]" />
@@ -679,27 +1014,40 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
               </button>
               <button
                 type="button"
+                disabled={!orderedEvents.length || replayPosition >= orderedEvents.length}
                 onClick={() => {
                   setReplayPlaying(false);
-                  setReplayIndex((prev) => {
-                    const total = activeRun.events.length;
-                    if (prev === null) return 1;
-                    return Math.min(total, prev + 1);
-                  });
+                  setReplayIndex(Math.min(orderedEvents.length, replayPosition + 1));
                 }}
                 title="Volgende stap"
-                className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                aria-label="Eén gebeurtenis vooruit"
+                className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-40"
               >
                 <SkipForward className="w-3.5 h-3.5" />
               </button>
+              <span className="hidden min-w-[72px] text-center font-mono text-[10px] tabular-nums text-slate-500 xl:inline">
+                {replayPosition}/{orderedEvents.length} events
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={orderedEvents.length}
+                value={replayPosition}
+                disabled={!orderedEvents.length}
+                onChange={(event) => { setReplayPlaying(false); setReplayIndex(Number(event.target.value)); }}
+                aria-label="Replay tijdlijn"
+                title="Scrub door de opgeslagen workflowevents"
+                className="hidden w-24 accent-[#54E1B5] md:block"
+              />
               <button
                 type="button"
                 onClick={() => {
                   setReplayPlaying(false);
                   setReplayIndex(null);
                 }}
-                title="Direct / toon volledige eindstatus"
-                className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                title="Terug naar actuele eindstatus"
+                aria-label="Terug naar actuele eindstatus"
+                className={`p-1 rounded-lg hover:text-slate-900 dark:hover:text-white ${replayIndex === null ? 'text-[#0EA57A] dark:text-[#54E1B5]' : 'text-slate-500'}`}
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
@@ -751,9 +1099,9 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           aria-label="Samenvatting planningsrun"
         >
           <StatusIndicator
-            label={running ? 'Berekening actief' : `Run: ${activeRun?.status.replaceAll('_', ' ')}`}
+            label={running || activeRun?.status === 'bezig' ? 'Verwerking bezig' : activeRun?.status === 'voltooid' ? 'Verwerking voltooid' : activeRun?.status === 'wacht_op_info' ? 'Wacht op informatie' : activeRun?.status === 'uitzondering' ? 'Aandacht nodig' : activeRun?.status === 'mislukt' ? 'Verwerking mislukt' : 'Geen actieve run'}
             tone={
-              running
+              running || activeRun?.status === 'bezig'
                 ? 'violet'
                 : activeRun?.status === 'voltooid'
                   ? 'mint'
@@ -761,32 +1109,46 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                     ? 'amber'
                     : 'danger'
             }
-            pulse={running}
+            pulse={running || activeRun?.status === 'bezig'}
             compact
           />
+          <div className="min-w-[220px] max-w-[460px] flex-1" aria-live="polite">
+            <div className="flex items-center gap-2 font-semibold text-slate-800 dark:text-[#F3F5FF]">
+              <span key={`${activeRun?.id || selectedJobId}-${currentStepIndex}`} className="og-count-value font-mono tabular-nums text-[#0EA57A] dark:text-[#54E1B5]">
+                {currentStepIndex}/{displayedSteps.length || WORKFLOW_STEP_TEMPLATE.length}
+              </span>
+              <span className="truncate">{currentLiveStep ? 'Actief · ' : blockingLiveStep ? 'Wacht · ' : latestCompletedStep ? 'Laatste stap · ' : ''}{liveStepTitle}</span>
+            </div>
+            <div className="mt-0.5 truncate text-[10px] text-slate-500 dark:text-[#A7B0C5]">{liveStepDescription}</div>
+          </div>
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-[#A7B0C5]">
+            <Timer className="h-3.5 w-3.5" />
+            <span key={`${activeRun?.id || selectedJobId}-${Math.floor(runElapsed / 1000)}`} className="og-count-value">{formatElapsed(runElapsed)}</span>
+          </div>
           {!running && activeRun && (
             <>
               <div className="text-slate-600 dark:text-[#A7B0C5]">
-                Techniekers: <strong className="font-mono text-slate-900 dark:text-[#F3F5FF]">{candidateSummary.total}</strong>
+                Techniekers: <strong key={candidateSummary.total} className="og-count-value font-mono text-slate-900 dark:text-[#F3F5FF]">{candidateSummary.total}</strong>
               </div>
               <div className="text-[#0EA57A] dark:text-[#54E1B5]">
-                Geschikt: <strong className="font-mono">{candidateSummary.eligible}</strong>
+                Geschikt: <strong key={candidateSummary.eligible} className="og-count-value font-mono">{candidateSummary.eligible}</strong>
               </div>
               <div className="text-rose-600 dark:text-[#F46B6B]">
-                Uitgesloten: <strong className="font-mono">{candidateSummary.excluded}</strong>
+                Uitgesloten: <strong key={candidateSummary.excluded} className="og-count-value font-mono">{candidateSummary.excluded}</strong>
               </div>
               <div className="text-slate-600 dark:text-[#A7B0C5]">
-                Voorstellen: <strong className="font-mono text-slate-900 dark:text-[#F3F5FF]">{proposalsVisible.length}</strong>
+                Voorstellen: <strong key={proposalsVisible.length} className="og-count-value font-mono text-slate-900 dark:text-[#F3F5FF]">{proposalsVisible.length}</strong>
               </div>
             </>
           )}
           {!readOnlyMode && !running && activeRun?.status === 'wacht_op_info' && (
             <button
               type="button"
-              onClick={onOpenQuestions}
+              onClick={() => setQuestionsExpanded((expanded) => !expanded)}
+              aria-expanded={questionsExpanded}
               className="ml-auto rounded-lg bg-amber-100 dark:bg-[#F5B942]/18 px-3 py-1.5 font-bold text-amber-900 dark:text-[#F5B942]"
             >
-              Beantwoord openstaande AI-vragen
+              {questionsExpanded ? 'AI-vragen verbergen' : `Beantwoord ${openQuestions.length || 'openstaande'} AI-vragen hier`}
             </button>
           )}
           {!readOnlyMode && !running && activeRun && activeRunIsWhatsAppTest && (
@@ -801,6 +1163,43 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         </div>
       )}
 
+      {activeRun && !running && orderedEvents.length > 0 && (
+        <div className="og-replay-timeline flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-white px-3 py-1.5 dark:border-white/10 dark:bg-[#0E111C]" aria-label="Interactieve workflow replay">
+          <span className="mr-2 shrink-0 text-[9px] font-semibold uppercase tracking-wider text-slate-400">13 stappen</span>
+          {displayedSteps.map((step, index) => {
+            const eventIndex = orderedEvents.findIndex((event) => event.step_id === step.id);
+            const reached = eventIndex >= 0;
+            const selected = replayIndex !== null && reached && replayIndex > eventIndex;
+            return (
+              <button
+                key={step.id}
+                type="button"
+                disabled={!reached}
+                onClick={() => {
+                  setReplayPlaying(false);
+                  setReplayIndex(reached ? eventIndex + 1 : replayPosition);
+                  setSelectedNodeId(step.id);
+                }}
+                title={`${String(index + 1).padStart(2, '0')} · ${step.label}${reached ? ` · ${formatTimeBE(orderedEvents[eventIndex].timestamp)}` : ' · Nog geen event'}`}
+                aria-label={`Replay naar stap ${index + 1}: ${step.label}`}
+                className={`og-replay-step group inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border px-1.5 py-1 text-[9px] font-semibold transition-colors disabled:cursor-default ${
+                  step.status === 'actief'
+                    ? 'border-violet-300 bg-violet-50 text-violet-700 dark:border-[#8275FF]/40 dark:bg-[#8275FF]/10 dark:text-[#B5ABFF]'
+                    : selected || (replayIndex === null && step.status === 'voltooid')
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-[#54E1B5]/30 dark:bg-[#54E1B5]/8 dark:text-[#54E1B5]'
+                      : reached
+                        ? 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-white/10 dark:bg-[#151927] dark:text-[#A7B0C5]'
+                        : 'border-transparent bg-transparent text-slate-300 dark:text-slate-600'
+                }`}
+              >
+                <span className="font-mono tabular-nums">{String(index + 1).padStart(2, '0')}</span>
+                <span className="hidden min-w-0 truncate 2xl:inline">{step.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* 3 Resizable Neon Panels */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* LEFT PANEL: NEON REACT FLOW CANVAS */}
@@ -808,22 +1207,35 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           style={{ width: `${leftPct}%` }}
           className="flex flex-col min-w-[290px] border-r border-slate-200 dark:border-white/10 bg-[#080B14] text-[#F3F5FF]"
         >
-          <div className="flex items-center justify-between px-3.5 py-2 border-b border-white/10 text-xs bg-[#0E111C]">
-            <span className="font-semibold">Neon Workflow Canvas</span>
-            <span className="text-[11px] font-mono text-[#758096] tabular-nums">
-              {activeRun ? `${activeRun.workflow_steps.length} stappen` : 'Geen run'}
-            </span>
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-white/10 text-xs bg-[#0E111C]">
+            <div className="min-w-0">
+              <span className="font-semibold">Neon Workflow Canvas</span>
+              <span className="ml-2 text-[10px] font-mono text-[#758096] tabular-nums">
+                {currentStepIndex}/{displayedSteps.length || WORKFLOW_STEP_TEMPLATE.length} · {displayedSteps.length || WORKFLOW_STEP_TEMPLATE.length} stappen
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <span className="mr-1 hidden text-[10px] font-mono tabular-nums text-[#758096] sm:inline">{formatElapsed(runElapsed)}</span>
+              <button
+                type="button"
+                onClick={() => focusWorkflow(currentLiveStep?.id || selectedNodeId || undefined)}
+                title={currentLiveStep ? 'Focus op actieve stap' : 'Zoom op workflow'}
+                aria-label={currentLiveStep ? 'Focus op actieve stap' : 'Zoom op workflow'}
+                className="rounded-lg p-1.5 text-[#A7B0C5] transition-colors hover:bg-white/8 hover:text-white"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 min-h-0 relative optigrid-neon-canvas">
-            {!activeRun && (
+            {!activeRun && !running && !selectedJobId && (
               <div className="absolute inset-0 z-10 grid place-items-center p-6 text-center text-xs text-[#A7B0C5]">
-                {running
-                  ? 'De planner verwerkt de aanvraag...'
-                  : 'Start een planning of selecteer een eerdere uitvoering om de workflowstappen te inspecteren.'}
+                Start een planning of selecteer een eerdere uitvoering om de workflowstappen te inspecteren.
               </div>
             )}
             <ReactFlow
+              onInit={(instance) => { flowInstanceRef.current = instance; setFlowReady(true); }}
               nodes={flowNodes}
               edges={flowEdges}
               nodeTypes={NODE_TYPES}
@@ -879,7 +1291,12 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto og-scrollbar p-3.5 space-y-3">
-            {activeRun && (
+            {appointmentConfirmError && (
+              <p role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] text-rose-800 dark:border-[#F46B6B]/30 dark:bg-[#F46B6B]/10 dark:text-[#F3F5FF]">
+                {appointmentConfirmError}
+              </p>
+            )}
+            {activeRun && !running && (
               <div
                 className={`rounded-xl border p-3 text-xs ${
                   activeRun.status === 'voltooid'
@@ -893,37 +1310,121 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                 {!readOnlyMode && activeRun.status === 'wacht_op_info' && (
                   <button
                     type="button"
-                    onClick={onOpenQuestions}
+                    onClick={() => setQuestionsExpanded((expanded) => !expanded)}
+                    aria-expanded={questionsExpanded}
                     className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-amber-800 dark:text-[#F5B942] underline"
                   >
-                    Beantwoord openstaande AI-vragen
+                    {questionsExpanded ? 'Vragen verbergen' : `Beantwoord ${openQuestions.length || 'openstaande'} vragen hier`}
                   </button>
                 )}
               </div>
             )}
 
-            {activeRun && selectionKnown && selectedProposal && (
+            {!readOnlyMode && Boolean(selectedJobId) && (openQuestions.length > 0 || questionsLoading || Boolean(questionError) || activeRun?.status === 'wacht_op_info') && (
+              <section className="rounded-xl border border-amber-300/80 dark:border-[#F5B942]/40 bg-amber-50/80 dark:bg-[#15130D] p-3.5 space-y-3" aria-label="Open AI-vragen beantwoorden">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-amber-950 dark:text-[#FEF3C7]">Open vragen voor dit dossier</h3>
+                    <p className="mt-0.5 text-[11px] text-amber-800 dark:text-[#F5B942]">
+                      {openQuestions.length > 0 ? `${openQuestions.length} antwoord(en) nodig om verder te plannen` : questionsLoading ? 'Vragen laden…' : questionError ? 'Vragen konden niet worden geladen' : 'Geen open vragen voor dit dossier'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setQuestionsExpanded((expanded) => !expanded)}
+                    aria-expanded={questionsExpanded}
+                    className="shrink-0 rounded-lg border border-amber-300 dark:border-[#F5B942]/40 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 dark:text-[#FEF3C7]"
+                  >
+                    {questionsExpanded ? 'Verbergen' : 'Toon vragen'}
+                  </button>
+                </div>
+                {questionsExpanded && (
+                  <div className="space-y-3">
+                    {questionError && <p role="alert" className="rounded-lg bg-rose-100 dark:bg-rose-950/40 px-2.5 py-2 text-[11px] text-rose-800 dark:text-rose-200">{questionError}</p>}
+                    {openQuestions.length === 0 && questionsLoading && !questionError && (
+                      <p className="rounded-lg border border-amber-200 dark:border-[#F5B942]/20 px-3 py-2 text-[11px] text-slate-600 dark:text-[#A7B0C5]">
+                        De vragen worden opgehaald…
+                      </p>
+                    )}
+                    {openQuestions.length === 0 && !questionsLoading && !questionError && (
+                      <p className="rounded-lg border border-amber-200 dark:border-[#F5B942]/20 px-3 py-2 text-[11px] text-slate-600 dark:text-[#A7B0C5]">
+                        Er zijn geen openstaande vragen meer voor dit dossier. Start de planner opnieuw om verder te gaan.
+                      </p>
+                    )}
+                    {openQuestions.map((question) => (
+                      <article key={question.id} className="rounded-xl border border-amber-200 dark:border-white/10 bg-white dark:bg-[#0E111C] p-3 space-y-2.5">
+                        <div>
+                          <h4 className="text-xs font-semibold leading-relaxed text-slate-900 dark:text-[#F3F5FF]">{question.question}</h4>
+                          {question.reason && <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-[#A7B0C5]">{question.reason}</p>}
+                          {question.suggested_answer && (
+                            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600 dark:text-[#A7B0C5]">
+                              AI-suggestie: <span className="font-medium text-slate-800 dark:text-[#F3F5FF]">{question.suggested_answer}</span>
+                            </p>
+                          )}
+                        </div>
+                        <textarea
+                          value={questionAnswers[question.id] || ''}
+                          onChange={(event) => setQuestionAnswers((current) => ({ ...current, [question.id]: event.target.value }))}
+                          placeholder="Typ of verbeter het antwoord…"
+                          rows={2}
+                          aria-label={`Antwoord op: ${question.question}`}
+                          className="w-full resize-y rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#151927] px-2.5 py-2 text-xs text-slate-900 dark:text-[#F3F5FF] outline-none focus:border-[#0EA57A] dark:focus:border-[#54E1B5]"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <select
+                            value={questionScopes[question.id] || question.scope || 'opdracht'}
+                            onChange={(event) => setQuestionScopes((current) => ({ ...current, [question.id]: event.target.value as AIQuestion['scope'] }))}
+                            aria-label="Toepassingsbereik van antwoord"
+                            className="min-w-0 flex-1 rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151927] px-2 py-1.5 text-[11px] text-slate-700 dark:text-[#F3F5FF]"
+                          >
+                            <option value="opdracht">Alleen deze opdracht</option>
+                            <option value="toestelmodel">Dit toestelmodel</option>
+                            <option value="installatietype">Dit installatietype</option>
+                            <option value="bedrijf">Algemene bedrijfsregel</option>
+                          </select>
+                          <button
+                            type="button"
+                            disabled={questionSavingId === question.id || !(questionAnswers[question.id] || '').trim()}
+                            onClick={() => void saveInlineQuestion(question)}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] px-3 py-1.5 text-[11px] font-bold text-[#080B14] disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {questionSavingId === question.id ? 'Opslaan…' : 'Bevestig & leer'}
+                          </button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {!running && currentProposal && (
               <section
-                className="rounded-2xl border border-[#0EA57A]/40 dark:border-[#54E1B5]/40 bg-emerald-50/60 dark:bg-[#151927] p-3.5 text-xs space-y-2"
-                aria-label="Waarom deze planning"
+                className={`og-proposal-result rounded-2xl border border-[#0EA57A]/40 dark:border-[#54E1B5]/40 bg-emerald-50/60 dark:bg-[#151927] p-3.5 text-xs space-y-2 ${activeRun?.status === 'voltooid' && selectionKnown && replayIndex === null ? 'og-proposal-complete' : ''}`}
+                aria-label="Actueel planningsvoorstel"
               >
-                <h3 className="font-display font-bold text-slate-900 dark:text-[#F3F5FF]">Waarom deze planning?</h3>
-                <p className="font-semibold text-slate-800 dark:text-[#54E1B5]">
-                  {selectedTeam?.label ||
-                    selectedCandidate?.technician_name ||
-                    selectedProposal.technician_ids
-                      .map((id) => technicians.find((technician) => technician.id === id)?.name || 'Technieker')
-                      .join(' + ') ||
-                    'Team niet beschikbaar in run'}
-                </p>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#0B7A5A] dark:text-[#54E1B5]">Actueel voorstel</div>
+                    <h3 className="mt-0.5 font-display font-bold text-slate-900 dark:text-[#F3F5FF]">{currentProposal.title}</h3>
+                  </div>
+                  <span className={`shrink-0 rounded-full px-2 py-1 text-[9px] font-semibold ${currentProposal.is_simulation ? 'bg-sky-100 text-sky-800 dark:bg-sky-400/10 dark:text-sky-300' : currentProposal.status === 'bevestigd' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-400/10 dark:text-emerald-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-400/10 dark:text-amber-300'}`}>
+                    {currentProposal.is_simulation ? 'Simulatie' : currentProposal.status === 'bevestigd' ? 'Bevestigd' : currentProposal.status === 'gereserveerd' ? 'Gereserveerd' : 'Voorstel'}
+                  </span>
+                </div>
                 <p className="font-mono text-[11px] text-slate-600 dark:text-[#A7B0C5]">
-                  {formatDateBE(selectedProposal.start_iso)} · {formatTimeBE(selectedProposal.start_iso)}–
-                  {formatTimeBE(selectedProposal.end_iso)} ·{' '}
-                  {selectedTeam?.warehouse_name ||
-                    warehouses.find((warehouse) => warehouse.id === selectedProposal.warehouse_id)?.name ||
-                    'Magazijn niet opgegeven'}
+                  {formatDateBE(currentProposal.start_iso)} · {new Date(currentProposal.start_iso).getHours() < 12 ? 'voormiddag' : 'namiddag'} · {formatTimeBE(currentProposal.start_iso)}–{formatTimeBE(currentProposal.end_iso)} ·{' '}
+                  {selectedTeam?.warehouse_name || warehouses.find((warehouse) => warehouse.id === currentProposal.warehouse_id)?.name || 'Magazijn niet opgegeven'}
                 </p>
-                {selectedChecks.length > 0 && (
+                <div className="rounded-xl border border-emerald-200/80 bg-white/80 p-2.5 dark:border-white/8 dark:bg-[#0E111C]">
+                  <div className="font-semibold text-slate-900 dark:text-[#F3F5FF]">{selectedCrewName || 'Ploeg niet vastgelegd'}</div>
+                  <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-600 dark:text-[#A7B0C5]">
+                    <span><strong>Werkduur:</strong> {selectedCandidate?.estimated_duration_minutes ? formatDuration(selectedCandidate.estimated_duration_minutes) : jobs.find((job) => job.id === currentProposal.job_id)?.estimated_duration_minutes ? formatDuration(jobs.find((job) => job.id === currentProposal.job_id)!.estimated_duration_minutes!) : 'Nog niet bepaald'}</span>
+                    <span><strong>Agendablok:</strong> {reservedBlockMinutes !== null ? formatDuration(reservedBlockMinutes) : 'Onbekend'}</span>
+                  </div>
+                </div>
+                {activeRun && selectionKnown && selectedChecks.length > 0 && (
                   <ul className="space-y-1 text-slate-700 dark:text-[#A7B0C5]">
                     {selectedChecks.map((check, index) => (
                       <li key={`${check.rule}-${index}`} className="flex gap-1.5">
@@ -935,10 +1436,23 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                     ))}
                   </ul>
                 )}
-                {selectedProposal.assumptions.length > 0 && (
+                {currentProposal.assumptions.length > 0 && (
                   <p className="rounded-lg bg-amber-100/80 dark:bg-[#F5B942]/12 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-[#F5B942]">
-                    <strong>Aannames:</strong> {selectedProposal.assumptions.join(' · ')}
+                    <strong>Aandachtspunten:</strong> {currentProposal.assumptions.join(' · ')}
                   </p>
+                )}
+                {currentProposal.status === 'voorstel' && !currentProposal.is_simulation && !previewMode && !readOnlyMode && (
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={confirmingAppointmentId === currentProposal.id}
+                      onClick={() => void confirmAppointment(currentProposal.id)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#0EA57A] px-3 py-1.5 font-bold text-white transition-colors hover:bg-[#078764] disabled:opacity-60 dark:bg-[#54E1B5] dark:text-[#080B14] dark:hover:bg-[#6ce9c2]"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {confirmingAppointmentId === currentProposal.id ? 'Bevestigen…' : 'Voorstel bevestigen'}
+                    </button>
+                  </div>
                 )}
                 {!readOnlyMode && (() => {
                   const job = jobs.find((item) => item.id === activeRun.job_id);
@@ -960,15 +1474,28 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
             )}
 
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#758096]">
-                Planningsvoorstellen &amp; afspraken
-              </div>
               {liveCalendarItems.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/12 p-6 text-center text-xs text-slate-500 dark:text-[#A7B0C5]">
                   Start de AI Planner om een haalbaar voorstel te berekenen.
                 </div>
               ) : (
-                liveCalendarItems.map((appt) => {
+                historicalAppointments.length > 0 && (
+                  <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => setProposalHistoryExpanded((expanded) => !expanded)}
+                      aria-expanded={proposalHistoryExpanded}
+                      className="flex w-full items-center justify-between gap-2 bg-slate-50 px-3 py-2.5 text-left text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-100 dark:bg-[#151927] dark:text-[#A7B0C5] dark:hover:bg-white/5"
+                    >
+                      <span>Eerdere voorstellen en afspraken</span>
+                      <span className="flex items-center gap-2 text-[10px] font-mono text-slate-500">
+                        {historicalAppointments.length}
+                        {proposalHistoryExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                      </span>
+                    </button>
+                    {proposalHistoryExpanded && (
+                      <div className="space-y-2 p-2.5">
+                        {historicalAppointments.map((appt) => {
                   const techNames = appt.technician_ids
                     .map((id) => technicians.find((t) => t.id === id)?.name || 'Technieker')
                     .join(' + ');
@@ -1017,16 +1544,21 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                         <div className="mt-2.5 flex justify-end">
                           <button
                             type="button"
-                            onClick={() => onConfirmAppointment(appt.id)}
-                            className="px-2.5 py-1 rounded-lg bg-[#0EA57A] dark:bg-[#54E1B5] text-[#080B14] text-[11px] font-bold"
+                            disabled={confirmingAppointmentId === appt.id}
+                            onClick={() => void confirmAppointment(appt.id)}
+                            className="px-2.5 py-1 rounded-lg bg-[#0EA57A] dark:bg-[#54E1B5] text-[#080B14] text-[11px] font-bold disabled:opacity-60"
                           >
-                            Voorstel bevestigen
+                            {confirmingAppointmentId === appt.id ? 'Bevestigen…' : 'Voorstel bevestigen'}
                           </button>
                         </div>
                       )}
                     </div>
                   );
-                })
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
               )}
             </div>
           </div>
@@ -1074,8 +1606,48 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                   </div>
                 ) : (
                   <>
+                    {(selectedTeam || selectedCandidate) && (
+                      <div className="og-selected-team rounded-2xl border border-[#54E1B5]/35 bg-gradient-to-br from-[#54E1B5]/10 to-[#36C9F5]/5 p-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-[9px] font-semibold uppercase tracking-[0.14em] text-[#0B7A5A] dark:text-[#54E1B5]">Geselecteerde ploeg</div>
+                          {selectionKnown && <CheckCircle2 className="h-4 w-4 text-[#0EA57A] dark:text-[#54E1B5]" />}
+                        </div>
+                        <div className="mt-1 text-sm font-bold text-slate-900 dark:text-[#F3F5FF]">{selectedTeam?.label || selectedCandidate?.technician_name}</div>
+                        <div className="mt-1 text-[10px] text-slate-600 dark:text-[#A7B0C5]">
+                          {selectedTeam?.warehouse_name || selectedCandidate?.warehouse_name || 'Magazijn niet opgegeven'}
+                          {selectedCandidate?.estimated_travel_minutes !== null && selectedCandidate?.estimated_travel_minutes !== undefined ? ` · circa ${selectedCandidate.estimated_travel_minutes} min reistijd` : ''}
+                        </div>
+                        {selectedChecks.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {selectedChecks.map((check) => <span key={check.rule} className="rounded-full border border-[#54E1B5]/20 bg-white/70 px-2 py-1 text-[9px] text-slate-600 dark:bg-[#0E111C]/70 dark:text-[#A7B0C5]">{check.rule}</span>)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter kandidaten">
+                      {([
+                        ['geschikt', `Geschikt ${candidateSummary.eligible}`],
+                        ['uitgesloten', `Uitgesloten ${candidateSummary.excluded}`],
+                        ['alles', `Alles ${candidateSummary.total}`],
+                      ] as const).map(([filter, label]) => (
+                        <button
+                          key={filter}
+                          type="button"
+                          onClick={() => { setCandidateFilter(filter); setShowAllCandidates(false); }}
+                          aria-pressed={candidateFilter === filter}
+                          className={`rounded-lg px-2.5 py-1.5 text-[10px] font-semibold transition-colors ${candidateFilter === filter ? 'bg-[#0EA57A]/12 text-[#087858] dark:bg-[#54E1B5]/12 dark:text-[#54E1B5]' : 'bg-slate-100 text-slate-500 hover:bg-slate-200 dark:bg-[#151927] dark:text-[#A7B0C5] dark:hover:bg-white/8'}`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                     <div className="space-y-2.5">
-                      {activeRun.candidates.map((cand: CandidateEvaluation) => {
+                      <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#758096]">
+                        <span>{candidateFilter === 'geschikt' ? 'Geschikte kandidaten' : candidateFilter === 'uitgesloten' ? 'Uitgesloten kandidaten' : 'Alle kandidaten'}</span>
+                        <span className="font-mono tabular-nums">{candidateList.length}</span>
+                      </div>
+                      {candidateList.length === 0 && <p className="rounded-xl bg-slate-50 p-3 text-[11px] text-slate-500 dark:bg-[#151927] dark:text-[#A7B0C5]">Geen kandidaten in deze groep.</p>}
+                      {candidateList.slice(0, showAllCandidates ? candidateList.length : 6).map((cand: CandidateEvaluation) => {
                         const isHighlighted = selectionKnown && cand.selected;
                         const isExpanded = expandedCandidateId === cand.technician_id;
                         return (
@@ -1124,7 +1696,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                               </div>
                               {!cand.eligible && cand.rejection_reasons.length > 0 && (
                                 <div className="mt-1.5 text-[11px] text-rose-600 dark:text-[#F46B6B]">
-                                  Reden: {cand.rejection_reasons[0]}
+                                  Reden: {cand.rejection_reasons.slice(0, 2).join(' · ')}
                                 </div>
                               )}
                             </button>
@@ -1164,13 +1736,20 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                         );
                       })}
                     </div>
+                    {candidateList.length > 6 && (
+                      <button type="button" onClick={() => setShowAllCandidates((showAll) => !showAll)} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-[10px] font-semibold text-slate-600 hover:bg-slate-50 dark:border-white/10 dark:text-[#A7B0C5] dark:hover:bg-white/5">
+                        {showAllCandidates ? 'Toon minder kandidaten' : `Toon alle ${candidateList.length} kandidaten`}
+                      </button>
+                    )}
 
                     {teamCombinationsVisible && activeRun.team_combinations.length > 0 && (
-                      <div className="pt-2 border-t border-slate-200 dark:border-white/10 space-y-2">
-                        <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#758096]">
-                          <Users className="w-3.5 h-3.5" />
+                      <details className="group border-t border-slate-200 pt-2 dark:border-white/10">
+                        <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#758096]">
+                          <Users className="h-3.5 w-3.5" />
                           <span>Teamcombinaties ({activeRun.team_combinations.length})</span>
-                        </div>
+                          <ChevronDown className="ml-auto h-3.5 w-3.5 transition-transform group-open:rotate-180" />
+                        </summary>
+                        <div className="mt-2 space-y-2">
                         {activeRun.team_combinations.map((tc) => {
                           const isWin = selectionKnown && tc.selected;
                           return (
@@ -1200,6 +1779,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                           );
                         })}
                       </div>
+                      </details>
                     )}
                   </>
                 )}
@@ -1212,11 +1792,11 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
                   Opgeslagen backend-gebeurtenissen voor geselecteerde werkbon &amp; run (gesynchroniseerd per snapshot, geen verzonnen stappen).
                 </p>
                 {workflowEventsError && <p className="text-xs text-rose-500">{workflowEventsError}</p>}
-                {workflowEvents.length === 0 && visibleEvents.length === 0 ? (
+                {inspectorEvents.length === 0 ? (
                   <p className="text-xs text-slate-400 text-center py-6">Nog geen opgeslagen events.</p>
                 ) : (
                   <div className="space-y-2">
-                    {[...workflowEvents, ...visibleEvents.map((ev) => ({ ...ev, evidence: undefined }))].map((ev) => (
+                    {inspectorEvents.map((ev) => (
                       <div
                         key={ev.id}
                         className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/80 dark:bg-[#151927] p-2.5 text-xs"
