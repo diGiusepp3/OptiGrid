@@ -53,3 +53,10 @@ Het canvas gebruikt React Flow voor verbonden processtappen, poorten, status, zo
 - Public route `/optigrid-live` returned HTTP 200. The new main JS bundle, application bundle, and stylesheet returned HTTP 200 and contained the new queue/monitor implementation.
 - An unauthenticated browser session was redirected to the sign-in screen; protected API calls returned HTTP 403. Therefore this smoke-check did not verify an authenticated planner workflow or the tenant's real database rows.
 - Local Downloads were not uploaded to production by this release. Technician roster fields and quantitative stock must be validated and imported through a supported, tenant-authenticated data workflow; a downloaded spreadsheet is not itself proof of live planner data.
+
+## Live-data correction — 6 December 2026
+
+- A production screenshot showed `LEARN-...` records labelled `[SYNTHETISCHE LEERCASE · GEEN ECHTE KLANT]` mixed into the operational queue. Those are persisted test records, not live customer work. The queue now excludes these explicit synthetic markers from rows, status totals, and active-run selection; it does not delete database records.
+- The technician importer now recognizes the real roster's `allowed_regions` and `emergency_only_regions` headers. Region text is normalized into scheduler-readable labels, and technicians marked for emergency-only regions are excluded from non-urgent work. `do_not_schedule` and the refrigerant-work flag are retained as review notes because the current data model cannot safely execute their source-specific semantics.
+- The downloaded stock workbook is still not quantitative planner inventory. Warehouse records have no item/quantity table, and the solver currently checks presence in a material-name list only. Do not treat this workbook as imported inventory or use its quantities for allocation until that model is added.
+- Verification for this correction: `npm run lint`, all `npm test` tests, `npm run build`, plus targeted scheduler and 60-item queue tests passed. These checks do not prove that the local roster or stock workbook has been imported into the authenticated FavorCool tenant.

@@ -19,6 +19,17 @@ export function getPlannerQueueBucket(status: JobPlanningStatus): Exclude<Planne
   return 'afgerond';
 }
 
+/** Synthetic learning records are useful for QA, but must never appear as live work. */
+export function isSyntheticPlannerJob(job: Job): boolean {
+  return /^LEARN-/i.test(job.reference_code || '')
+    || /\[SYNTHETISCHE LEERCASE\s*[·-]\s*GEEN ECHTE KLANT\]/i.test(job.description || '')
+    || /synthetische testklant/i.test(job.customer_name || '');
+}
+
+function isOperationalPlannerJob(job: Job): boolean {
+  return !job.archived && job.planning_status !== 'gearchiveerd' && !isSyntheticPlannerJob(job);
+}
+
 export function getPlannerQueueCounts(jobs: Job[]) {
   const counts: Record<PlannerQueueBucket, number> = {
     alle: 0,
@@ -29,7 +40,7 @@ export function getPlannerQueueCounts(jobs: Job[]) {
     afgerond: 0,
   };
   for (const job of jobs) {
-    if (job.archived || job.planning_status === 'gearchiveerd') continue;
+    if (!isOperationalPlannerJob(job)) continue;
     counts.alle += 1;
     counts[getPlannerQueueBucket(job.planning_status)] += 1;
   }
@@ -46,7 +57,7 @@ export function getPlannerQueueType(job: Job): string {
 export function filterPlannerQueue(jobs: Job[], options: { bucket: PlannerQueueBucket; type: string; query: string }): Job[] {
   const query = options.query.trim().toLocaleLowerCase('nl-BE');
   return jobs
-    .filter((job) => !job.archived && job.planning_status !== 'gearchiveerd')
+    .filter(isOperationalPlannerJob)
     .filter((job) => options.bucket === 'alle' || getPlannerQueueBucket(job.planning_status) === options.bucket)
     .filter((job) => options.type === 'alle' || getPlannerQueueType(job) === options.type)
     .filter((job) => !query || [job.reference_code, job.customer_name, job.city, job.description, getPlannerQueueType(job)]
@@ -60,8 +71,8 @@ export function filterPlannerQueue(jobs: Job[], options: { bucket: PlannerQueueB
 }
 
 export function getActiveJobId(jobs: Job[], runs: PlanningRun[]): string | null {
-  const activeRun = runs.find((run) => run.status === 'bezig');
-  if (activeRun && jobs.some((job) => job.id === activeRun.job_id)) return activeRun.job_id;
+  const activeRun = runs.find((run) => run.status === 'bezig' && jobs.some((job) => job.id === run.job_id && isOperationalPlannerJob(job)));
+  if (activeRun) return activeRun.job_id;
   return null;
 }
 

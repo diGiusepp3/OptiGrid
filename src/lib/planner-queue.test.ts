@@ -45,6 +45,22 @@ test('wachtrij markeert alleen een werkelijk actieve backendrun', () => {
   assert.equal(getActiveJobId(jobs, [{ ...run, status: 'wacht_op_info' }]), null);
 });
 
+test('synthetische leerrecords worden nooit als live operationele opdrachten getoond', () => {
+  const liveJob = makeJob(1);
+  liveJob.customer_name = 'Echte klant';
+  liveJob.reference_code = 'FC-2026-001';
+  const syntheticJob = makeJob(2);
+  syntheticJob.customer_name = 'Synthetische testklant 86BE77';
+  syntheticJob.reference_code = 'LEARN-20261202-86BE77';
+  syntheticJob.description = '[SYNTHETISCHE LEERCASE · GEEN ECHTE KLANT] testdata';
+  const jobs = [liveJob, syntheticJob];
+
+  assert.equal(getPlannerQueueCounts(jobs).alle, 1);
+  assert.deepEqual(filterPlannerQueue(jobs, { bucket: 'alle', type: 'alle', query: '' }).map((job) => job.id), ['job-1']);
+  const syntheticRun = { id: 'run-test', company_id: liveJob.company_id, job_id: syntheticJob.id, status: 'bezig' } as PlanningRun;
+  assert.equal(getActiveJobId(jobs, [syntheticRun]), null);
+});
+
 test('wachttijd wordt alleen uit een geldige aanmaaktijd berekend', () => {
   assert.equal(formatQueueAge('invalid', Date.UTC(2026, 0, 1)), 'Wachttijd onbekend');
   assert.equal(formatQueueAge(new Date(Date.UTC(2026, 0, 1) - 65 * 60_000).toISOString(), Date.UTC(2026, 0, 1)), '1 u 5 min');

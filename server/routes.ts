@@ -4292,7 +4292,7 @@ const IMPORT_SYNONYMS: Record<string, string[]> = {
   warehouse: ['magazijn', 'vestiging', 'depot', 'warehouse', 'locatie'],
   start_location: ['startlocatie', 'vertreklocatie', 'vertrekplaats', 'woonplaats', 'stad', 'postcode', 'start_location'],
   availability_notes: ['start uur', 'startuur', 'starttijd', 'werkuren', 'beschikbaarheid', 'availability_notes'],
-  operational_restrictions: ['aantal units', 'unitlimiet', 'regio', "regio's", 'regios', 'operationele beperkingen', 'operational_restrictions'],
+  operational_restrictions: ['aantal units', 'unitlimiet', 'regio', "regio's", 'regios', 'operationele beperkingen', 'operational_restrictions', 'allowed_regions', 'emergency_only_regions'],
   skills: ['competenties', 'vaardigheden', 'skills', 'certificaten', 'diploma', 'kwalificaties'],
   supported_brands: ['merken', 'supported_brands', 'brands', 'fabrikanten'],
   daily_capacity_hours: ['dagcapaciteit', 'uren', 'capaciteit', 'daily_capacity_hours', 'werkuren'],
@@ -4325,7 +4325,7 @@ const IMPORT_SYNONYMS: Record<string, string[]> = {
   address: ['adres', 'straat', 'address', 'straatnaam'],
   opening_hours: ['openingsuren', 'uren', 'opening_hours'],
   logistics_notes: ['logistiek', 'notities', 'logistics_notes', 'opmerkingen'],
-  notes: ['opmerkingen', 'notities', 'notes', 'extra', 'extra info', 'opmerking'],
+  notes: ['opmerkingen', 'notities', 'notes', 'extra', 'extra info', 'opmerking', 'source_name', 'do_not_schedule', 'refrigerant_technical_work'],
   team_type: ['teamtype', 'team_type', 'type'],
   lead_technician: ['teamleider', 'leider', 'chef', 'lead', 'hoofdtechnieker', 'lead_technician'],
   member_names: ['leden', 'techniekers', 'members', 'ploegleden', 'member_names'],
@@ -4813,7 +4813,11 @@ apiRouter.post('/import/commit', async (req: Request, res: Response) => {
       .filter(([, target]) => target === targetField)
       .map(([col]) => {
         const val = String(row[col] ?? '').trim();
-        return val ? `${col}: ${val}` : '';
+        const token = normalizeHeaderToken(col);
+        const label = token === 'allowed regions' ? "Regio's"
+          : token === 'emergency only regions' ? "Alleen spoed in regio's"
+            : col;
+        return val ? `${label}: ${val}` : '';
       })
       .filter(Boolean)
       .join(' · ');

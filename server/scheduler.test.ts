@@ -595,4 +595,7 @@ test('checks explicit Belgian service regions and fails closed on unknown region
   assert.equal(evaluateTechnicianServiceRegion("Regio's: Antwerpen", '9690', 'Kluisbergen').allowed, false);
   assert.equal(evaluateTechnicianServiceRegion("Regio's: Zone West", '9690', 'Kluisbergen').allowed, null);
   assert.equal(evaluateTechnicianServiceRegion('Geen regiobeperking', '9690', 'Kluisbergen').applicable, false);
+  assert.equal(evaluateTechnicianServiceRegion('Alleen spoed in regio\'s: Oost-Vlaanderen', '9690', 'Kluisbergen').allowed, false);
+  assert.equal(evaluateTechnicianServiceRegion('Alleen spoed in regio\'s: Oost-Vlaanderen', '9690', 'Kluisbergen', true).allowed, true);
+  assert.equal(evaluateTechnicianServiceRegion('Alleen spoed in regio\'s: Antwerpen', '9690', 'Kluisbergen', true).allowed, false);
 });

@@ -126,8 +126,13 @@ function normalizedRegion(value: string): string {
   return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-export function evaluateTechnicianServiceRegion(restrictions: string, jobPostalCode: string, jobCity: string): { applicable: boolean; allowed: boolean | null; detail: string } {
-  const regionText = String(restrictions || '').match(/(?:^|[\n|;])\s*(?:regio'?s?|regions?)\s*:\s*([^\n|;]+)/i)?.[1]?.trim();
+export function evaluateTechnicianServiceRegion(restrictions: string, jobPostalCode: string, jobCity: string, isEmergency = false): { applicable: boolean; allowed: boolean | null; detail: string } {
+  const restrictionText = String(restrictions || '');
+  const emergencyOnlyRegion = restrictionText.match(/(?:^|[\n|;·])\s*alleen\s+spoed\s+in\s+regio'?s?\s*:\s*([^\n|;·]+)/i)?.[1]?.trim();
+  if (emergencyOnlyRegion && !isEmergency) {
+    return { applicable: true, allowed: false, detail: 'Deze technieker is alleen inzetbaar voor spoedopdrachten' };
+  }
+  const regionText = emergencyOnlyRegion || restrictionText.match(/(?:^|[\n|;·])\s*(?:regio'?s?|regions?)\s*:\s*([^\n|;·]+)/i)?.[1]?.trim();
   if (!regionText) return { applicable: false, allowed: true, detail: 'Geen expliciete regiobeperking geregistreerd' };
   const normalizedAllowed = normalizedRegion(regionText);
   const city = normalizedRegion(jobCity || '');
@@ -657,7 +662,7 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       const checks: CandidateConstraintCheck[] = [];
       const rejections: string[] = [];
 
-      const region = evaluateTechnicianServiceRegion(tech.operational_restrictions, job.postal_code, job.city);
+      const region = evaluateTechnicianServiceRegion(tech.operational_restrictions, job.postal_code, job.city, job.priority === 'dringend');
       if (region.applicable) {
         const passed = region.allowed === true;
         checks.push({ rule: 'Servicegebied', passed: region.allowed, detail: region.detail });
