@@ -31,12 +31,16 @@ export const AdvisorApp: React.FC = () => {
   const [worksitePhotos, setWorksitePhotos] = useState<File[]>([]);
   const [annotatingIndex, setAnnotatingIndex] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [online, setOnline] = useState(() => navigator.onLine);
   const [error, setError] = useState('');
   const [created, setCreated] = useState<{ reference: string; duplicate: boolean } | null>(null);
 
   useEffect(() => {
     let active = true;
+    const updateOnline = () => setOnline(navigator.onLine);
     const handleAuthRequired = () => setSession(emptySession);
+    window.addEventListener('online', updateOnline);
+    window.addEventListener('offline', updateOnline);
     window.addEventListener('og-auth-required', handleAuthRequired);
     api.getAuthSession()
       .then((result) => {
@@ -48,6 +52,8 @@ export const AdvisorApp: React.FC = () => {
       .finally(() => { if (active) setLoadingSession(false); });
     return () => {
       active = false;
+      window.removeEventListener('online', updateOnline);
+      window.removeEventListener('offline', updateOnline);
       window.removeEventListener('og-auth-required', handleAuthRequired);
     };
   }, []);
@@ -88,6 +94,11 @@ export const AdvisorApp: React.FC = () => {
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError('');
+    if (!navigator.onLine) {
+      setOnline(false);
+      setError('Geen internetverbinding. De bon is nog niet verstuurd; het formulier blijft open. Probeer opnieuw zodra de verbinding terug is.');
+      return;
+    }
     if (!session?.user || !session.company) {
       setError('Meld aan met het bedrijfsaccount van de adviseur.');
       return;
@@ -149,7 +160,9 @@ export const AdvisorApp: React.FC = () => {
       });
       setCreated({ reference: result.job.reference_code, duplicate: result.duplicate });
     } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : 'De bon kon niet naar OptiGrid worden gestuurd.');
+      setError(submitError instanceof TypeError
+        ? 'Geen antwoord van OptiGrid ontvangen. De bon is niet bevestigd en het formulier blijft staan. Controleer in OptiGrid of de bon is aangekomen; hetzelfde offertebestand opnieuw versturen maakt geen dubbele bon aan.'
+        : submitError instanceof Error ? submitError.message : 'De bon kon niet naar OptiGrid worden gestuurd.');
     } finally {
       setSaving(false);
     }
@@ -207,6 +220,8 @@ export const AdvisorApp: React.FC = () => {
               <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">Nieuwe installatiebon</h1>
               <p className="mt-2 max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-300">Vul de klant- en installatiegegevens in. Na verzenden verschijnt de bon direct in OptiGrid.</p>
             </div>
+
+            {!online && <p role="status" className="mb-5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">Offline: je kunt het formulier bekijken en invullen, maar een bon wordt pas verstuurd wanneer internet terug is. Gegevens blijven alleen in dit open formulier bewaard.</p>}
 
             <form onSubmit={submit} className="space-y-5">
               <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-[#111C30] sm:p-6">
@@ -271,7 +286,7 @@ export const AdvisorApp: React.FC = () => {
               </section>
 
               {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-300">{error}</p>}
-              <button type="submit" disabled={saving} className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#36D9AE] px-5 py-4 text-base font-extrabold text-[#0B1220] shadow-sm disabled:opacity-60">
+              <button type="submit" disabled={saving || !online} className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#36D9AE] px-5 py-4 text-base font-extrabold text-[#0B1220] shadow-sm disabled:opacity-60">
                 {saving ? <><Loader2 className="h-5 w-5 animate-spin" /> Bon naar OptiGrid sturen</> : <><Upload className="h-5 w-5" /> Bon maken en naar OptiGrid sturen</>}
               </button>
               <p className="text-center text-xs text-slate-500 dark:text-slate-400">De bon wordt opgeslagen in {session.company.name} en is daarna zichtbaar in de bestaande OptiGrid-app.</p>
