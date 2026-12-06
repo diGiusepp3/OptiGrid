@@ -44,6 +44,9 @@ export const PlannerOrderQueue: React.FC<PlannerOrderQueueProps> = ({ jobs, runs
     const isActive = job.id === activeJobId;
     const isSelected = job.id === selectedJobId;
     const bucketId = getPlannerQueueBucket(job.planning_status);
+    const description = job.missing_information?.length
+      ? `Ontbreekt: ${job.missing_information.join(', ')}`
+      : job.description || getPlannerQueueType(job);
     return (
       <button
         key={job.id}
@@ -56,7 +59,7 @@ export const PlannerOrderQueue: React.FC<PlannerOrderQueueProps> = ({ jobs, runs
           <span className="truncate font-mono text-[10px] font-semibold text-slate-600 dark:text-slate-300">{job.reference_code || job.id}</span>
           {isActive && <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#54E1B5]/40 bg-[#54E1B5]/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-[#54E1B5]"><Sparkles className="h-3 w-3" />Actief</span>}
         </div>
-        <div className="mt-1 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">{job.description || getPlannerQueueType(job)}</div>
+        <div className="mt-1 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">{description}</div>
         <div className="mt-0.5 truncate text-[10px] text-slate-500 dark:text-slate-400">{job.customer_name || 'Klantnaam ontbreekt'} · {job.city || 'Locatie onbekend'}</div>
         <div className="mt-2 flex items-center justify-between gap-2">
           <span className={`truncate rounded-full border px-1.5 py-0.5 text-[9px] font-semibold ${STATUS_TONE[job.planning_status] || 'border-slate-300 bg-slate-100 text-slate-600'}`}>{STATUS_LABEL[job.planning_status] || job.planning_status}</span>

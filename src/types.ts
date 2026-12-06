@@ -236,6 +236,7 @@ export interface Job {
   priority: 'normaal' | 'hoog' | 'dringend';
   source: ResultSourceType;
   archived: boolean;
+  missing_information?: string[];
   created_at: string;
   updated_at: string;
 }

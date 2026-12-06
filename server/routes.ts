@@ -471,6 +471,7 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
   const rows = await db.prepare(`
     SELECT j.*, (SELECT MAX(al.created_at) FROM activity_logs al WHERE al.entity_id = j.id) AS latest_activity_at,
       wa.id AS latest_advice_id, wa.status AS latest_advice_status, wa.summary_text AS latest_advice_summary,
+      (SELECT e.reasons_json FROM exceptions e WHERE e.company_id = j.company_id AND e.job_id = j.id AND e.status = 'open' ORDER BY e.created_at DESC LIMIT 1) AS open_exception_reasons_json,
       JSON_UNQUOTE(JSON_EXTRACT(wa.advice_json, '$.approved_teams[0].team_id')) AS proposed_team_id, t.name AS proposed_team_name
     FROM jobs j
     LEFT JOIN workflow_advice wa ON wa.id = (SELECT wa2.id FROM workflow_advice wa2 WHERE wa2.company_id = j.company_id AND wa2.job_id = j.id ORDER BY wa2.version DESC LIMIT 1)
@@ -493,6 +494,7 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
     if (!Number(photos?.c)) missing.push('Werffoto ontbreekt');
     if (!row.installation_address && !row.city) missing.push('Installatielocatie ontbreekt');
     if (Number(questions?.c)) missing.push(`${questions.c} open technische vraag/vragen`);
+    missing.push(...safeJsonParse<string[]>(row.open_exception_reasons_json, []));
     jobs.push({
       id: row.id, company_id: row.company_id, reference_code: row.reference_code, customer_name: row.customer_name,
       city: row.city, advisor_name: row.advisor_name || '', outdoor_unit_count: row.outdoor_unit_count, description: row.description, products: safeJsonParse(row.products_json, []),
@@ -500,7 +502,7 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
       workflow_status: row.workflow_status, workflow_version: Number(row.workflow_version || 1),
       latest_advice_id: row.latest_advice_id || null, latest_advice_status: row.latest_advice_status || null,
       booking_url: bookingUrl, booking_link_expires_at: bookingUrl ? activeAutoLink.expires_at : null,
-      proposed_team_name: row.proposed_team_name || null, missing_information: missing,
+      proposed_team_name: row.proposed_team_name || null, missing_information: [...new Set(missing)],
       next_action: row.planning_status === 'wacht_op_info'
         ? 'Beantwoord de open technische vraag'
         : row.planning_status === 'uitzondering'
@@ -2836,9 +2838,14 @@ apiRouter.get('/jobs', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
   const includeArchived = req.query.archived === '1';
   const rows = await db
-    .prepare(`SELECT * FROM jobs WHERE company_id = ? ${includeArchived ? '' : 'AND archived = 0'} ORDER BY created_at DESC`)
+    .prepare(`SELECT j.*,
+      (SELECT e.reasons_json FROM exceptions e WHERE e.company_id = j.company_id AND e.job_id = j.id AND e.status = 'open' ORDER BY e.created_at DESC LIMIT 1) AS open_exception_reasons_json
+      FROM jobs j WHERE j.company_id = ? ${includeArchived ? '' : 'AND j.archived = 0'} ORDER BY j.created_at DESC`)
     .all(companyId) as any[];
-  res.json(rows.map(mapJob));
+  res.json(rows.map((row) => ({
+    ...mapJob(row),
+    missing_information: safeJsonParse<string[]>(row.open_exception_reasons_json, []),
+  })));
 });
 
 apiRouter.post('/jobs', async (req: Request, res: Response) => {
@@ -3032,7 +3039,7 @@ apiRouter.post('/blox-offers/import', async (req: Request, res: Response) => {
     const location = findBloxOfferLocation(offer);
     const duplicate = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, source.sourceHash);
     if (duplicate) {
-      const existing = await db.prepare(`SELECT reference_code, installation_address, postal_code, city FROM jobs WHERE company_id = ? AND id = ?`).get<any>(companyId, duplicate.job_id);
+      const existing = await db.prepare(`SELECT reference_code, installation_address, postal_code, city, description FROM jobs WHERE company_id = ? AND id = ?`).get<any>(companyId, duplicate.job_id);
       const updates = {
         installation_address: existing?.installation_address || location.installationAddress,
         postal_code: existing?.postal_code || location.postalCode,
@@ -3058,6 +3065,22 @@ apiRouter.post('/blox-offers/import', async (req: Request, res: Response) => {
         await saveWorkflowEvent(companyId, duplicate.job_id, 'blox_source_fields_reconciled', 'voltooid',
           'Ontbrekende adresvelden uit de expliciete BLOX-bron zijn aan het dossier toegevoegd.',
           { fields: reconciledFields, source: 'BLOX address.summary / address.postal / address.city' });
+      }
+      const currentException = await db.prepare(`SELECT id, reasons_json FROM exceptions WHERE company_id = ? AND job_id = ? AND status = 'open' AND title LIKE 'BLOX-offerte %: ontbrekende brongegevens' ORDER BY created_at DESC LIMIT 1`)
+        .get<any>(companyId, duplicate.job_id);
+      if (currentException && existing?.description?.startsWith(`BLOX-offerte ${item.offerId}`) && existing.description.includes('Ontbrekende gegevens:')) {
+        const remainingReasons = safeJsonParse<string[]>(currentException.reasons_json, []);
+        const prefix = `BLOX-offerte ${item.offerId}`;
+        const nextDescription = remainingReasons.length
+          ? `${prefix} - Ontbrekende gegevens: ${remainingReasons.join(', ')}`
+          : prefix;
+        if (nextDescription !== existing.description) {
+          await db.prepare(`UPDATE jobs SET description = ?, updated_at = ? WHERE company_id = ? AND id = ?`)
+            .run(nextDescription, nowIso(), companyId, duplicate.job_id);
+          await saveWorkflowEvent(companyId, duplicate.job_id, 'blox_missing_reasons_reconciled', 'voltooid',
+            'De zichtbare ontbrekende gegevens zijn bijgewerkt op basis van de actuele BLOX-bron.',
+            { remaining_fields: remainingReasons });
+        }
       }
       results.push({ offer_id: item.offerId, status: 'bestond_al', job_id: duplicate.job_id, reference_code: existing?.reference_code });
       continue;
