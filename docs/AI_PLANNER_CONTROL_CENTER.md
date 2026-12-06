@@ -89,3 +89,9 @@ Het canvas gebruikt React Flow voor verbonden processtappen, poorten, status, zo
 - The change is deployed at `/home/fourthgrid/ai-planner/releases/ai-planner-live-exceptions-b7cde13/dist`; the previous static build is retained under `ai-planner-live-data-7ef8f67/dist`. The server route file was backed up at `backend-backup-before-live-exception-b7cde13/routes.ts`. Service active; public route HTTP 200.
 - Authenticated browser check at 1829?952 verified the real `BLOX-143018` dossier and its open exception reasons in the context panel, together with the 13-step canvas. Dark and light modes both rendered the same real dossier and exception. The filtered exception endpoint returned one open exception for that dossier. No communication or planning run was started.
 - Verification for this change: `npm run lint`, full `npm test` (including 60-item synthetic queue coverage), and `npm run build` passed before deployment. The build reports the existing large-chunk and React directive warnings.
+
+
+## Imported-offer workflow states ? 6 December 2026
+
+- Commit `a69d6e4` makes the no-run workflow canvas derive its initial states from persisted intake events and the current backend order status: an observed `won_offer_received` event marks intake complete, while a current wait/exception state and its open exception or AI questions mark the missing-information step blocked. Other unobserved steps remain waiting; no agent completion is fabricated.
+- The frontend release is deployed at `/home/fourthgrid/ai-planner/releases/ai-planner-live-events-a69d6e4/dist`. Authenticated browser verification at 1829?952 showed `BLOX-143018`, one completed intake step, the missing-information step blocked with the current two reasons, and the other steps waiting. The same real dossier and blocked-step explanation rendered in dark and light mode.
