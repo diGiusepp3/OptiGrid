@@ -40,6 +40,7 @@ import type {
   PlanningRun,
 } from '../types';
 import { CustomerJourneyTimeline } from './CustomerJourneyTimeline';
+import { PhotoAnnotationEditor } from './PhotoAnnotationEditor';
 
 type DossierTab = 'overzicht' | 'klantreis' | 'bonnen' | 'toestellen' | 'documenten' | 'planning' | 'ai-analyse' | 'historiek';
 
@@ -87,10 +88,12 @@ export const JobsView: React.FC<JobsViewProps> = ({
   const [newTeamSize, setNewTeamSize] = useState<string>('');
   const [newPrefs, setNewPrefs] = useState('');
   const [newSelectedDeviceId, setNewSelectedDeviceId] = useState('');
+  const [newDeviceType, setNewDeviceType] = useState('');
   const [newPriority, setNewPriority] = useState<'normaal' | 'hoog' | 'dringend'>('normaal');
   const [newAdvisor, setNewAdvisor] = useState('');
   const [signedOfferFile, setSignedOfferFile] = useState<File | null>(null);
   const [offerPhotoFiles, setOfferPhotoFiles] = useState<File[]>([]);
+  const [annotationFileIndex, setAnnotationFileIndex] = useState<number | null>(null);
   const [savingNew, setSavingNew] = useState(false);
 
   // Dossier State
@@ -181,6 +184,8 @@ export const JobsView: React.FC<JobsViewProps> = ({
       if (!newAddress.trim()) missing.push('installatieadres');
       if (!newPostal.trim()) missing.push('postcode');
       if (!newCity.trim()) missing.push('gemeente');
+      if (!newDeviceType.trim()) missing.push('type toestel/model');
+      if (offerPhotoFiles.length === 0) missing.push('minstens één werffoto');
       if (!signedOfferFile) missing.push('ondertekende offerte');
       if (missing.length) {
         setAnalyzeError(`Vul nog in: ${missing.join(', ')}.`);
@@ -199,7 +204,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
         installation_address: newAddress.trim(),
         postal_code: newPostal.trim(),
         city: newCity.trim(),
-        description: newDesc.trim(),
+        description: [newDesc.trim(), createMode === 'won-offer' && newDeviceType.trim() ? `Type toestel/model: ${newDeviceType.trim()}` : ''].filter(Boolean).join('\n'),
         indoor_unit_count: newIndoorCount ? Number(newIndoorCount) : null,
         outdoor_unit_count: newOutdoorCount ? Number(newOutdoorCount) : null,
         estimated_duration_minutes: newDuration ? Number(newDuration) : null,
@@ -207,8 +212,10 @@ export const JobsView: React.FC<JobsViewProps> = ({
         customer_preferences: newPrefs.trim(),
         priority: newPriority,
         products: chosenDevice
-          ? [{ device_id: chosenDevice.id, name: `${chosenDevice.brand} ${chosenDevice.model}`, quantity: Number(newIndoorCount) || 1, unit_type: chosenDevice.unit_type }]
-          : [],
+          ? [{ device_id: chosenDevice.id, name: [createMode === 'won-offer' ? newDeviceType.trim() : '', `${chosenDevice.brand} ${chosenDevice.model}`].filter(Boolean).join(' · '), quantity: Number(newIndoorCount) || 1, unit_type: chosenDevice.unit_type }]
+          : createMode === 'won-offer' && newDeviceType.trim()
+            ? [{ name: newDeviceType.trim(), quantity: Number(newIndoorCount) || 1 }]
+            : [],
         required_skills: chosenDevice ? chosenDevice.required_skills : [],
         technical_requirements: chosenDevice ? chosenDevice.installation_requirements : [],
       };
@@ -245,6 +252,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
       setNewDuration('');
       setNewTeamSize('');
       setNewPrefs('');
+      setNewDeviceType('');
       setNewAdvisor('');
       setSignedOfferFile(null);
       setOfferPhotoFiles([]);
@@ -1201,8 +1209,19 @@ export const JobsView: React.FC<JobsViewProps> = ({
                   <input required type="file" accept="application/pdf,image/jpeg,image/png,image/webp" onChange={(e) => setSignedOfferFile(e.target.files?.[0] || null)} className="block w-full" />
                 </div>
                 <div>
-                  <label className="block font-semibold mb-1">Offerte- en werffoto’s</label>
-                  <input type="file" multiple accept="image/jpeg,image/png,image/webp" onChange={(e) => setOfferPhotoFiles(Array.from(e.target.files || []))} className="block w-full" />
+                  <label className="block font-semibold mb-1">Werffoto’s (minstens 1) *</label>
+                  <input required={createMode === 'won-offer'} type="file" multiple accept="image/jpeg,image/png,image/webp" onChange={(e) => setOfferPhotoFiles(Array.from(e.target.files || []))} className="block w-full" />
+                  <p className="mt-1 text-slate-500 dark:text-slate-400">Een foto van de plaatsingsruimte of werfsituatie volstaat. Geen foto van het toestel nodig.</p>
+                  {offerPhotoFiles.length > 0 && (
+                    <ul className="mt-2 space-y-1">
+                      {offerPhotoFiles.map((file, index) => (
+                        <li key={`${file.name}-${index}`} className="flex items-center justify-between gap-3 rounded-lg bg-white/70 dark:bg-[#0B1220]/70 px-3 py-2">
+                          <span className="truncate">{file.name}</span>
+                          <button type="button" onClick={() => setAnnotationFileIndex(index)} className="shrink-0 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 font-semibold">Annoteren</button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
                 <div>
                   <label className="block font-semibold mb-1">Adviseur</label>
@@ -1285,8 +1304,20 @@ export const JobsView: React.FC<JobsViewProps> = ({
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2"
                 />
               </div>
+              {createMode === 'won-offer' && (
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold mb-1">Type toestel / model *</label>
+                  <input
+                    required
+                    value={newDeviceType}
+                    onChange={(e) => setNewDeviceType(e.target.value)}
+                    placeholder="bv. lucht-lucht airco, monosplit, multisplit of warmtepomp"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2"
+                  />
+                </div>
+              )}
               <div className="sm:col-span-2">
-                <label className="block font-semibold mb-1">Toestel uit databank (optioneel)</label>
+                <label className="block font-semibold mb-1">Exact toestel uit databank (optioneel)</label>
                 <select
                   value={newSelectedDeviceId}
                   onChange={(e) => setNewSelectedDeviceId(e.target.value)}
@@ -1381,6 +1412,16 @@ export const JobsView: React.FC<JobsViewProps> = ({
             </div>
           </form>
         </div>
+      )}
+      {annotationFileIndex !== null && offerPhotoFiles[annotationFileIndex] && (
+        <PhotoAnnotationEditor
+          file={offerPhotoFiles[annotationFileIndex]}
+          onCancel={() => setAnnotationFileIndex(null)}
+          onSave={(annotatedFile) => {
+            setOfferPhotoFiles((current) => current.map((file, index) => index === annotationFileIndex ? annotatedFile : file));
+            setAnnotationFileIndex(null);
+          }}
+        />
       )}
     </div>
   );

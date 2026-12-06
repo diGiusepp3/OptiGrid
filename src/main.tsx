@@ -5,6 +5,12 @@ const root = createRoot(document.getElementById('root')!);
 const pathname = window.location.pathname;
 const bookingMatch = pathname.match(/^\/boeken\/([^/]+)\/?$/);
 
+if ('serviceWorker' in navigator && import.meta.env.PROD && !/^\/demo(?:\/|$)/.test(pathname) && !bookingMatch) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+  });
+}
+
 if (/^\/demo(?:\/|$)/.test(pathname)) {
   // Keep the presentation bundle separate from operational APIs and views.
   void import('./demo/DemoApp').then(({ DemoApp }) => root.render(<DemoApp />));

@@ -1,0 +1,26 @@
+{
+  "id": "/",
+  "name": "OptiGrid Adviseur",
+  "short_name": "OptiGrid",
+  "description": "Offertes en installatiewerven voorbereiden voor OptiGrid.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#080B14",
+  "background_color": "#080B14",
+  "icons": [
+    {
+      "src": "/assets/optigrid-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/optigrid-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

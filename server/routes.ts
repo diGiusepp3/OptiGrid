@@ -2925,6 +2925,10 @@ apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
     }
   }
   const extractedFields = extractOfferFields(extractedOfferText);
+  const submittedProducts = Array.isArray(b.products) ? b.products as { name?: string }[] : [];
+  const submittedDeviceType = String(b.device_type || submittedProducts.find((product) => String(product.name || '').trim())?.name || extractedFields.product_name || '').trim();
+  if (!photos.length) return res.status(400).json({ error: 'Voeg minstens één werffoto toe. Een foto van het toestel is niet nodig.' });
+  if (!submittedDeviceType) return res.status(400).json({ error: 'Vul het type toestel of model in.' });
   const previous = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, offerHash);
   if (previous) return res.status(200).json({ job: mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(previous.job_id, companyId)), duplicate: true });
 
@@ -2935,8 +2939,8 @@ apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
     await db.transaction(async (tx) => {
       const providedName = String(b.customer_name || '').trim();
       const customerName = !providedName || providedName === 'Nog uit offerte te lezen' ? extractedFields.customer_name || 'Nog uit offerte te lezen' : providedName;
-      const products = Array.isArray(b.products) ? [...b.products] : [];
-      if (!products.length && extractedFields.product_name) products.push({ name: extractedFields.product_name, quantity: 1 });
+      const products = submittedProducts.length ? [...submittedProducts] : [];
+      if (!products.length) products.push({ name: submittedDeviceType, quantity: 1 });
       await tx.prepare(`INSERT INTO jobs (
         id, company_id, reference_code, customer_name, customer_email, customer_phone, installation_address, postal_code, city,
         description, products_json, indoor_unit_count, outdoor_unit_count, technical_requirements_json, required_skills_json,

@@ -31,6 +31,7 @@ import { KnowledgeBasesView, type KnowledgeSection } from './components/Knowledg
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { OptiGridLiveView } from './components/OptiGridLiveView';
 import { PlanningWorkflowView } from './components/PlanningWorkflowView';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SelfLearningView } from './components/SelfLearningView';
 import { Sidebar, type NavRoute } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
@@ -1276,6 +1277,7 @@ export default function App() {
         }}
         onStartPlanning={() => void handleRunPlanning(undefined, false)}
       />
+      <PWAInstallButton />
     </div>
   );
 }
