@@ -472,28 +472,41 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
     SELECT j.*, (SELECT MAX(al.created_at) FROM activity_logs al WHERE al.entity_id = j.id) AS latest_activity_at,
       wa.id AS latest_advice_id, wa.status AS latest_advice_status, wa.summary_text AS latest_advice_summary,
       (SELECT e.reasons_json FROM exceptions e WHERE e.company_id = j.company_id AND e.job_id = j.id AND e.status = 'open' ORDER BY e.created_at DESC LIMIT 1) AS open_exception_reasons_json,
+      COALESCE(photo_counts.photo_count, 0) AS photo_count,
+      COALESCE(question_counts.open_question_count, 0) AS open_question_count,
+      active_auto_link.id AS active_auto_link_id,
+      active_auto_link.expires_at AS active_auto_link_expires_at,
       JSON_UNQUOTE(JSON_EXTRACT(wa.advice_json, '$.approved_teams[0].team_id')) AS proposed_team_id, t.name AS proposed_team_name
     FROM jobs j
     LEFT JOIN workflow_advice wa ON wa.id = (SELECT wa2.id FROM workflow_advice wa2 WHERE wa2.company_id = j.company_id AND wa2.job_id = j.id ORDER BY wa2.version DESC LIMIT 1)
     LEFT JOIN teams t ON t.company_id = j.company_id AND t.id = JSON_UNQUOTE(JSON_EXTRACT(wa.advice_json, '$.approved_teams[0].team_id'))
+    LEFT JOIN (SELECT company_id, job_id, COUNT(*) AS photo_count FROM job_photos GROUP BY company_id, job_id) photo_counts
+      ON photo_counts.company_id = j.company_id AND photo_counts.job_id = j.id
+    LEFT JOIN (SELECT company_id, job_id, COUNT(*) AS open_question_count FROM ai_questions WHERE status = 'open' GROUP BY company_id, job_id) question_counts
+      ON question_counts.company_id = j.company_id AND question_counts.job_id = j.id
+    LEFT JOIN booking_links active_auto_link ON active_auto_link.id = (
+      SELECT bl2.id FROM booking_links bl2
+      WHERE bl2.company_id = j.company_id AND bl2.job_id = j.id AND bl2.created_by = ?
+        AND bl2.revoked_at IS NULL AND bl2.used_at IS NULL
+      ORDER BY bl2.created_at DESC LIMIT 1
+    )
     WHERE j.company_id = ? AND j.archived = 0 ORDER BY j.updated_at DESC
-  `).all(companyId) as any[];
+  `).all(AUTO_BOOKING_LINK_ACTOR, companyId) as any[];
   const jobs = [];
   for (const row of rows) {
     if (!WORKFLOW_STATES.includes(row.workflow_status)) row.workflow_status = 'nieuw_binnengekomen';
-    const photos = await db.prepare(`SELECT COUNT(*) AS c FROM job_photos WHERE company_id = ? AND job_id = ?`).get<any>(companyId, row.id);
-    const questions = await db.prepare(`SELECT COUNT(*) AS c FROM ai_questions WHERE company_id = ? AND job_id = ? AND status = 'open'`).get<any>(companyId, row.id);
-    const activeAutoLink = await db.prepare(`SELECT id, expires_at FROM booking_links WHERE company_id = ? AND job_id = ? AND created_by = ? AND revoked_at IS NULL AND used_at IS NULL ORDER BY created_at DESC LIMIT 1`)
-      .get<any>(companyId, row.id, AUTO_BOOKING_LINK_ACTOR);
+    const activeAutoLink = row.active_auto_link_id
+      ? { id: row.active_auto_link_id, expires_at: row.active_auto_link_expires_at }
+      : null;
     const tokenSecret = process.env.SESSION_SECRET || '';
     const baseOrigin = String(process.env.PUBLIC_APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
     const bookingUrl = activeAutoLink && !isBookingLinkExpired(activeAutoLink.expires_at) && tokenSecret.length >= 32
       ? `${baseOrigin}/boeken/${deriveBookingToken(activeAutoLink.id, tokenSecret)}`
       : null;
     const missing: string[] = [];
-    if (!Number(photos?.c)) missing.push('Werffoto ontbreekt');
+    if (!Number(row.photo_count)) missing.push('Werffoto ontbreekt');
     if (!row.installation_address && !row.city) missing.push('Installatielocatie ontbreekt');
-    if (Number(questions?.c)) missing.push(`${questions.c} open technische vraag/vragen`);
+    if (Number(row.open_question_count)) missing.push(`${row.open_question_count} open technische vraag/vragen`);
     missing.push(...safeJsonParse<string[]>(row.open_exception_reasons_json, []));
     jobs.push({
       id: row.id, company_id: row.company_id, reference_code: row.reference_code, customer_name: row.customer_name,
@@ -501,7 +514,7 @@ apiRouter.get('/workflow/jobs', async (req: Request, res: Response) => {
       indoor_unit_count: row.indoor_unit_count, estimated_duration_minutes: row.estimated_duration_minutes,
       workflow_status: row.workflow_status, workflow_version: Number(row.workflow_version || 1),
       latest_advice_id: row.latest_advice_id || null, latest_advice_status: row.latest_advice_status || null,
-      booking_url: bookingUrl, booking_link_expires_at: bookingUrl ? activeAutoLink.expires_at : null,
+      booking_url: bookingUrl, booking_link_expires_at: bookingUrl && activeAutoLink ? activeAutoLink.expires_at : null,
       proposed_team_name: row.proposed_team_name || null, missing_information: [...new Set(missing)],
       next_action: row.planning_status === 'wacht_op_info'
         ? 'Beantwoord de open technische vraag'
