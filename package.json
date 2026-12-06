@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test server/db.test.ts server/pdf-text.test.ts server/offer-extract.test.ts server/technician-color.test.ts server/photo-question-cache.test.ts server/auth.test.ts server/scheduler.test.ts server/workflow-security.test.ts server/whatsapp.test.ts server/whatsapp-answer.test.ts server/whatsapp-reservation.test.ts server/whatsapp-routing.test.ts server/planning-blocks.test.ts server/ai-provider-manager.test.ts server/routing.test.ts src/lib/workspace-lock.test.ts"
+    "test": "node --import tsx --test server/db.test.ts server/pdf-text.test.ts server/offer-extract.test.ts server/blox-offer-store.test.ts server/technician-color.test.ts server/photo-question-cache.test.ts server/auth.test.ts server/scheduler.test.ts server/workflow-security.test.ts server/whatsapp.test.ts server/whatsapp-answer.test.ts server/whatsapp-reservation.test.ts server/whatsapp-routing.test.ts server/planning-blocks.test.ts server/ai-provider-manager.test.ts server/routing.test.ts src/lib/workspace-lock.test.ts"
   },
   "dependencies": {
     "@openai/codex": "^0.172.0",

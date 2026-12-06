@@ -116,6 +116,7 @@ function validateFile(key, bytes, offerId) {
   )) throw httpError(400, 'Niet gewonnen airco-offerte');
 }
 
+/** @param {{ root?: string, token?: string, maxBytes?: number }} [options] */
 export function createBloxImport({ root, token, maxBytes = 32 * 1024 * 1024 } = {}) {
   if (!root || !path.isAbsolute(root) || typeof token !== 'string' || token.length < 32) {
     throw new Error('Configureer een absoluut privépad en token van minstens 32 tekens');

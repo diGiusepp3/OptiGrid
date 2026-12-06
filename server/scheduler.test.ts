@@ -1,6 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DeterministicConstraintScheduler, type SchedulingInput } from './scheduler.ts';
+import { DeterministicConstraintScheduler, evaluateTechnicianServiceRegion, type SchedulingInput } from './scheduler.ts';
 
 const weekdays = {
   zo: { enabled: false, start: '08:00', end: '12:00' },
@@ -588,4 +588,11 @@ test('applies stored WhatsApp customer weekday and time preferences to real slot
   const availabilityEvent = result.run.events.find((event) => event.step_id === 'beschikbaarheid_controleren');
   assert.match(availabilityEvent?.message || '', /Klantvoorkeur toegepast: voorkeursdagen vr/);
   assert.match(availabilityEvent?.message || '', /12:30/);
+});
+
+test('checks explicit Belgian service regions and fails closed on unknown region restrictions', () => {
+  assert.equal(evaluateTechnicianServiceRegion("Regio's: Oost-Vlaanderen", '9690', 'Kluisbergen').allowed, true);
+  assert.equal(evaluateTechnicianServiceRegion("Regio's: Antwerpen", '9690', 'Kluisbergen').allowed, false);
+  assert.equal(evaluateTechnicianServiceRegion("Regio's: Zone West", '9690', 'Kluisbergen').allowed, null);
+  assert.equal(evaluateTechnicianServiceRegion('Geen regiobeperking', '9690', 'Kluisbergen').applicable, false);
 });

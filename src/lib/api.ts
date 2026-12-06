@@ -288,6 +288,10 @@ export const api = {
     signed_offer: { filename: string; mime_type: string; data_url: string; extracted_text?: string };
     photos: { filename: string; mime_type: string; data_url: string }[];
   }) => req<{ job: Job; duplicate: boolean }>('/api/jobs/won-offer', { method: 'POST', body: JSON.stringify(body) }),
+  importBloxOffers: (company_id: string, limit = 1) =>
+    req<{ imported: number; selected: number; results: Array<{ offer_id: string; status: string; job_id?: string; reference_code?: string; missing?: string[] }> }>(
+      '/api/blox-offers/import', { method: 'POST', body: JSON.stringify({ company_id, limit }) }
+    ),
   updateJob: (id: string, body: Partial<Job>) =>
     req<Job>(`/api/jobs/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   getJobDetails: (id: string) =>

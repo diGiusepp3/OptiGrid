@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { access } from 'node:fs/promises';
 import express, { type Request, type Response } from 'express';
 import * as XLSX from 'xlsx';
 import type {
@@ -35,6 +36,7 @@ import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWork
 import { isWhatsAppSlotExpired, whatsappSlotExpiresAt, WHATSAPP_PRECONSENT_APPOINTMENT_STATUS, WHATSAPP_PRECONSENT_JOB_STATUS } from './whatsapp-reservation.ts';
 import { isWhatsAppCustomerAnswerComplete } from './whatsapp-answer.ts';
 import { extractOfferFields } from './offer-extract.ts';
+import { dataUrl as bloxDataUrl, detectImageMime, findBloxScalar, findBloxStringList, listCompleteBloxOffers, readCompleteBloxOffer } from './blox-offer-store.ts';
 import { approvedTeamMatches, canTransitionWorkflow, deriveBookingToken, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired, isValidWorkflowState, workflowStates } from './workflow-security.ts';
 
 export const apiRouter = express.Router();
@@ -2989,6 +2991,166 @@ apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
   res.status(201).json({ job: mapJob(await db.prepare(`SELECT * FROM jobs WHERE id = ? AND company_id = ?`).get(jobId, companyId)), duplicate: false });
 });
 
+apiRouter.get('/blox-offers', async (req: Request, res: Response) => {
+  const root = process.env.BLOX_IMPORT_DIR || (process.env.NODE_ENV === 'production' ? '/var/lib/optigrid/blox-offers' : '');
+  if (!root) return res.status(503).json({ error: 'De centrale BLOX-opslag is niet geconfigureerd.', code: 'BLOX_STORAGE_UNAVAILABLE' });
+  try { await access(root); } catch { return res.status(503).json({ error: 'De centrale BLOX-opslag is niet bereikbaar.', code: 'BLOX_STORAGE_UNAVAILABLE' }); }
+  const companyId = String(req.query.companyId || '');
+  const company = await db.prepare(`SELECT name FROM companies WHERE id = ?`).get<any>(companyId);
+  if (!company || !/favorcool/i.test(String(company.name || ''))) return res.status(403).json({ error: 'BLOX-offertes zijn alleen beschikbaar in de FavorCool-omgeving.' });
+  const packages = await listCompleteBloxOffers(root);
+  const results = [];
+  for (const item of packages) {
+    const imported = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, item.sourceHash);
+    results.push({ offer_id: item.offerId, imported: Boolean(imported), job_id: imported?.job_id || null });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ protocol: 'optigrid-blox-import-v1', count: results.length, offers: results });
+});
+
+apiRouter.post('/blox-offers/import', async (req: Request, res: Response) => {
+  const root = process.env.BLOX_IMPORT_DIR || (process.env.NODE_ENV === 'production' ? '/var/lib/optigrid/blox-offers' : '');
+  if (!root) return res.status(503).json({ error: 'De centrale BLOX-opslag is niet geconfigureerd.', code: 'BLOX_STORAGE_UNAVAILABLE' });
+  try { await access(root); } catch { return res.status(503).json({ error: 'De centrale BLOX-opslag is niet bereikbaar.', code: 'BLOX_STORAGE_UNAVAILABLE' }); }
+  const companyId = String(req.body?.company_id || '');
+  const company = await db.prepare(`SELECT name FROM companies WHERE id = ?`).get<any>(companyId);
+  if (!company || !/favorcool/i.test(String(company.name || ''))) return res.status(403).json({ error: 'BLOX-offertes zijn alleen beschikbaar in de FavorCool-omgeving.' });
+  const requestedIds = Array.isArray(req.body?.offer_ids)
+    ? new Set(req.body.offer_ids.map((value: unknown) => String(value)).filter((value: string) => /^[1-9]\d{0,14}$/.test(value)))
+    : null;
+  const limit = Math.max(1, Math.min(5, Math.floor(Number(req.body?.limit) || 1)));
+  const packages = await listCompleteBloxOffers(root);
+  const selected = (requestedIds ? packages.filter((item) => requestedIds.has(item.offerId)) : packages).slice(0, limit);
+  const results: Array<{ offer_id: string; status: string; job_id?: string; reference_code?: string; missing?: string[] }> = [];
+  for (const item of selected) {
+    const source = await readCompleteBloxOffer(root, item.offerId, item.storageHash);
+    if (!source) {
+      results.push({ offer_id: item.offerId, status: 'overgeslagen_onvolledig_of_gewijzigd' });
+      continue;
+    }
+    const duplicate = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, source.sourceHash);
+    if (duplicate) {
+      const existing = await db.prepare(`SELECT reference_code FROM jobs WHERE company_id = ? AND id = ?`).get<any>(companyId, duplicate.job_id);
+      results.push({ offer_id: item.offerId, status: 'bestond_al', job_id: duplicate.job_id, reference_code: existing?.reference_code });
+      continue;
+    }
+
+    const offer = source.offer;
+    const technical = source.technical;
+    const reference = `BLOX-${source.offerId}`;
+    const offerJson = JSON.stringify(source.offer, null, 2);
+    const technicalJson = JSON.stringify(source.technical, null, 2);
+    const manifestJson = JSON.stringify(source.attachmentManifest, null, 2);
+    const pdfUrl = bloxDataUrl(source.pdf, 'application/pdf');
+    const pdfHash = crypto.createHash('sha256').update(pdfUrl).digest('hex');
+    let pdfText = '';
+    try { pdfText = await (await import('./pdf-text.ts')).extractPdfTextFromDataUrl(pdfUrl); }
+    catch { /* The PDF remains attached; absent text is shown as an analysis limitation. */ }
+    const extractedFields = extractOfferFields(pdfText);
+    const customerName = findBloxScalar(offer, [/^(customername|clientname|contactname|name)$/i], /customer|client|contact|klant/i)
+      || findBloxScalar(offer, [/^(customername|clientname|contactname)$/i]);
+    const resolvedCustomerName = customerName || extractedFields.customer_name || '';
+    const customerEmail = findBloxScalar(offer, [/^(email|emailaddress|mail)$/i], /customer|client|contact|klant/i) || extractedFields.customer_email || '';
+    const customerPhone = findBloxScalar(offer, [/^(phone|phonenumber|mobile|mobilenumber|gsm|telephone)$/i], /customer|client|contact|klant/i) || extractedFields.customer_phone || '';
+    const street = findBloxScalar(offer, [/^(installationaddress|deliveryaddress|siteaddress|werfadres|streetaddress)$/i])
+      || findBloxScalar(offer, [/^(street|streetname|addressline|address)$/i], /installation|delivery|site|werf/i)
+      || extractedFields.installation_address || '';
+    const postalCode = findBloxScalar(offer, [/^(postalcode|zipcode|zip|postcode)$/i], /installation|delivery|site|werf|address/i)
+      || findBloxScalar(offer, [/^(postalcode|zipcode|postcode)$/i]) || extractedFields.postal_code || '';
+    const city = findBloxScalar(offer, [/^(city|town|municipality|gemeente)$/i], /installation|delivery|site|werf|address/i)
+      || findBloxScalar(offer, [/^(city|town|municipality|gemeente)$/i]) || extractedFields.city || '';
+    const deviceType = findBloxScalar(technical, [/^(productname|devicename|modelname|equipmenttype|appliancetype|toesteltype|model)$/i])
+      || findBloxScalar(offer, [/^(productname|devicename|modelname|equipmenttype|toesteltype|model)$/i]) || extractedFields.product_name || '';
+    const indoorRaw = findBloxScalar(technical, [/^(indoorunitcount|numberofindoorunits|binnenunits|aantalbinnenunits)$/i])
+      || findBloxScalar(offer, [/^(indoorunitcount|numberofindoorunits|binnenunits|aantalbinnenunits)$/i]) || String(extractedFields.indoor_unit_count || '');
+    const outdoorRaw = findBloxScalar(technical, [/^(outdoorunitcount|numberofoutdoorunits|buitenunits|aantalbuitenunits)$/i])
+      || findBloxScalar(offer, [/^(outdoorunitcount|numberofoutdoorunits|buitenunits|aantalbuitenunits)$/i]);
+    const indoorUnits = indoorRaw && /^\d{1,2}$/.test(indoorRaw) ? Number(indoorRaw) : null;
+    const outdoorUnits = outdoorRaw && /^\d{1,2}$/.test(outdoorRaw) ? Number(outdoorRaw) : null;
+    const requiredSkills = findBloxStringList(technical, [/^(requiredskills|competencies|certifications|vereistecompetenties)$/i]);
+    const technicalRequirements = findBloxStringList(technical, [/^(technicalrequirements|installationrequirements|technischevereisten)$/i]);
+    const requiredResources = findBloxStringList(technical, [/^(requiredresources|requiredmaterials|materialrequirements|benodigdematerialen)$/i]);
+    const missing = [
+      !resolvedCustomerName ? 'Klantnaam' : '', !street ? 'Installatieadres' : '', !postalCode ? 'Postcode' : '', !city ? 'Gemeente' : '',
+      !deviceType ? 'Type toestel/model' : '', indoorUnits === null ? 'Aantal binnenunits' : '', source.attachments.length === 0 ? 'Werffoto' : '',
+      !customerEmail && !customerPhone ? 'Telefoonnummer of e-mailadres' : '',
+    ].filter(Boolean);
+    const timestamp = nowIso();
+    const jobId = uid('job');
+    const explicitDurationRaw = findBloxScalar(technical, [/^(durationminutes|installationdurationminutes|estimateddurationminutes)$/i]);
+    const explicitDuration = explicitDurationRaw && /^\d{1,5}$/.test(explicitDurationRaw) ? Number(explicitDurationRaw) : null;
+    const products = deviceType ? [{ name: deviceType, ...(indoorUnits !== null ? { quantity: indoorUnits } : {}) }] : [];
+    const nextPlanningStatus = missing.length ? 'wacht_op_info' : 'ongepland';
+
+    try {
+      await db.transaction(async (tx) => {
+        await tx.prepare(`INSERT INTO jobs (
+          id, company_id, reference_code, customer_name, customer_email, customer_phone, installation_address, postal_code, city,
+          description, products_json, indoor_unit_count, outdoor_unit_count, technical_requirements_json, required_skills_json,
+          required_resources_json, estimated_duration_minutes, suggested_team_size, customer_preferences, advisor_name,
+          planning_status, workflow_status, workflow_version, ai_analysis_json, ai_analysis_validated, priority, source, archived, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'BLOX Offer Exporter', ?, ?, 1, NULL, 0, 'normaal', 'won_offer', 0, ?, ?)`)
+          .run(jobId, companyId, reference, resolvedCustomerName || 'Ontbreekt in BLOX-offerte', customerEmail, customerPhone, street, postalCode, city,
+            `BLOX-offerte ${source.offerId}${missing.length ? ` · Ontbrekende gegevens: ${missing.join(', ')}` : ''}`,
+            JSON.stringify(products), indoorUnits, outdoorUnits, JSON.stringify(technicalRequirements), JSON.stringify(requiredSkills), JSON.stringify(requiredResources), explicitDuration,
+            `BLOX offerte-ID: ${source.offerId}${source.adjusted ? '\nWerffoto met aantekeningen beschikbaar.' : ''}`,
+            nextPlanningStatus, missing.length ? 'in_voorbereiding' : 'nieuw_binnengekomen', timestamp, timestamp);
+
+        const documentRows = [
+          { type: 'offerte', filename: `BLOX-${source.offerId}.pdf`, hash: pdfHash, mime: 'application/pdf', data: pdfUrl, text: pdfText, extracted: JSON.stringify(extractedFields) },
+          { type: 'blox_offerte_json', filename: `BLOX-${source.offerId}-offerte.json`, hash: crypto.createHash('sha256').update(offerJson).digest('hex'), mime: 'application/json', data: '', text: offerJson, extracted: offerJson },
+          { type: 'technische_data', filename: `BLOX-${source.offerId}-technisch.json`, hash: crypto.createHash('sha256').update(technicalJson).digest('hex'), mime: 'application/json', data: '', text: technicalJson, extracted: technicalJson },
+          { type: 'blox_bijlagen', filename: `BLOX-${source.offerId}-bijlagen.json`, hash: crypto.createHash('sha256').update(manifestJson).digest('hex'), mime: 'application/json', data: '', text: manifestJson, extracted: manifestJson },
+        ];
+        for (const document of documentRows) {
+          await tx.prepare(`INSERT INTO job_documents (id, company_id, job_id, filename, doc_type, file_hash, mime_type, file_data_url, content_text, extracted_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(uid('doc'), companyId, jobId, document.filename, document.type, document.hash, document.mime, document.data, document.text, document.extracted, timestamp);
+        }
+        for (const attachment of source.attachments) {
+          for (const version of (attachment.adjusted ? ['origineel', 'aangepast'] : ['origineel'])) {
+            const bytes = version === 'aangepast' ? attachment.adjusted! : attachment.original;
+            const data = bloxDataUrl(bytes, detectImageMime(bytes) || attachment.mimeType);
+            const hash = crypto.createHash('sha256').update(data).digest('hex');
+            await tx.prepare(`INSERT IGNORE INTO job_photos (id, company_id, job_id, filename, mime_type, file_hash, data_url, analysis_json, analysis_source, validated, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?)`)
+              .run(uid('pho'), companyId, jobId, `BLOX-${attachment.id}-${version}-${attachment.filename}`, attachment.mimeType, hash, data, timestamp);
+          }
+        }
+        if (indoorUnits === null) {
+          await tx.prepare(`INSERT INTO ai_questions (id, company_id, job_id, question, reason, suggested_answer, answer, scope, target_ref, status, photo_ids_json, created_at, answered_at)
+            VALUES (?, ?, ?, ?, ?, '', '', 'opdracht', ?, 'open', '[]', ?, NULL)`)
+            .run(uid('aiq'), companyId, jobId, `Bevestig het aantal binnenunits van BLOX-offerte ${source.offerId}.`,
+              'Dit veld ontbrak in de gevalideerde bronbestanden; OptiGrid heeft het niet aangevuld of afgeleid.', jobId, timestamp);
+        }
+        if (missing.length) {
+          await tx.prepare(`INSERT INTO exceptions (id, company_id, job_id, title, reasons_json, severity, status, resolution_notes, created_at, resolved_at)
+            VALUES (?, ?, ?, ?, ?, 'hoog', 'open', '', ?, NULL)`)
+            .run(uid('exc'), companyId, jobId, `BLOX-offerte ${source.offerId}: ontbrekende brongegevens`, JSON.stringify(missing), timestamp);
+        }
+        await saveWorkflowEvent(companyId, jobId, 'won_offer_received', missing.length ? 'geblokkeerd' : 'voltooid',
+          missing.length ? `BLOX-offerte volledig ontvangen. Planning wacht op ontbrekende brongegevens: ${missing.join(', ')}.` : 'Gevalideerde BLOX-offerte, technische gegevens, PDF en werffoto’s aan het OptiGrid-dossier gekoppeld.',
+          { blox_offer_id: source.offerId, technical_data_attached: true, pdf_attached: true, photo_count: source.attachments.length, adjusted_photo_count: source.attachments.filter((entry) => entry.adjusted).length, missing_fields: missing }, null, tx);
+        await tx.prepare(`INSERT INTO won_offer_intake_keys (company_id, offer_hash, job_id, created_at) VALUES (?, ?, ?, ?)`)
+          .run(companyId, source.sourceHash, jobId, timestamp);
+      });
+    } catch (error: any) {
+      if (error?.code === 'ER_DUP_ENTRY' || error?.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || error?.code === 'SQLITE_CONSTRAINT') {
+        const raced = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, source.sourceHash);
+        if (raced) {
+          results.push({ offer_id: source.offerId, status: 'bestond_al', job_id: raced.job_id, reference_code: reference });
+          continue;
+        }
+      }
+      throw error;
+    }
+    await logActivity(companyId, req.authUser?.displayName || 'BLOX-import', 'BLOX-offerte ontvangen', 'job', jobId,
+      `${reference} · ${resolvedCustomerName || 'Klantnaam ontbreekt'}`, 'won_offer');
+    results.push({ offer_id: source.offerId, status: missing.length ? 'geïmporteerd_wacht_op_info' : 'geïmporteerd', job_id: jobId, reference_code: reference, missing });
+  }
+  res.status(200).json({ imported: results.filter((item) => item.status.startsWith('geïmporteerd')).length, selected: selected.length, results });
+});
+
 apiRouter.put('/jobs/:id', async (req: Request, res: Response) => {
   const b = req.body || {};
   const ex = await db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(req.params.id) as any;
@@ -3526,6 +3688,23 @@ const plannerRunHandler = async (req: Request, res: Response) => {
 
   if (jobsToPlan.length === 0) {
     return res.status(400).json({ error: 'Geen ongeplande opdrachten gevonden om te verwerken.' });
+  }
+  if (jobsToPlan[0].source === 'won_offer' && /^BLOX-\d+$/.test(jobsToPlan[0].reference_code)) {
+    const bloxJob = jobsToPlan[0];
+    const photoCount = await db.prepare(`SELECT COUNT(*) AS count FROM job_photos WHERE company_id = ? AND job_id = ?`).get<any>(company_id, bloxJob.id);
+    const missingSourceData = [
+      !bloxJob.customer_name || bloxJob.customer_name === 'Ontbreekt in BLOX-offerte' ? 'klantnaam' : '',
+      !bloxJob.installation_address ? 'installatieadres' : '', !bloxJob.postal_code ? 'postcode' : '', !bloxJob.city ? 'gemeente' : '',
+      !bloxJob.products.length ? 'toesteltype/model' : '', bloxJob.indoor_unit_count === null ? 'aantal binnenunits' : '',
+      Number(photoCount?.count || 0) === 0 ? 'werffoto' : '',
+      !bloxJob.customer_email && !bloxJob.customer_phone ? 'telefoonnummer of e-mailadres' : '',
+    ].filter(Boolean);
+    if (missingSourceData.length) {
+      return res.status(409).json({
+        error: `BLOX-offerte ${bloxJob.reference_code} kan nog niet worden gepland. Vul eerst de ontbrekende brongegevens aan: ${missingSourceData.join(', ')}.`,
+        code: 'BLOX_SOURCE_DATA_INCOMPLETE', missing: missingSourceData,
+      });
+    }
   }
   await db.prepare(`UPDATE planner_company_locks SET active_job_id = ? WHERE company_id = ? AND lock_token = ?`).run(jobsToPlan[0].id, lockCompanyId, persistentRunLockToken);
   if (jobsToPlan[0].source === 'won_offer') {

@@ -108,6 +108,46 @@ function estimateBelgianTravelMinutes(fromPostal: string, toPostal: string): { m
   return { minutes: mins, note: `Regioschatting (${p1}xx → ${p2}xx, ~${Math.round(km)} km)` };
 }
 
+const REGION_ALIASES: Array<{ name: string; aliases: string[]; prefixes: number[][] }> = [
+  { name: 'Brussel', aliases: ['brussel', 'bruxelles', 'brussels'], prefixes: [[10, 12]] },
+  { name: 'Waals-Brabant', aliases: ['waalsbrabant', 'brabantwallon'], prefixes: [[13, 14]] },
+  { name: 'Vlaams-Brabant', aliases: ['vlaamsbrabant', 'brabantflamand'], prefixes: [[15, 19], [30, 34]] },
+  { name: 'Antwerpen', aliases: ['antwerpen', 'anvers'], prefixes: [[20, 29]] },
+  { name: 'Limburg', aliases: ['limburg'], prefixes: [[35, 39]] },
+  { name: 'Luik', aliases: ['luik', 'liege'], prefixes: [[40, 49]] },
+  { name: 'Namen', aliases: ['namen', 'namur'], prefixes: [[50, 56]] },
+  { name: 'Henegouwen', aliases: ['henegouwen', 'hainaut'], prefixes: [[60, 65], [70, 79]] },
+  { name: 'Luxemburg', aliases: ['luxemburg', 'luxembourg'], prefixes: [[66, 69]] },
+  { name: 'West-Vlaanderen', aliases: ['westvlaanderen', 'flandreoccidentale'], prefixes: [[80, 89]] },
+  { name: 'Oost-Vlaanderen', aliases: ['oostvlaanderen', 'flandreorientale'], prefixes: [[90, 99]] },
+];
+
+function normalizedRegion(value: string): string {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function evaluateTechnicianServiceRegion(restrictions: string, jobPostalCode: string, jobCity: string): { applicable: boolean; allowed: boolean | null; detail: string } {
+  const regionText = String(restrictions || '').match(/(?:^|[\n|;])\s*(?:regio'?s?|regions?)\s*:\s*([^\n|;]+)/i)?.[1]?.trim();
+  if (!regionText) return { applicable: false, allowed: true, detail: 'Geen expliciete regiobeperking geregistreerd' };
+  const normalizedAllowed = normalizedRegion(regionText);
+  const city = normalizedRegion(jobCity || '');
+  if (city && regionText.split(/[,/]+/).map(normalizedRegion).some((item) => item && (item.includes(city) || city.includes(item)))) {
+    return { applicable: true, allowed: true, detail: `Gemeente ${jobCity} staat expliciet in de regiobeperking` };
+  }
+  const prefix = Number(String(jobPostalCode || '').replace(/\D/g, '').slice(0, 2));
+  if (Number.isFinite(prefix) && prefix > 0) {
+    const jobRegion = REGION_ALIASES.find((region) => region.prefixes.some(([min, max]) => prefix >= min && prefix <= max));
+    if (jobRegion && jobRegion.aliases.some((alias) => normalizedAllowed.includes(alias))) {
+      return { applicable: true, allowed: true, detail: `${jobRegion.name} valt binnen de geregistreerde regio` };
+    }
+    const knownRegionTokens = REGION_ALIASES.filter((region) => region.aliases.some((alias) => normalizedAllowed.includes(alias)));
+    if (knownRegionTokens.length > 0) {
+      return { applicable: true, allowed: false, detail: `${jobRegion?.name || 'Regio onbekend'} valt buiten: ${knownRegionTokens.map((region) => region.name).join(', ')}` };
+    }
+  }
+  return { applicable: true, allowed: null, detail: `Regiorestrictie “${regionText}” kan niet veilig aan postcode ${jobPostalCode || 'onbekend'} worden getoetst` };
+}
+
 function getDayKey(date: Date): keyof WorkingHoursMap {
   const keys: (keyof WorkingHoursMap)[] = ['zo', 'ma', 'di', 'wo', 'do', 'vr', 'za'];
   return keys[date.getDay()];
@@ -616,6 +656,13 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       const whName = wh ? wh.name : 'Magazijn onbekend';
       const checks: CandidateConstraintCheck[] = [];
       const rejections: string[] = [];
+
+      const region = evaluateTechnicianServiceRegion(tech.operational_restrictions, job.postal_code, job.city);
+      if (region.applicable) {
+        const passed = region.allowed === true;
+        checks.push({ rule: 'Servicegebied', passed: region.allowed, detail: region.detail });
+        if (!passed) rejections.push(region.allowed === false ? `Buiten toegestaan servicegebied (${region.detail})` : `Servicegebied moet eerst worden gevalideerd (${region.detail})`);
+      }
 
       // Skill check
       const missingSkills = requiredSkills.filter(

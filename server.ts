@@ -41,9 +41,10 @@ async function startServer() {
   const httpServer = http.createServer(app);
   const PORT = Number(process.env.PORT) || 3000;
 
-  if (process.env.BLOX_IMPORT_TOKEN && process.env.BLOX_IMPORT_DIR) {
+  const bloxImportDir = process.env.BLOX_IMPORT_DIR || (process.env.NODE_ENV === 'production' ? '/var/lib/optigrid/blox-offers' : '');
+  if (process.env.BLOX_IMPORT_TOKEN && bloxImportDir) {
     app.use('/api/blox-import/v1', createBloxImport({
-      root: process.env.BLOX_IMPORT_DIR,
+      root: bloxImportDir,
       token: process.env.BLOX_IMPORT_TOKEN,
     }));
   } else if (process.env.BLOX_IMPORT_TOKEN || process.env.BLOX_IMPORT_DIR) {
