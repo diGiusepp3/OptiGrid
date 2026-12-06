@@ -1,0 +1,47 @@
+# OptiGrid AI Planner — operationeel controlecentrum
+
+## Doel
+
+De centrale AI Planner brengt de bestaande OptiGrid Live-workflow, opdrachtenwachtrij, technische context en kalender in één werkplek samen. Het workflowcanvas gebruikt de bestaande React Flow-integratie; OptiGrid blijft de enige uitvoerings- en planningsengine. Dit document beschrijft de implementatie in deze releasebranch en is geen claim dat de productieomgeving al is bijgewerkt.
+
+## Schermindeling
+
+| Schermen | Vensters |
+| --- | --- |
+| 1 | `/optigrid-live`: compacte opdrachtenwachtrij, centrale workflow en contextpaneel. |
+| 2 | `/optigrid-live/planner` plus `/optigrid-live/week`: planner links en bestaande weekkalender rechts. |
+| 3 | `/optigrid-live/queue`, `/optigrid-live/planner` en `/optigrid-live/week`: Kanban links, planner midden en weekkalender rechts. |
+
+De vensters blijven op dezelfde oorsprong en synchroniseren opdrachtselectie via `BroadcastChannel`, met een `storage`-fallback. De bestaande sessie- en bedrijfsbeveiliging blijft gelden. Browserinstellingen kunnen meerdere vensters blokkeren; de planner meldt dit en biedt een knop om ze te openen.
+
+## Werkelijke gegevens en status
+
+- De productieplanner vraagt opdrachten, planningruns, afspraken, foto's, vragen, kandidaten en gebeurtenissen op via de bestaande tenant-beveiligde OptiGrid API.
+- De compacte wachtrij telt de opdrachten die de API voor het geselecteerde bedrijf teruggeeft. De API retourneert de volledige niet-gearchiveerde opdrachtenlijst; de UI heeft daarom geen vaste limiet van 50 of 60 rijen.
+- Statusaantallen zijn afgeleid van `planning_status`; de actieve opdracht wordt alleen getoond wanneer een echte run de status `bezig` heeft.
+- De Live-weergave ververst opdrachten en afspraken elke 15 seconden en planningruns elke 2,5 seconden. De context voor een opdracht gebruikt bestaande dossier-, vraag-, foto-, kandidaat-, agenda- en eventroutes.
+- De backend voert planning synchroon uit en bewaart de run en events. De browser toont een momentopname/pollingweergave en replay van opgeslagen events; dit is geen servergestuurde eventstream.
+- Workflowstappen zonder opgeslagen run/event zijn alleen de vaste processtructuur van de UI. Zij zijn geen bewijs dat een agent de stap al heeft uitgevoerd. Onbekende technische gegevens of beschikbaarheid mogen niet als positief resultaat worden geïnterpreteerd.
+- De Preview-modus gebruikt uitsluitend expliciet gemarkeerde, geïsoleerde voorbeeldgegevens. Productiedata wordt standaard via de echte API geladen.
+- WhatsApp wordt alleen via de bestaande beveiligde communicatieflow gebruikt. Deze Planner-weergave verstuurt geen automatisch bericht tijdens het openen of inspecteren van een opdracht.
+
+## BLOX-dossiers
+
+De bestaande geauthenticeerde BLOX-importer accepteert complete, gevalideerde gewonnen airco-offertes, koppelt brongegevens, technische gegevens, PDF en vereiste werffoto's, en voorkomt dubbele opdrachten op basis van offerte-ID. Een geïmporteerd dossier met ontbrekende bronvelden blijft zichtbaar en kan niet worden ingepland totdat die velden zijn aangevuld. De 500-regelige offerte-export in Downloads is geen gevalideerde opdrachtimport en mag niet rechtstreeks als opdrachtenregister worden ingeladen.
+
+## Techniekers en materiaal
+
+Plannerresultaten komen van de bestaande serverplanner en tenantgegevens. Een lokaal CSV- of XLSX-bestand in Downloads is niet automatisch onderdeel van de productiegegevens. Techniekers moeten via het bestaande Importcentrum worden gevalideerd en toegewezen aan het juiste bedrijf, team, competenties, regio's, magazijn en beschikbaarheid voordat ze als echt planbaar mogen gelden.
+
+Magazijnbeschikbaarheid is in het huidige schema een lijst met materiaalnamen/codes (`available_materials`), zonder kwantitatieve aantallen of automatische voorraadvermindering. Een Excel-stockbestand kan daarom niet veilig als kwantitatieve voorraad worden voorgesteld zonder een schema- en importuitbreiding. De planner toont de werkelijke ingevoerde lijst, maar bewijst daarmee geen fysieke hoeveelheid.
+
+## n8n-achtige interactie, native uitvoering
+
+Het canvas gebruikt React Flow voor verbonden processtappen, poorten, status, zoom en minimap. n8n wordt niet geïnstalleerd of aangeroepen. Toekomstige externe workflows kunnen aansluiten via een gecontroleerde API/webhook-adapter en gestructureerde events, zonder OptiGrid-status, validatie of solver te vervangen.
+
+## Verificatie en beperkingen
+
+- De queue-helper heeft tests voor 60 synthetische opdrachten, statusaantallen, filters, wachttijd en echte actieve-runselectie. Synthetische gegevens bestaan alleen in tests.
+- Typecheck, unit-tests en productiebuild moeten vóór publicatie opnieuw worden uitgevoerd.
+- Een lokaal buildresultaat bewijst geen geldige productieconfiguratie, echte databaseverbinding, serverimport van Downloads, externe WhatsApp-verbinding of daadwerkelijke uitrol.
+- MySQL-concurrency-, migratie-, herstel- en tenantintegratietests vereisen een geïsoleerde testdatabase; gebruik de productie-database hiervoor niet.
