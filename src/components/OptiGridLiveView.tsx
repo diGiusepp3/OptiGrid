@@ -43,6 +43,7 @@ import type {
   Appointment,
   CandidateEvaluation,
   Job,
+  PlanningException,
   PlanningRun,
   Technician,
   Warehouse,
@@ -294,6 +295,8 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const [workflowAdviceRunning, setWorkflowAdviceRunning] = useState(false);
   const [workflowAdviceError, setWorkflowAdviceError] = useState('');
   const [openQuestions, setOpenQuestions] = useState<(AIQuestion & { job_reference?: string; job_customer?: string })[]>([]);
+  const [selectedExceptions, setSelectedExceptions] = useState<PlanningException[]>([]);
+  const [exceptionsLoading, setExceptionsLoading] = useState(false);
   const [questionsLoading, setQuestionsLoading] = useState(false);
   const [questionAnswers, setQuestionAnswers] = useState<Record<string, string>>({});
   const [questionScopes, setQuestionScopes] = useState<Record<string, AIQuestion['scope']>>({});
@@ -324,8 +327,33 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   }, [selectedJobId, previewMode]);
 
   useEffect(() => {
-    setSelectedNodeId(selectedJobId ? 'opdracht_ontvangen' : null);
-  }, [selectedJobId]);
+    if (!selectedJobId || !companyId || previewMode) {
+      setSelectedExceptions([]);
+      setExceptionsLoading(false);
+      return;
+    }
+    let active = true;
+    setSelectedExceptions([]);
+    setExceptionsLoading(true);
+    api.getExceptions(companyId, selectedJobId)
+      .then((items) => {
+        if (active) setSelectedExceptions(items.filter((item) => item.status === 'open'));
+      })
+      .catch(() => {
+        if (active) setSelectedExceptions([]);
+      })
+      .finally(() => {
+        if (active) setExceptionsLoading(false);
+      });
+    return () => { active = false; };
+  }, [companyId, selectedJobId, previewMode]);
+
+  const selectedJobStatus = selectableJobs.find((job) => job.id === selectedJobId)?.planning_status;
+  useEffect(() => {
+    setSelectedNodeId(!selectedJobId ? null : selectedJobStatus === 'wacht_op_info' || selectedJobStatus === 'uitzondering'
+      ? 'ontbrekende_informatie_opvragen'
+      : 'opdracht_ontvangen');
+  }, [selectedJobId, selectedJobStatus]);
 
   useEffect(() => {
     const nodeId = selectedNodeId || '';
@@ -1683,9 +1711,19 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
             {rightTab === 'vragen' && (
               <section className="space-y-2.5" aria-label="Open vragen voor planning">
                 <div><h3 className="text-xs font-bold">Ontbrekende informatie</h3><p className="mt-0.5 text-[10px] text-slate-500">Deze vraag blokkeert alleen dit dossier; de wachtrij gaat verder.</p></div>
+                {exceptionsLoading && <p className="text-[10px] text-slate-500">Dossierblokkades ophalen?</p>}
+                {selectedExceptions.map((exception) => (
+                  <article key={exception.id} className="rounded-xl border border-amber-300/50 bg-amber-50/70 p-3 dark:border-amber-300/20 dark:bg-amber-900/10">
+                    <h4 className="text-[11px] font-semibold">{exception.title}</h4>
+                    <p className="mt-1 text-[10px] text-slate-600 dark:text-slate-300">De planner heeft deze ontbrekende gegevens uit het dossier vastgesteld. Er is nog geen bericht naar de klant verstuurd.</p>
+                    <ul className="mt-2 list-disc space-y-1 pl-4 text-[10px] font-medium text-amber-900 dark:text-amber-100">
+                      {exception.reasons.map((reason, index) => <li key={`${exception.id}-${index}`}>{reason}</li>)}
+                    </ul>
+                  </article>
+                ))}
                 {questionsLoading && openQuestions.length === 0 && <p className="text-[10px] text-slate-500">Open vragen ophalen…</p>}
                 {questionError && <p role="alert" className="rounded-lg bg-rose-50 p-2 text-[10px] text-rose-700 dark:bg-rose-950/30 dark:text-rose-200">{questionError}</p>}
-                {!questionsLoading && openQuestions.length === 0 && !questionError && <p className="rounded-lg border border-slate-200 p-3 text-[10px] text-slate-500 dark:border-white/10">Geen open vragen geregistreerd.</p>}
+                {!questionsLoading && openQuestions.length === 0 && selectedExceptions.length === 0 && !exceptionsLoading && !questionError && <p className="rounded-lg border border-slate-200 p-3 text-[10px] text-slate-500 dark:border-white/10">Geen open vragen of dossierblokkades geregistreerd.</p>}
                 {openQuestions.map((question) => (
                   <article key={question.id} className="rounded-xl border border-amber-300/40 bg-amber-50/60 p-3 dark:border-amber-300/20 dark:bg-amber-900/10">
                     <h4 className="text-[11px] font-semibold">{question.question}</h4>

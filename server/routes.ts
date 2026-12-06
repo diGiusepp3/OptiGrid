@@ -4178,7 +4178,10 @@ apiRouter.delete('/appointments/:id', async (req: Request, res: Response) => {
 // ---------------- EXCEPTIONS ----------------
 apiRouter.get('/exceptions', async (req: Request, res: Response) => {
   const companyId = String(req.query.companyId || '');
-  const rows = await db.prepare(`SELECT e.*, j.reference_code, j.customer_name FROM exceptions e LEFT JOIN jobs j ON e.job_id = j.id WHERE e.company_id = ? ORDER BY e.created_at DESC`).all(companyId) as any[];
+  const jobId = String(req.query.jobId || '');
+  const rows = jobId
+    ? await db.prepare(`SELECT e.*, j.reference_code, j.customer_name FROM exceptions e LEFT JOIN jobs j ON e.job_id = j.id WHERE e.company_id = ? AND e.job_id = ? ORDER BY e.created_at DESC`).all(companyId, jobId) as any[]
+    : await db.prepare(`SELECT e.*, j.reference_code, j.customer_name FROM exceptions e LEFT JOIN jobs j ON e.job_id = j.id WHERE e.company_id = ? ORDER BY e.created_at DESC`).all(companyId) as any[];
   res.json(rows.map((r) => ({ ...r, reasons: safeJsonParse(r.reasons_json, []) })));
 });
 

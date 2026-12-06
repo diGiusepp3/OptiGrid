@@ -409,8 +409,10 @@ export const api = {
     req<{ ok: boolean; knowledge_id: string }>(`/api/ai-questions/${id}/answer`, { method: 'POST', body: JSON.stringify(body) }),
   archiveAIQuestion: (id: string) => req<{ ok: boolean }>(`/api/ai-questions/${id}/archive`, { method: 'POST' }),
 
-  getExceptions: (companyId: string) =>
-    req<(PlanningException & { reference_code?: string; customer_name?: string })[]>(`/api/exceptions?companyId=${encodeURIComponent(companyId)}`),
+  getExceptions: (companyId: string, jobId?: string) =>
+    req<(PlanningException & { reference_code?: string; customer_name?: string })[]>(
+      `/api/exceptions?companyId=${encodeURIComponent(companyId)}${jobId ? `&jobId=${encodeURIComponent(jobId)}` : ''}`
+    ),
   resolveException: (id: string, resolution_notes: string) =>
     req<{ ok: boolean }>(`/api/exceptions/${id}/resolve`, { method: 'POST', body: JSON.stringify({ resolution_notes }) }),
 
