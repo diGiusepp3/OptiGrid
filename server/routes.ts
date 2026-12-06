@@ -36,7 +36,7 @@ import { enqueueWhatsAppInbound, enqueueWhatsAppOutbound, startWhatsAppQueueWork
 import { isWhatsAppSlotExpired, whatsappSlotExpiresAt, WHATSAPP_PRECONSENT_APPOINTMENT_STATUS, WHATSAPP_PRECONSENT_JOB_STATUS } from './whatsapp-reservation.ts';
 import { isWhatsAppCustomerAnswerComplete } from './whatsapp-answer.ts';
 import { extractOfferFields } from './offer-extract.ts';
-import { dataUrl as bloxDataUrl, detectImageMime, findBloxScalar, findBloxStringList, listCompleteBloxOffers, readCompleteBloxOffer } from './blox-offer-store.ts';
+import { dataUrl as bloxDataUrl, detectImageMime, findBloxOfferLocation, findBloxScalar, findBloxStringList, listCompleteBloxOffers, readCompleteBloxOffer } from './blox-offer-store.ts';
 import { approvedTeamMatches, canTransitionWorkflow, deriveBookingToken, hashBookingToken, idempotencyRequestMatches, isBookingLinkExpired, isValidWorkflowState, workflowStates } from './workflow-security.ts';
 
 export const apiRouter = express.Router();
@@ -3028,14 +3028,41 @@ apiRouter.post('/blox-offers/import', async (req: Request, res: Response) => {
       results.push({ offer_id: item.offerId, status: 'overgeslagen_onvolledig_of_gewijzigd' });
       continue;
     }
+    const offer = source.offer;
+    const location = findBloxOfferLocation(offer);
     const duplicate = await db.prepare(`SELECT job_id FROM won_offer_intake_keys WHERE company_id = ? AND offer_hash = ?`).get<any>(companyId, source.sourceHash);
     if (duplicate) {
-      const existing = await db.prepare(`SELECT reference_code FROM jobs WHERE company_id = ? AND id = ?`).get<any>(companyId, duplicate.job_id);
+      const existing = await db.prepare(`SELECT reference_code, installation_address, postal_code, city FROM jobs WHERE company_id = ? AND id = ?`).get<any>(companyId, duplicate.job_id);
+      const updates = {
+        installation_address: existing?.installation_address || location.installationAddress,
+        postal_code: existing?.postal_code || location.postalCode,
+        city: existing?.city || location.city,
+      };
+      const reconciledFields = Object.keys(updates).filter((key) => !existing?.[key] && updates[key as keyof typeof updates]);
+      if (reconciledFields.length) {
+        await db.prepare(`UPDATE jobs SET installation_address = ?, postal_code = ?, city = ?, updated_at = ? WHERE company_id = ? AND id = ?`)
+          .run(updates.installation_address, updates.postal_code, updates.city, nowIso(), companyId, duplicate.job_id);
+        const openException = await db.prepare(`SELECT id, reasons_json FROM exceptions WHERE company_id = ? AND job_id = ? AND status = 'open' AND title LIKE 'BLOX-offerte %: ontbrekende brongegevens' ORDER BY created_at DESC LIMIT 1`)
+          .get<any>(companyId, duplicate.job_id);
+        if (openException) {
+          const fieldLabels: Record<string, RegExp> = {
+            installation_address: /installatieadres/i,
+            postal_code: /postcode/i,
+            city: /gemeente/i,
+          };
+          const previousReasons = safeJsonParse<string[]>(openException.reasons_json, []);
+          const nextReasons = previousReasons.filter((reason) => !reconciledFields.some((field) => fieldLabels[field]?.test(reason)));
+          await db.prepare(`UPDATE exceptions SET reasons_json = ? WHERE company_id = ? AND id = ?`)
+            .run(JSON.stringify(nextReasons), companyId, openException.id);
+        }
+        await saveWorkflowEvent(companyId, duplicate.job_id, 'blox_source_fields_reconciled', 'voltooid',
+          'Ontbrekende adresvelden uit de expliciete BLOX-bron zijn aan het dossier toegevoegd.',
+          { fields: reconciledFields, source: 'BLOX address.summary / address.postal / address.city' });
+      }
       results.push({ offer_id: item.offerId, status: 'bestond_al', job_id: duplicate.job_id, reference_code: existing?.reference_code });
       continue;
     }
 
-    const offer = source.offer;
     const technical = source.technical;
     const reference = `BLOX-${source.offerId}`;
     const offerJson = JSON.stringify(source.offer, null, 2);
@@ -3052,13 +3079,11 @@ apiRouter.post('/blox-offers/import', async (req: Request, res: Response) => {
     const resolvedCustomerName = customerName || extractedFields.customer_name || '';
     const customerEmail = findBloxScalar(offer, [/^(email|emailaddress|mail)$/i], /customer|client|contact|klant/i) || extractedFields.customer_email || '';
     const customerPhone = findBloxScalar(offer, [/^(phone|phonenumber|mobile|mobilenumber|gsm|telephone)$/i], /customer|client|contact|klant/i) || extractedFields.customer_phone || '';
-    const street = findBloxScalar(offer, [/^(installationaddress|deliveryaddress|siteaddress|werfadres|streetaddress)$/i])
+    const street = location.installationAddress
       || findBloxScalar(offer, [/^(street|streetname|addressline|address)$/i], /installation|delivery|site|werf/i)
       || extractedFields.installation_address || '';
-    const postalCode = findBloxScalar(offer, [/^(postalcode|zipcode|zip|postcode)$/i], /installation|delivery|site|werf|address/i)
-      || findBloxScalar(offer, [/^(postalcode|zipcode|postcode)$/i]) || extractedFields.postal_code || '';
-    const city = findBloxScalar(offer, [/^(city|town|municipality|gemeente)$/i], /installation|delivery|site|werf|address/i)
-      || findBloxScalar(offer, [/^(city|town|municipality|gemeente)$/i]) || extractedFields.city || '';
+    const postalCode = location.postalCode || extractedFields.postal_code || '';
+    const city = location.city || extractedFields.city || '';
     const deviceType = findBloxScalar(technical, [/^(productname|devicename|modelname|equipmenttype|appliancetype|toesteltype|model)$/i])
       || findBloxScalar(offer, [/^(productname|devicename|modelname|equipmenttype|toesteltype|model)$/i]) || extractedFields.product_name || '';
     const indoorRaw = findBloxScalar(technical, [/^(indoorunitcount|numberofindoorunits|binnenunits|aantalbinnenunits)$/i])

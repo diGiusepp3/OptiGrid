@@ -58,7 +58,7 @@ test('only a complete, validated winning offer with intact attachments is import
 });
 
 test('source field extraction matches explicit customer paths and never substitutes unrelated names', async () => {
-  const { findBloxScalar, findBloxStringList } = await import('./blox-offer-store.ts');
+  const { findBloxScalar, findBloxStringList, findBloxOfferLocation } = await import('./blox-offer-store.ts');
   const payload = {
     customer: { name: 'Test klant', email: 'klant@example.invalid' },
     salesperson: { name: 'Verkoper' },
@@ -66,4 +66,7 @@ test('source field extraction matches explicit customer paths and never substitu
   };
   assert.equal(findBloxScalar(payload, [/^(customername|clientname|contactname|name)$/i], /customer|client|contact|klant/i), 'Test klant');
   assert.deepEqual(findBloxStringList(payload, [/^(requiredresources|requiredmaterials)$/i]), ['koperleiding', 'kabel']);
+  assert.deepEqual(findBloxOfferLocation({ address: { summary: 'Voorbeeldstraat 10', postal: '9690', city: 'Kluisbergen' } }), {
+    installationAddress: 'Voorbeeldstraat 10', postalCode: '9690', city: 'Kluisbergen',
+  });
 });

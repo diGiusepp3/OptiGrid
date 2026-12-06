@@ -226,6 +226,22 @@ export function findBloxScalar(value: unknown, keyPatterns: RegExp[], requiredPa
   return matches[0]?.value || '';
 }
 
+/** Reads only explicit address fields used by the BLOX offer v0.3 export. */
+export function findBloxOfferLocation(offer: unknown): { installationAddress: string; postalCode: string; city: string } {
+  const record = offer && typeof offer === 'object' && !Array.isArray(offer)
+    ? offer as Record<string, unknown>
+    : {};
+  const address = record.address && typeof record.address === 'object' && !Array.isArray(record.address)
+    ? record.address as Record<string, unknown>
+    : {};
+  const scalar = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+  return {
+    installationAddress: scalar(address.summary) || findBloxScalar(offer, [/^(installationaddress|deliveryaddress|siteaddress|werfadres|streetaddress)$/i]),
+    postalCode: scalar(address.postal) || findBloxScalar(offer, [/^(postalcode|zipcode|zip|postcode)$/i]),
+    city: scalar(address.city) || findBloxScalar(offer, [/^(city|town|municipality|gemeente)$/i]),
+  };
+}
+
 export function findBloxStringList(value: unknown, keyPatterns: RegExp[]): string[] {
   const found: string[] = [];
   const visit = (node: unknown, depth: number) => {
