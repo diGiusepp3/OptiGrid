@@ -3,6 +3,7 @@ import {
   BackgroundVariant,
   Controls,
   Handle,
+  MiniMap,
   Position,
   ReactFlow,
   type Edge,
@@ -49,6 +50,7 @@ import type {
   WorkflowStepState,
 } from '../types';
 import { CustomerJourneyTimeline } from './CustomerJourneyTimeline';
+import { PlannerOrderQueue } from './PlannerOrderQueue';
 import { StatusIndicator } from './ui/OptiGridUI';
 
 interface OptiGridLiveViewProps {
@@ -71,11 +73,13 @@ interface OptiGridLiveViewProps {
   onConfirmAppointment: (appointmentId: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onOpenJobDossier: (jobId: string) => void;
+  onSelectJob?: (jobId: string) => void;
   onOpenWhatsApp: (jobId: string) => void;
   running: boolean;
   previewMode?: boolean;
   testMode?: boolean;
   readOnlyMode?: boolean;
+  displayMode?: 'single' | 'planner' | 'queue' | 'week';
 }
 
 type NodeCategory = 'Trigger' | 'Kennis' | 'AI' | 'Logica' | 'Optimalisatie' | 'Goedkeuring' | 'Communicatie';
@@ -245,11 +249,13 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   onConfirmAppointment,
   onRefresh,
   onOpenJobDossier,
+  onSelectJob,
   onOpenWhatsApp,
   running,
   previewMode = false,
   testMode = false,
   readOnlyMode = false,
+  displayMode = 'single',
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const flowInstanceRef = useRef<ReactFlowInstance<Node<WorkflowNodeData>, Edge> | null>(null);
@@ -290,15 +296,41 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   const [questionError, setQuestionError] = useState('');
   const [questionsExpanded, setQuestionsExpanded] = useState(false);
   const [aiProviderStatus, setAIProviderStatus] = useState<any>(null);
-  const [rightTab, setRightTab] = useState<'kandidaten' | 'events' | 'whatsapp' | 'klantreis'>('kandidaten');
+  const [rightTab, setRightTab] = useState<'kandidaten' | 'events' | 'whatsapp' | 'klantreis' | 'fotos' | 'vragen' | 'planning'>('events');
+  const [selectedJobDetails, setSelectedJobDetails] = useState<Awaited<ReturnType<typeof api.getJobDetails>> | null>(null);
 
   useEffect(() => {
     if (initialJobId) setSelectedJobId(initialJobId);
   }, [initialJobId]);
 
   useEffect(() => {
+    if (!selectedJobId || previewMode) {
+      setSelectedJobDetails(null);
+      return;
+    }
+    let active = true;
+    setSelectedJobDetails(null);
+    api.getJobDetails(selectedJobId).then((details) => {
+      if (active) setSelectedJobDetails(details);
+    }).catch(() => {
+      if (active) setSelectedJobDetails(null);
+    });
+    return () => { active = false; };
+  }, [selectedJobId, previewMode]);
+
+  useEffect(() => {
     setSelectedNodeId(selectedJobId ? 'opdracht_ontvangen' : null);
   }, [selectedJobId]);
+
+  useEffect(() => {
+    const nodeId = selectedNodeId || '';
+    if (nodeId === 'fotos_analyseren' || nodeId === 'toestellen_herkennen') setRightTab('fotos');
+    else if (nodeId === 'ontbrekende_informatie_opvragen') setRightTab('vragen');
+    else if (['techniekers_zoeken', 'beschikbaarheid_controleren', 'teams_samenstellen', 'reistijden_bepalen'].includes(nodeId)) setRightTab('kandidaten');
+    else if (['planning_optimaliseren', 'resultaat_valideren', 'planning_opslaan'].includes(nodeId)) setRightTab('planning');
+    else if (nodeId === 'communicatie') setRightTab('whatsapp');
+    else setRightTab('events');
+  }, [selectedNodeId]);
 
   useEffect(() => {
     if (previewMode) return;
@@ -884,7 +916,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
     <div
       ref={containerRef}
       className={`flex flex-col rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#080B14] overflow-hidden ${
-        isFullscreen ? 'fixed inset-0 z-50 rounded-none' : 'h-[calc(100vh-7rem)] min-h-[680px]'
+        isFullscreen ? 'fixed inset-0 z-50 rounded-none' : displayMode === 'single' ? 'h-[calc(100vh-7rem)] min-h-[620px]' : 'h-screen min-h-[620px] rounded-none'
       }`}
     >
       {/* Top Neon Mission Control Toolbar */}
@@ -1202,14 +1234,25 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
 
       {/* 3 Resizable Neon Panels */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
+        {!testMode && (
+          <PlannerOrderQueue
+            jobs={jobs}
+            runs={runs}
+            selectedJobId={selectedJobId}
+            onSelectJob={(jobId) => {
+              setSelectedJobId(jobId);
+              onSelectJob?.(jobId);
+            }}
+          />
+        )}
         {/* LEFT PANEL: NEON REACT FLOW CANVAS */}
         <div
-          style={{ width: `${leftPct}%` }}
-          className="flex flex-col min-w-[290px] border-r border-slate-200 dark:border-white/10 bg-[#080B14] text-[#F3F5FF]"
+          style={{ width: testMode ? `${leftPct}%` : undefined }}
+          className={`flex flex-col min-w-0 border-r border-slate-200 dark:border-white/10 bg-[#080B14] text-[#F3F5FF] ${testMode ? 'min-w-[290px]' : 'min-w-[340px] flex-1'}`}
         >
           <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-white/10 text-xs bg-[#0E111C]">
             <div className="min-w-0">
-              <span className="font-semibold">Neon Workflow Canvas</span>
+              <span className="font-semibold">AI Planner · live workflow</span>
               <span className="ml-2 text-[10px] font-mono text-[#758096] tabular-nums">
                 {currentStepIndex}/{displayedSteps.length || WORKFLOW_STEP_TEMPLATE.length} · {displayedSteps.length || WORKFLOW_STEP_TEMPLATE.length} stappen
               </span>
@@ -1248,6 +1291,16 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
             >
               <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="#54E1B5" className="opacity-20" />
               <Controls showInteractive={false} />
+              <MiniMap
+                pannable
+                zoomable
+                nodeColor={(node) => {
+                  const step = (node.data as WorkflowNodeData).step;
+                  return step.status === 'voltooid' ? '#54E1B5' : step.status === 'actief' ? '#8275FF' : step.status === 'geblokkeerd' ? '#F5B942' : step.status === 'mislukt' ? '#F46B6B' : '#475569';
+                }}
+                maskColor="rgba(8, 11, 20, 0.72)"
+                className="!border !border-white/10 !bg-[#0E111C]"
+              />
             </ReactFlow>
           </div>
 
@@ -1274,14 +1327,14 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           onMouseDown={() => {
             draggingRef.current = 'left';
           }}
-          className="w-1.5 cursor-col-resize bg-transparent hover:bg-[#54E1B5]/40 transition-colors shrink-0"
+          className={`w-1.5 cursor-col-resize bg-transparent hover:bg-[#54E1B5]/40 transition-colors shrink-0 ${testMode ? '' : 'hidden'}`}
           title="Sleep om paneelbreedte aan te passen"
         />
 
         {/* CENTER PANEL: LIVE PLANNING & EXPLANATION */}
         <div
           style={{ width: `${centerPct}%` }}
-          className="flex flex-col min-w-[260px] border-r border-slate-200 dark:border-white/10 bg-slate-50/50 dark:bg-[#0E111C]/70"
+          className={`flex flex-col min-w-[260px] border-r border-slate-200 dark:border-white/10 bg-slate-50/50 dark:bg-[#0E111C]/70 ${testMode ? '' : 'hidden'}`}
         >
           <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-white/10 text-xs">
             <span className="font-semibold text-slate-900 dark:text-[#F3F5FF]">Live Planning</span>
@@ -1569,35 +1622,92 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
           onMouseDown={() => {
             draggingRef.current = 'right';
           }}
-          className="w-1.5 cursor-col-resize bg-transparent hover:bg-[#54E1B5]/40 transition-colors shrink-0"
+          className={`w-1.5 cursor-col-resize bg-transparent hover:bg-[#54E1B5]/40 transition-colors shrink-0 ${testMode ? '' : 'hidden'}`}
           title="Sleep om paneelbreedte aan te passen"
         />
 
         {/* RIGHT PANEL: TABBED INSPECTOR */}
-        <div style={{ width: `${rightPct}%` }} className="flex flex-col min-w-[270px] bg-white dark:bg-[#0E111C]">
-          <div className="flex items-center gap-1 px-2.5 py-2 border-b border-slate-200 dark:border-white/10 overflow-x-auto">
-            {([
-              ['kandidaten', 'Kandidaten'],
-              ['events', `Events (${workflowEvents.length})`],
-              ['whatsapp', `WhatsApp (${whatsAppMessages.length})`],
-              ['klantreis', 'Klantreis'],
-            ] as [typeof rightTab, string][]).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setRightTab(id)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap ${
-                  rightTab === id
-                    ? 'bg-[#0EA57A]/15 dark:bg-[#54E1B5]/15 text-[#0B7A5A] dark:text-[#54E1B5]'
-                    : 'text-slate-500 dark:text-[#A7B0C5] hover:bg-slate-100 dark:hover:bg-white/5'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+        <div style={{ width: testMode ? `${rightPct}%` : undefined }} className={`flex flex-col min-w-[300px] bg-white dark:bg-[#0E111C] ${testMode ? 'max-w-[460px]' : 'w-[min(34vw,440px)] shrink-0'}`}>
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-3 py-2.5 dark:border-white/10">
+            <div className="min-w-0">
+              <div className="truncate text-xs font-bold text-slate-900 dark:text-[#F3F5FF]">{selectedNode?.label || 'Dossiercontext'}</div>
+              <div className="mt-0.5 truncate text-[10px] text-slate-500 dark:text-[#A7B0C5]">{jobs.find((job) => job.id === selectedJobId)?.reference_code || 'Selecteer een opdracht'} · {selectedNode?.status || 'status onbekend'}</div>
+            </div>
+            <div className="flex shrink-0 gap-1"><button type="button" onClick={() => setRightTab('whatsapp')} className="rounded-lg border border-slate-200 px-2 py-1 text-[9px] font-semibold text-slate-600 dark:border-white/10 dark:text-slate-300">WhatsApp</button><button type="button" onClick={() => setRightTab('klantreis')} className="rounded-lg border border-slate-200 px-2 py-1 text-[9px] font-semibold text-slate-600 dark:border-white/10 dark:text-slate-300">Klantreis</button></div>
           </div>
-
+          {selectedNode && <div className="border-b border-slate-200 bg-slate-50 px-3 py-2 text-[10px] leading-relaxed text-slate-600 dark:border-white/10 dark:bg-[#111722] dark:text-slate-300">{selectedNode.detail || 'Voor deze stap zijn nog geen backendresultaten opgeslagen.'}{selectedNode.source_type && <span className="mt-1 block text-[9px] text-slate-500">Bron: {SOURCE_LABELS[selectedNode.source_type] || selectedNode.source_type}</span>}</div>}
           <div className="flex-1 overflow-y-auto og-scrollbar p-3.5 space-y-4">
+            {selectedNode && (
+              <section className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-[#151927]">
+                <h3 className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Resultaat van deze stap</h3>
+                {inspectorEvents.filter((event) => event.step_id === selectedNode.id).length > 0 ? (
+                  <div className="mt-2 space-y-2">
+                    {inspectorEvents.filter((event) => event.step_id === selectedNode.id).map((event) => (
+                      <article key={event.id} className="border-l-2 border-[#54E1B5] pl-2.5">
+                        <div className="flex items-center justify-between gap-2 text-[9px] text-slate-500"><span>{event.status}</span><span>{formatTimeBE(event.timestamp)}</span></div>
+                        <p className="mt-1 text-[10px] leading-relaxed text-slate-700 dark:text-slate-200">{event.message}</p>
+                        <p className="mt-1 text-[9px] text-slate-500">Bron: {SOURCE_LABELS[event.source_type as keyof typeof SOURCE_LABELS] || event.source_type}</p>
+                      </article>
+                    ))}
+                  </div>
+                ) : <p className="mt-1.5 text-[10px] text-slate-500 dark:text-slate-400">Geen gebeurtenis voor deze stap opgeslagen. De status blijft onbekend of wachtend.</p>}
+              </section>
+            )}
+
+            {rightTab === 'fotos' && (
+              <section className="space-y-2" aria-label="Werffoto's en technische bevindingen">
+                <div className="flex items-center justify-between"><h3 className="text-xs font-bold">Werffoto’s en bevindingen</h3><span className="text-[10px] text-slate-500">{selectedJobDetails?.photos.length ?? '—'} foto’s</span></div>
+                {previewMode ? <p className="rounded-lg border border-amber-300/50 bg-amber-50 p-2 text-[10px] text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">Voorbeeldmodus: gebruik Live data om echte werffoto’s te zien.</p>
+                  : selectedJobDetails?.photos.length ? selectedJobDetails.photos.map((photo) => (
+                    <article key={photo.id} className="overflow-hidden rounded-xl border border-slate-200 dark:border-white/10">
+                      <img src={photo.data_url} alt={photo.filename} loading="lazy" className="max-h-48 w-full object-contain bg-slate-100 dark:bg-black/20" />
+                      <div className="p-2.5"><p className="truncate text-[10px] font-semibold">{photo.filename}</p>
+                        {photo.analysis ? <div className="mt-1 space-y-1 text-[10px] text-slate-600 dark:text-slate-300">
+                          {photo.analysis.visible_location && <p><b>Locatie:</b> {photo.analysis.visible_location}</p>}
+                          {photo.analysis.accessibility && <p><b>Toegang:</b> {photo.analysis.accessibility}</p>}
+                          {photo.analysis.possible_pipe_routes && <p><b>Mogelijke leidingroute:</b> {photo.analysis.possible_pipe_routes}</p>}
+                          <p><b>Analyse:</b> {photo.validated ? 'Gevalideerd' : 'Niet gevalideerd'} · {photo.analysis_source ? SOURCE_LABELS[photo.analysis_source] || photo.analysis_source : 'Bron onbekend'}</p>
+                        </div> : <p className="mt-1 text-[10px] text-slate-500">Nog geen technische analyse aan deze foto gekoppeld.</p>}
+                      </div>
+                    </article>
+                  )) : <p className="rounded-xl border border-slate-200 p-3 text-[10px] text-slate-500 dark:border-white/10">Geen foto’s beschikbaar voor deze opdracht.</p>}
+                {jobs.find((job) => job.id === selectedJobId)?.ai_analysis && <div className="rounded-xl border border-slate-200 p-3 text-[10px] dark:border-white/10"><b>Technische analyse opdracht</b><div className="mt-1 space-y-1 text-slate-600 dark:text-slate-300">{jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.visible_location && <p><b>Zichtbare locatie:</b> {jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.visible_location}</p>}{jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.indoor_mounting_location && <p><b>Binnenunit:</b> {jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.indoor_mounting_location}</p>}{jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.outdoor_mounting_location && <p><b>Buitenunit:</b> {jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.outdoor_mounting_location}</p>}{jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.accessibility && <p><b>Toegang:</b> {jobs.find((job) => job.id === selectedJobId)?.ai_analysis?.accessibility}</p>}</div><p className="mt-1 text-slate-500">Validatie: {jobs.find((job) => job.id === selectedJobId)?.ai_analysis_validated ? 'gevalideerd' : 'niet gevalideerd'}</p></div>}
+              </section>
+            )}
+
+            {rightTab === 'vragen' && (
+              <section className="space-y-2.5" aria-label="Open vragen voor planning">
+                <div><h3 className="text-xs font-bold">Ontbrekende informatie</h3><p className="mt-0.5 text-[10px] text-slate-500">Deze vraag blokkeert alleen dit dossier; de wachtrij gaat verder.</p></div>
+                {questionsLoading && openQuestions.length === 0 && <p className="text-[10px] text-slate-500">Open vragen ophalen…</p>}
+                {questionError && <p role="alert" className="rounded-lg bg-rose-50 p-2 text-[10px] text-rose-700 dark:bg-rose-950/30 dark:text-rose-200">{questionError}</p>}
+                {!questionsLoading && openQuestions.length === 0 && !questionError && <p className="rounded-lg border border-slate-200 p-3 text-[10px] text-slate-500 dark:border-white/10">Geen open vragen geregistreerd.</p>}
+                {openQuestions.map((question) => (
+                  <article key={question.id} className="rounded-xl border border-amber-300/40 bg-amber-50/60 p-3 dark:border-amber-300/20 dark:bg-amber-900/10">
+                    <h4 className="text-[11px] font-semibold">{question.question}</h4>
+                    {question.reason && <p className="mt-1 text-[10px] text-slate-600 dark:text-slate-300">Waarom nodig: {question.reason}</p>}
+                    {question.suggested_answer && <p className="mt-1 text-[10px] text-violet-700 dark:text-violet-300">AI-suggestie: {question.suggested_answer}</p>}
+                    {!readOnlyMode && <><textarea rows={2} value={questionAnswers[question.id] || ''} onChange={(event) => setQuestionAnswers((current) => ({ ...current, [question.id]: event.target.value }))} placeholder="Vul het antwoord in" aria-label={`Antwoord op: ${question.question}`} className="mt-2 w-full resize-y rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[10px] dark:border-white/10 dark:bg-[#0E111C]" />
+                      <button type="button" disabled={questionSavingId === question.id || !(questionAnswers[question.id] || '').trim()} onClick={() => void saveInlineQuestion(question)} className="mt-2 rounded-lg bg-[#0EA57A] px-3 py-1.5 text-[10px] font-bold text-white disabled:opacity-50 dark:bg-[#54E1B5] dark:text-[#080B14]">{questionSavingId === question.id ? 'Opslaan…' : 'Antwoord opslaan'}</button></>}
+                  </article>
+                ))}
+              </section>
+            )}
+
+            {rightTab === 'planning' && (
+              <section className="space-y-2.5" aria-label="Planningsresultaat en impact">
+                <div><h3 className="text-xs font-bold">Planning en impact</h3><p className="mt-0.5 text-[10px] text-slate-500">Alleen opgeslagen voorstellen en afspraken. Niet gecontroleerde tijdsloten blijven onbekend.</p></div>
+                {currentProposal && <article className="rounded-xl border border-[#54E1B5]/35 bg-[#54E1B5]/8 p-3">
+                  <div className="flex items-center justify-between gap-2"><b className="text-[11px]">{currentProposal.title || 'Voorstel'}</b><span className="rounded-full bg-white/70 px-2 py-0.5 text-[9px] dark:bg-black/20">{currentProposal.is_simulation ? 'Simulatie' : currentProposal.status}</span></div>
+                  <p className="mt-1.5 text-[10px] text-slate-600 dark:text-slate-300">{formatDateBE(currentProposal.start_iso)} · {formatTimeBE(currentProposal.start_iso)}–{formatTimeBE(currentProposal.end_iso)}</p>
+                  <p className="mt-1 text-[10px] text-slate-600 dark:text-slate-300">{selectedCrewName || 'Ploeg onbekend'} · {selectedTeam?.warehouse_name || warehouses.find((warehouse) => warehouse.id === currentProposal.warehouse_id)?.name || 'Magazijn onbekend'}</p>
+                  {currentProposal.assumptions.length > 0 && <p className="mt-2 text-[10px] text-amber-700 dark:text-amber-200">Aandachtspunten: {currentProposal.assumptions.join(' · ')}</p>}
+                  {currentProposal.status === 'voorstel' && !currentProposal.is_simulation && !previewMode && !readOnlyMode && <button type="button" disabled={confirmingAppointmentId === currentProposal.id} onClick={() => void confirmAppointment(currentProposal.id)} className="mt-2 rounded-lg bg-[#0EA57A] px-3 py-1.5 text-[10px] font-bold text-white disabled:opacity-50 dark:bg-[#54E1B5] dark:text-[#080B14]">{confirmingAppointmentId === currentProposal.id ? 'Bevestigen…' : 'Voorstel bevestigen'}</button>}
+                </article>}
+                {appointmentConfirmError && <p role="alert" className="text-[10px] text-rose-600">{appointmentConfirmError}</p>}
+                <div className="space-y-1.5"><h4 className="text-[10px] font-semibold text-slate-500">Werkelijke afspraken · {liveCalendarItems.length}</h4>{liveCalendarItems.filter((appointment) => appointment.job_id !== selectedJobId).slice(0, 5).map((appointment) => <div key={appointment.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-2.5 py-2 text-[10px] dark:border-white/10"><span className="truncate">{jobs.find((job) => job.id === appointment.job_id)?.reference_code || appointment.title}</span><span className="shrink-0 text-slate-500">{formatDateBE(appointment.start_iso)} · {appointment.status}</span></div>)}{liveCalendarItems.filter((appointment) => appointment.job_id !== selectedJobId).length === 0 && <p className="text-[10px] text-slate-500">Geen andere afspraken in de geladen kalendergegevens.</p>}</div>
+              </section>
+            )}
+
             {rightTab === 'kandidaten' && (
               <>
                 {!candidatesVisible || !activeRun ? (

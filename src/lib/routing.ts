@@ -2,6 +2,10 @@ import type { NavRoute } from '../components/Sidebar';
 
 export type ParsedOptiGridLocation = { route: NavRoute; detailId?: string };
 
+export type PlannerDisplay = 'single' | 'planner' | 'queue' | 'week';
+
+export type ParsedOptiGridPlannerLocation = ParsedOptiGridLocation & { plannerDisplay?: PlannerDisplay };
+
 const ROUTE_PATHS: Record<NavRoute, string> = {
   dashboard: '/dashboard',
   workspace: '/workspace',
@@ -44,8 +48,10 @@ PATH_ROUTES.set('/', 'dashboard');
 PATH_ROUTES.set('/kalender', 'kalender');
 PATH_ROUTES.set('/planning-workflow', 'planning-workflow');
 
-export function parseOptiGridLocation(pathname: string): ParsedOptiGridLocation {
+export function parseOptiGridLocation(pathname: string): ParsedOptiGridPlannerLocation {
   const path = `/${pathname.split('/').filter(Boolean).join('/')}`;
+  const plannerDisplayMatch = path.match(/^\/optigrid-live\/(planner|queue|week)$/);
+  if (plannerDisplayMatch) return { route: 'optigrid-live', plannerDisplay: plannerDisplayMatch[1] as PlannerDisplay };
   const fixed = PATH_ROUTES.get(path);
   if (fixed) return { route: fixed };
 
@@ -63,6 +69,10 @@ export function parseOptiGridLocation(pathname: string): ParsedOptiGridLocation 
     catch { return { route: 'docs' }; }
   }
   return { route: 'dashboard' };
+}
+
+export function pathForPlannerDisplay(display: PlannerDisplay): string {
+  return display === 'single' ? '/optigrid-live' : `/optigrid-live/${display}`;
 }
 
 export function pathForOptiGridRoute(route: NavRoute, detailId?: string | null): string {

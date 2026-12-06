@@ -30,13 +30,14 @@ import { JobsView } from './components/JobsView';
 import { KnowledgeBasesView, type KnowledgeSection } from './components/KnowledgeBasesView';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { OptiGridLiveView } from './components/OptiGridLiveView';
+import { PlannerOrderQueue } from './components/PlannerOrderQueue';
 import { PlanningWorkflowView } from './components/PlanningWorkflowView';
 import { SelfLearningView } from './components/SelfLearningView';
 import { Sidebar, type NavRoute } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { WhatsAppConnectView } from './components/WhatsAppConnectView';
 import { api, type AuthSession } from './lib/api';
-import { parseOptiGridLocation, pathForOptiGridRoute, workspaceWindowPath } from './lib/routing';
+import { parseOptiGridLocation, pathForOptiGridRoute, pathForPlannerDisplay, workspaceWindowPath, type PlannerDisplay } from './lib/routing';
 import { acquireWorkspaceLease } from './lib/workspace-lock';
 import { buildPreviewDataset } from './lib/previewMockData';
 import { WorkspaceView, type WorkspaceScreens } from './components/WorkspaceView';
@@ -72,6 +73,7 @@ export default function App() {
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [route, setRoute] = useState<NavRoute>(() => parseOptiGridLocation(window.location.pathname).route);
+  const [plannerDisplay, setPlannerDisplay] = useState<PlannerDisplay>(() => parseOptiGridLocation(window.location.pathname).plannerDisplay || 'single');
 
   const [companies, setCompanies] = useState<Company[]>([]);
   const [auth, setAuth] = useState<AuthSession | null>(null);
@@ -293,6 +295,7 @@ export default function App() {
     const syncLocation = () => {
       const location = parseOptiGridLocation(window.location.pathname);
       setRoute(location.route);
+      setPlannerDisplay(location.plannerDisplay || 'single');
       setSelectedJobId(location.route === 'opdrachten' ? location.detailId || null : null);
       if (location.route === 'docs' && location.detailId) setSelectedDocFile(location.detailId);
     };
@@ -323,6 +326,8 @@ export default function App() {
         setExternalPlanningActive(false);
         setPlanningRunning(false);
         void refreshCompanyData(message.companyId, false);
+      } else if (message.type === 'planner-selection' && message.companyId === activeCompanyId && typeof message.jobId === 'string') {
+        setActiveWorkflowJobId(message.jobId);
       }
     };
     const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('optigrid-workspace-sync') : null;
@@ -416,6 +421,7 @@ export default function App() {
 
   const navigateTo = useCallback((nextRoute: NavRoute, detailId?: string | null) => {
     setRoute(nextRoute);
+    if (nextRoute !== 'optigrid-live') setPlannerDisplay('single');
     const nextPath = pathForOptiGridRoute(nextRoute, detailId);
     if (window.location.pathname !== nextPath) window.history.pushState({}, '', nextPath);
     if (nextRoute !== 'optigrid-live') setActiveWorkflowJobId(null);
@@ -424,30 +430,36 @@ export default function App() {
     if (nextRoute === 'docs' && detailId) setSelectedDocFile(detailId);
   }, []);
 
+  const navigateToPlannerDisplay = useCallback((display: PlannerDisplay) => {
+    setRoute('optigrid-live');
+    setPlannerDisplay(display);
+    const nextPath = pathForPlannerDisplay(display);
+    if (window.location.pathname !== nextPath) window.history.pushState({}, '', nextPath);
+  }, []);
+
   const openWorkspace = useCallback((screens: WorkspaceScreens, userId = auth?.user?.id) => {
-    if (screens === 1 || !userId) return true;
+    if (!userId) return false;
+    navigateToPlannerDisplay(screens === 1 ? 'single' : 'planner');
+    if (screens === 1) return true;
     const windows = screens === 2
-      ? [
-          { path: '/kanban', name: 'optigrid-workspace-kanban' },
-          { path: '/workspace', name: 'optigrid-workspace-dashboard-agenda' },
-        ]
+      ? [{ display: 'week' as const, name: 'optigrid-planner-week' }]
       : [
-          { path: '/kanban', name: 'optigrid-workspace-kanban' },
-          { path: '/dashboard', name: 'optigrid-workspace-dashboard' },
-          { path: '/planning', name: 'optigrid-workspace-calendar' },
+          { display: 'queue' as const, name: 'optigrid-planner-kanban' },
+          { display: 'week' as const, name: 'optigrid-planner-week' },
         ];
     let blocked = false;
     for (const workspace of windows) {
-      const url = `${window.location.origin}${workspaceWindowPath(workspace.path)}`;
+      const url = `${window.location.origin}${workspaceWindowPath(pathForPlannerDisplay(workspace.display))}`;
       const child = window.open(url, workspace.name);
       if (child) child.focus();
       else blocked = true;
     }
     setWorkspaceOpenBlocked(blocked);
     return !blocked;
-  }, [auth?.user?.id]);
+  }, [auth?.user?.id, navigateToPlannerDisplay]);
 
   const isWorkspaceWindow = new URLSearchParams(window.location.search).get('workspaceWindow') === '1';
+  const isPlannerMonitorWindow = plannerDisplay !== 'single';
 
   useEffect(() => {
     const userId = auth?.user?.id;
@@ -839,7 +851,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex bg-[#F4F6FB] dark:bg-[#080B14] text-[#0F172A] dark:text-[#F3F5FF]">
-      {!((route === 'planning-workflow' || route === 'kalender') && isWorkspaceWindow) && <Sidebar
+      {!isPlannerMonitorWindow && <Sidebar
         activeRoute={route}
         onNavigate={navigateTo}
         collapsed={sidebarCollapsed}
@@ -857,7 +869,7 @@ export default function App() {
       />}
 
       <div className="flex-1 min-w-0 flex flex-col">
-        {!((route === 'planning-workflow' || route === 'kalender') && isWorkspaceWindow) && <Topbar
+        {!isPlannerMonitorWindow && <Topbar
           companyName={activeCompany?.name || 'OptiGrid'}
           routeTitle={routeTitles[route]}
           aiStatus={effectiveSummary?.ai_status}
@@ -883,6 +895,14 @@ export default function App() {
           <div role="status" className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
             <span>Firefox heeft één of meer werkplekvensters geblokkeerd. Open ze met de knop.</span>
             <button type="button" className="rounded-lg bg-[#36D9AE] px-4 py-2 font-bold text-[#0B1220]" onClick={() => openWorkspace(workspaceScreens)}>Werkplek openen</button>
+          </div>
+        )}
+
+        {isPlannerMonitorWindow && (
+          <div className="flex shrink-0 items-center gap-2 border-b border-slate-200 bg-white px-3 py-1.5 text-[10px] dark:border-white/10 dark:bg-[#0E111C]">
+            <strong className="mr-auto text-slate-700 dark:text-slate-200">OptiGrid AI Planner · {plannerDisplay === 'week' ? 'Live weekplanning' : plannerDisplay === 'queue' ? 'Opdrachtenbord' : 'Centrale uitvoering'}</strong>
+            {[1, 2, 3].map((screenCount) => <button key={screenCount} type="button" onClick={() => openWorkspace(screenCount as WorkspaceScreens)} className="rounded-md border border-slate-200 px-2 py-1 font-semibold text-slate-600 hover:border-[#54E1B5] dark:border-white/10 dark:text-slate-300">{screenCount} scherm{screenCount > 1 ? 'en' : ''}</button>)}
+            <button type="button" onClick={() => navigateToPlannerDisplay('single')} className="rounded-md bg-[#54E1B5] px-2 py-1 font-bold text-[#080B14]">Eén scherm</button>
           </div>
         )}
 
@@ -929,7 +949,7 @@ export default function App() {
         )}
 
         <div className="flex-1 flex min-w-0">
-          <main className={`flex-1 min-w-0 w-full ${route === 'planning-workflow' && isWorkspaceWindow || route === 'kalender' && isWorkspaceWindow ? 'p-0 max-w-none' : 'p-4 lg:p-6 max-w-none'}`}>
+          <main className={`flex-1 min-w-0 w-full ${isPlannerMonitorWindow || (route === 'planning-workflow' || route === 'kalender') && isWorkspaceWindow ? 'p-0 max-w-none' : 'p-4 lg:p-6 max-w-none'}`}>
             {route === 'docs' && <DocsView initialFile={selectedDocFile} onSelectFile={(file) => navigateTo('docs', file)} />}
 
             {route === 'dashboard' && dashboardPanel}
@@ -939,7 +959,7 @@ export default function App() {
                 screens={workspaceScreens}
                 saving={workspaceSaving}
                 onSelectScreens={setWorkspaceScreens}
-                onOpen={() => workspaceScreens === 1 ? navigateTo('dashboard') : openWorkspace(workspaceScreens)}
+                onOpen={() => openWorkspace(workspaceScreens)}
                 onSave={async () => {
                   setWorkspaceSaving(true);
                   try {
@@ -978,9 +998,25 @@ export default function App() {
               />
             )}
 
-            {(route === 'optigrid-live' || testLabMode) && (
+            {route === 'optigrid-live' && plannerDisplay === 'week' && !testLabMode && calendarPanel}
+
+            {route === 'optigrid-live' && plannerDisplay === 'queue' && !testLabMode && (
+              <PlannerOrderQueue
+                jobs={effectiveJobs}
+                runs={effectiveRuns}
+                selectedJobId={activeWorkflowJobId || ''}
+                mode="kanban"
+                onSelectJob={(jobId) => {
+                  setActiveWorkflowJobId(jobId);
+                  sendWorkspaceMessage({ type: 'planner-selection', companyId: activeCompanyId, jobId });
+                }}
+              />
+            )}
+
+            {((route === 'optigrid-live' && plannerDisplay !== 'week' && plannerDisplay !== 'queue') || testLabMode) && (
               <OptiGridLiveView
                 companyId={activeCompanyId}
+                displayMode={testLabMode ? 'single' : plannerDisplay}
                 initialJobId={testLabMode ? testLabJobs[0]?.id || null : activeWorkflowJobId}
                 workflowMode={testLabMode || Boolean(activeWorkflowJobId)}
                 testMode={testLabMode}
@@ -1008,6 +1044,10 @@ export default function App() {
                 onRefresh={refreshCompanyData}
                 onOpenJobDossier={(jid) => {
                   navigateTo('opdrachten', jid);
+                }}
+                onSelectJob={(jobId) => {
+                  setActiveWorkflowJobId(jobId);
+                  sendWorkspaceMessage({ type: 'planner-selection', companyId: activeCompanyId, jobId });
                 }}
                 onOpenWhatsApp={(jobId) => {
                   setSelectedWhatsAppJobId(jobId);
