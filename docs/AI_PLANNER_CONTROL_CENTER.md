@@ -2,7 +2,7 @@
 
 ## Doel
 
-De centrale AI Planner brengt de bestaande OptiGrid Live-workflow, opdrachtenwachtrij, technische context en kalender in één werkplek samen. Het workflowcanvas gebruikt de bestaande React Flow-integratie; OptiGrid blijft de enige uitvoerings- en planningsengine. Dit document beschrijft de implementatie in deze releasebranch en is geen claim dat de productieomgeving al is bijgewerkt.
+De centrale AI Planner brengt de bestaande OptiGrid Live-workflow, opdrachtenwachtrij, technische context en kalender in één werkplek samen. Het workflowcanvas gebruikt de bestaande React Flow-integratie; OptiGrid blijft de enige uitvoerings- en planningsengine.
 
 ## Schermindeling
 
@@ -45,3 +45,11 @@ Het canvas gebruikt React Flow voor verbonden processtappen, poorten, status, zo
 - Typecheck, unit-tests en productiebuild moeten vóór publicatie opnieuw worden uitgevoerd.
 - Een lokaal buildresultaat bewijst geen geldige productieconfiguratie, echte databaseverbinding, serverimport van Downloads, externe WhatsApp-verbinding of daadwerkelijke uitrol.
 - MySQL-concurrency-, migratie-, herstel- en tenantintegratietests vereisen een geïsoleerde testdatabase; gebruik de productie-database hiervoor niet.
+
+## Releasebewijs — 6 december 2026
+
+- Change merged to `master` as `2cdca0cf5a66e1a636de4ab9a62c295cf94df45d` (PR #2).
+- The frontend build was copied to the active server release at `/home/fourthgrid/ai-planner/releases/optigrid-legacy-backup-20261204/dist`; the previous build remains at `dist.rollback-ai-planner-0e8987f`. The Node service was not restarted because this release changed static frontend files only.
+- Public route `/optigrid-live` returned HTTP 200. The new main JS bundle, application bundle, and stylesheet returned HTTP 200 and contained the new queue/monitor implementation.
+- An unauthenticated browser session was redirected to the sign-in screen; protected API calls returned HTTP 403. Therefore this smoke-check did not verify an authenticated planner workflow or the tenant's real database rows.
+- Local Downloads were not uploaded to production by this release. Technician roster fields and quantitative stock must be validated and imported through a supported, tenant-authenticated data workflow; a downloaded spreadsheet is not itself proof of live planner data.
