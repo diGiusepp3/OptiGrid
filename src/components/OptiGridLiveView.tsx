@@ -700,7 +700,41 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
 
   const displayedSteps: WorkflowStepState[] = useMemo(() => {
     if (running) return streamedSteps.length ? streamedSteps : makeWaitingWorkflowSteps();
-    if (!activeRun) return selectedJobId ? makeWaitingWorkflowSteps() : [];
+    if (!activeRun) {
+      if (!selectedJobId) return [];
+      const steps = makeWaitingWorkflowSteps();
+      const receivedEvent = workflowEvents.find((event) => event.step_id === 'won_offer_received');
+      if (receivedEvent) {
+        const received = steps.find((step) => step.id === 'opdracht_ontvangen');
+        if (received) {
+          received.status = 'voltooid';
+          received.started_at = receivedEvent.timestamp;
+          received.ended_at = receivedEvent.timestamp;
+          received.detail = 'De echte offerte is ontvangen en als dossier opgeslagen.';
+          received.source_type = receivedEvent.source_type;
+        }
+      }
+
+      const blockingReasons = [
+        ...selectedExceptions.flatMap((exception) => exception.reasons),
+        ...openQuestions.map((question) => question.question),
+      ];
+      const waitingForInformation = selectedJobStatus === 'wacht_op_info'
+        || selectedJobStatus === 'uitzondering'
+        || blockingReasons.length > 0;
+      if (waitingForInformation) {
+        const missing = steps.find((step) => step.id === 'ontbrekende_informatie_opvragen');
+        if (missing) {
+          missing.status = 'geblokkeerd';
+          missing.started_at = selectedExceptions[0]?.created_at || receivedEvent?.timestamp || null;
+          missing.detail = blockingReasons.length
+            ? `Planning wacht op: ${[...new Set(blockingReasons)].join(', ')}.`
+            : 'De backend markeert deze opdracht als wachtend op informatie; de reden is nog niet beschikbaar.';
+          missing.source_type = 'deterministische_regels';
+        }
+      }
+      return steps;
+    }
     const storedSteps = WORKFLOW_STEP_TEMPLATE.map((template) => activeRun.workflow_steps.find((step) => step.id === template.id)
       || { ...template, status: 'wachtend' as const, started_at: null, ended_at: null, detail: '' });
     if (replayIndex === null) return storedSteps;
@@ -726,7 +760,7 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
         source_type: hit.source_type,
       };
     });
-  }, [activeRun, replayIndex, running, selectedJobId, streamedSteps, visibleEvents]);
+  }, [activeRun, openQuestions, replayIndex, running, selectedExceptions, selectedJobId, selectedJobStatus, streamedSteps, visibleEvents, workflowEvents]);
 
   const currentLiveStep = displayedSteps.find((step) => step.status === 'actief') || null;
 
