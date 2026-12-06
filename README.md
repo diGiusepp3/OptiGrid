@@ -46,4 +46,4 @@ The unit suite uses fakes for provider and transport behavior. Paid AI requests,
 
 ## Product documentation
 
-See [`docs/content`](docs/content) for product capabilities and [`docs/UI_HANDOFF.md`](docs/UI_HANDOFF.md) for the frontend handoff inventory, API contracts, status mapping, workflow events, and known gaps.
+See [`docs/content`](docs/content) for product capabilities, [`docs/AI_PLANNER_CONTROL_CENTER.md`](docs/AI_PLANNER_CONTROL_CENTER.md) for the central planner's routes, data semantics, release evidence, and limits, and [`docs/UI_HANDOFF.md`](docs/UI_HANDOFF.md) for API contracts, workflow events, and known gaps.
