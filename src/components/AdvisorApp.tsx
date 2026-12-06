@@ -1,17 +1,53 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, CheckCircle2, Loader2, LogOut, Plus, Upload } from 'lucide-react';
 import { api, type AuthSession } from '../lib/api';
-import type { Device } from '../types';
+import type { Device, Job } from '../types';
 import { ChangePasswordScreen, LoginScreen } from './AuthGate';
 import { PhotoAnnotationEditor } from './PhotoAnnotationEditor';
 import { PWAInstallButton } from './PWAInstallButton';
 
 const emptySession: AuthSession = { user: null, company: null };
+type CustomerAddress = Pick<Job, 'installation_address' | 'postal_code' | 'city'>;
+type ExistingCustomer = { key: string; name: string; email: string; phone: string; addresses: CustomerAddress[] };
+
+const normalize = (value: string) => value.trim().toLocaleLowerCase();
+
+function buildExistingCustomers(jobs: Job[]): ExistingCustomer[] {
+  const grouped = new Map<string, ExistingCustomer>();
+  for (const job of jobs) {
+    const name = job.customer_name?.trim();
+    const description = job.description || '';
+    if (!name || /synthetische testklant/i.test(name) || /\[SYNTHETISCHE LEERCASE/i.test(description)) continue;
+    const contactKey = normalize(job.customer_email || job.customer_phone || '');
+    const key = `${normalize(name)}|${contactKey}`;
+    let customer = grouped.get(key);
+    if (!customer) {
+      customer = { key, name, email: job.customer_email || '', phone: job.customer_phone || '', addresses: [] };
+      grouped.set(key, customer);
+    } else {
+      if (!customer.email && job.customer_email) customer.email = job.customer_email;
+      if (!customer.phone && job.customer_phone) customer.phone = job.customer_phone;
+    }
+    if (job.installation_address?.trim()) {
+      const addressKey = [job.installation_address, job.postal_code, job.city].map(normalize).join('|');
+      if (!customer.addresses.some((address) => [address.installation_address, address.postal_code, address.city].map(normalize).join('|') === addressKey)) {
+        customer.addresses.push({ installation_address: job.installation_address, postal_code: job.postal_code || '', city: job.city || '' });
+      }
+    }
+  }
+  return [...grouped.values()].sort((a, b) => a.name.localeCompare(b.name, 'nl-BE'));
+}
 
 export const AdvisorApp: React.FC = () => {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [loadingSession, setLoadingSession] = useState(true);
   const [customerName, setCustomerName] = useState('');
+  const [customerKind, setCustomerKind] = useState<'new' | 'existing'>('new');
+  const [customerJobs, setCustomerJobs] = useState<Job[]>([]);
+  const [customersLoading, setCustomersLoading] = useState(true);
+  const [selectedCustomerKey, setSelectedCustomerKey] = useState('');
+  const [addressKind, setAddressKind] = useState<'existing' | 'new' | ''>('');
+  const [selectedAddressKey, setSelectedAddressKey] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [address, setAddress] = useState('');
@@ -46,9 +82,15 @@ export const AdvisorApp: React.FC = () => {
       .then((result) => {
         if (!active) return;
         setSession(result);
-        if (result.company) void api.getDevices(result.company.id).then((items) => { if (active) setDevices(items); }).catch(() => undefined);
+        if (result.company) {
+          void api.getDevices(result.company.id).then((items) => { if (active) setDevices(items); }).catch(() => undefined);
+          void api.getJobs(result.company.id, true)
+            .then((items) => { if (active) setCustomerJobs(items); })
+            .catch(() => undefined)
+            .finally(() => { if (active) setCustomersLoading(false); });
+        } else setCustomersLoading(false);
       })
-      .catch(() => { if (active) setSession(emptySession); })
+      .catch(() => { if (active) { setSession(emptySession); setCustomersLoading(false); } })
       .finally(() => { if (active) setLoadingSession(false); });
     return () => {
       active = false;
@@ -58,8 +100,16 @@ export const AdvisorApp: React.FC = () => {
     };
   }, []);
 
+  const existingCustomers = useMemo(() => buildExistingCustomers(customerJobs), [customerJobs]);
+  const selectedCustomer = existingCustomers.find((customer) => customer.key === selectedCustomerKey);
+  const selectedAddress = selectedCustomer?.addresses.find((address) => [address.installation_address, address.postal_code, address.city].map(normalize).join('|') === selectedAddressKey);
+
   const resetForm = () => {
     setCustomerName('');
+    setCustomerKind('new');
+    setSelectedCustomerKey('');
+    setAddressKind('');
+    setSelectedAddressKey('');
     setCustomerEmail('');
     setCustomerPhone('');
     setAddress('');
@@ -101,6 +151,18 @@ export const AdvisorApp: React.FC = () => {
     }
     if (!session?.user || !session.company) {
       setError('Meld aan met het bedrijfsaccount van de adviseur.');
+      return;
+    }
+    if (customerKind === 'existing' && !selectedCustomer) {
+      setError('Kies een bestaande klant uit de lijst.');
+      return;
+    }
+    if (customerKind === 'existing' && !addressKind) {
+      setError('Kies voor deze bestaande klant een bestaand of nieuw adres.');
+      return;
+    }
+    if (customerKind === 'existing' && addressKind === 'existing' && !selectedAddress) {
+      setError('Kies het bestaande installatieadres.');
       return;
     }
     if (!customerEmail.trim() && !customerPhone.trim()) {
@@ -226,13 +288,75 @@ export const AdvisorApp: React.FC = () => {
             <form onSubmit={submit} className="space-y-5">
               <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-[#111C30] sm:p-6">
                 <h2 className="mb-4 text-base font-bold">Klant en installatieadres</h2>
+                <fieldset className="mb-4">
+                  <legend className="mb-2 text-sm font-semibold">Klanttype *</legend>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <ChoiceCard selected={customerKind === 'new'} onClick={() => {
+                      setCustomerKind('new'); setCustomerName(''); setSelectedCustomerKey(''); setCustomerEmail(''); setCustomerPhone('');
+                      setAddressKind(''); setSelectedAddressKey(''); setAddress(''); setPostalCode(''); setCity('');
+                    }}>Nieuwe klant</ChoiceCard>
+                    <ChoiceCard selected={customerKind === 'existing'} onClick={() => {
+                      setCustomerKind('existing'); setCustomerName(''); setSelectedCustomerKey(''); setCustomerEmail(''); setCustomerPhone('');
+                      setAddressKind(''); setSelectedAddressKey(''); setAddress(''); setPostalCode(''); setCity('');
+                    }}>Bestaande klant</ChoiceCard>
+                  </div>
+                </fieldset>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <Field label="Klantnaam *" className="sm:col-span-2"><input required autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Naam klant of bedrijf" className={inputClass} /></Field>
-                  <Field label={customerPhone ? 'E-mailadres' : 'E-mailadres of telefoon *'}><input type="email" required={!customerPhone} autoComplete="email" value={customerEmail} onChange={(event) => setCustomerEmail(event.target.value)} placeholder="naam@bedrijf.be" className={inputClass} /></Field>
-                  <Field label={customerEmail ? 'Telefoonnummer' : 'Telefoonnummer of e-mailadres *'}><input required={!customerEmail} autoComplete="tel" value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="+32 ..." className={inputClass} /></Field>
-                  <Field label="Installatieadres *" className="sm:col-span-2"><input required autoComplete="street-address" value={address} onChange={(event) => setAddress(event.target.value)} placeholder="Straat en huisnummer" className={inputClass} /></Field>
-                  <Field label="Postcode *"><input required autoComplete="postal-code" value={postalCode} onChange={(event) => setPostalCode(event.target.value)} placeholder="9690" className={inputClass} /></Field>
-                  <Field label="Gemeente *"><input required autoComplete="address-level2" value={city} onChange={(event) => setCity(event.target.value)} placeholder="Kluisbergen" className={inputClass} /></Field>
+                  {customerKind === 'new' ? (
+                    <Field label="Klantnaam *" className="sm:col-span-2"><input required autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Naam klant of bedrijf" className={inputClass} /></Field>
+                  ) : (
+                    <Field label="Selecteer bestaande klant *" className="sm:col-span-2">
+                      <select required disabled={customersLoading} value={selectedCustomerKey} onChange={(event) => {
+                        const customer = existingCustomers.find((item) => item.key === event.target.value);
+                        setSelectedCustomerKey(event.target.value);
+                        setCustomerName(customer?.name || '');
+                        setCustomerEmail(customer?.email || '');
+                        setCustomerPhone(customer?.phone || '');
+                        setAddressKind(''); setSelectedAddressKey(''); setAddress(''); setPostalCode(''); setCity('');
+                      }} className={inputClass}>
+                        <option value="">{customersLoading ? 'Klanten laden…' : 'Kies bestaande klant'}</option>
+                        {existingCustomers.map((customer) => <option key={customer.key} value={customer.key}>{customer.name} · {customer.addresses.length} {customer.addresses.length === 1 ? 'adres' : 'adressen'}</option>)}
+                      </select>
+                      {!customersLoading && existingCustomers.length === 0 && <span className="mt-1 block text-xs font-normal text-amber-700 dark:text-amber-300">Geen bestaande klanten gevonden in deze OptiGrid-omgeving.</span>}
+                    </Field>
+                  )}
+                  <Field label="E-mailadres"><input type="email" autoComplete="email" value={customerEmail} onChange={(event) => setCustomerEmail(event.target.value)} placeholder="naam@bedrijf.be" className={inputClass} /></Field>
+                  <Field label="Telefoonnummer"><input autoComplete="tel" value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="+32 ..." className={inputClass} /></Field>
+                  <p className="-mt-2 text-xs font-normal text-slate-500 sm:col-span-2">Vul minstens een e-mailadres of telefoonnummer in.</p>
+                  {customerKind === 'existing' && selectedCustomer && (
+                    <fieldset className="sm:col-span-2">
+                      <legend className="mb-2 text-sm font-semibold">Adres voor deze offerte *</legend>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <ChoiceCard disabled={!selectedCustomer.addresses.length} selected={addressKind === 'existing'} onClick={() => {
+                          setAddressKind('existing'); setSelectedAddressKey(''); setAddress(''); setPostalCode(''); setCity('');
+                        }}>Bestaand adres{!selectedCustomer.addresses.length ? ' (geen opgeslagen adressen)' : ''}</ChoiceCard>
+                        <ChoiceCard selected={addressKind === 'new'} onClick={() => {
+                          setAddressKind('new'); setSelectedAddressKey(''); setAddress(''); setPostalCode(''); setCity('');
+                        }}>Nieuw adres</ChoiceCard>
+                      </div>
+                    </fieldset>
+                  )}
+                  {customerKind === 'existing' && selectedCustomer && addressKind === 'existing' && (
+                    <Field label="Kies bestaand adres *" className="sm:col-span-2">
+                      <select required value={selectedAddressKey} onChange={(event) => {
+                        const key = event.target.value;
+                        const match = selectedCustomer.addresses.find((item) => [item.installation_address, item.postal_code, item.city].map(normalize).join('|') === key);
+                        setSelectedAddressKey(key); setAddress(match?.installation_address || ''); setPostalCode(match?.postal_code || ''); setCity(match?.city || '');
+                      }} className={inputClass}>
+                        <option value="">Kies bestaand adres</option>
+                        {selectedCustomer.addresses.map((item) => {
+                          const key = [item.installation_address, item.postal_code, item.city].map(normalize).join('|');
+                          return <option key={key} value={key}>{item.installation_address}, {item.postal_code} {item.city}</option>;
+                        })}
+                      </select>
+                      {selectedAddress && <span className="mt-1 block text-xs font-normal text-slate-500">Adres uit een eerder OptiGrid-dossier.</span>}
+                    </Field>
+                  )}
+                  {(customerKind === 'new' || (customerKind === 'existing' && addressKind === 'new')) && <>
+                    <Field label="Installatieadres *" className="sm:col-span-2"><input required autoComplete="street-address" value={address} onChange={(event) => setAddress(event.target.value)} placeholder="Straat en huisnummer" className={inputClass} /></Field>
+                    <Field label="Postcode *"><input required autoComplete="postal-code" value={postalCode} onChange={(event) => setPostalCode(event.target.value)} placeholder="9690" className={inputClass} /></Field>
+                    <Field label="Gemeente *"><input required autoComplete="address-level2" value={city} onChange={(event) => setCity(event.target.value)} placeholder="Kluisbergen" className={inputClass} /></Field>
+                  </>}
                 </div>
               </section>
 
@@ -315,6 +439,16 @@ const Field: React.FC<React.PropsWithChildren<{ label: string; className?: strin
     {label}
     {children}
   </label>
+);
+
+const ChoiceCard: React.FC<React.PropsWithChildren<{ selected: boolean; disabled?: boolean; onClick: () => void }>> = ({ selected, disabled = false, onClick, children }) => (
+  <button
+    type="button"
+    aria-pressed={selected}
+    disabled={disabled}
+    onClick={onClick}
+    className={`min-h-12 rounded-xl border px-4 py-3 text-left text-sm font-bold transition ${selected ? 'border-[#0C9473] bg-emerald-50 text-[#075E4B] ring-2 ring-[#36D9AE]/30 dark:bg-emerald-950/30 dark:text-emerald-200' : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 dark:border-white/10 dark:bg-[#0B1220] dark:text-slate-200'} disabled:cursor-not-allowed disabled:opacity-45`}
+  >{children}</button>
 );
 
 const inputClass = 'mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-sm text-slate-900 outline-none focus:border-[#36D9AE] focus:ring-2 focus:ring-[#36D9AE]/20 dark:border-white/10 dark:bg-[#0B1220] dark:text-white';
