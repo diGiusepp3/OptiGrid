@@ -178,7 +178,7 @@ export const AdvisorApp: React.FC = () => {
       <main className="min-h-screen grid place-items-center bg-[#080B14] p-5 text-white">
         <div className="max-w-md rounded-3xl border border-white/10 bg-white/5 p-7 text-center">
           <img src="/assets/optigrid-splash.png" alt="" className="mx-auto mb-4 h-16 w-16 object-contain" />
-          <h1 className="text-xl font-bold">OptiGrid Adviseur</h1>
+          <h1 className="text-xl font-bold">Nieuwe offerte</h1>
           <p className="mt-2 text-sm text-slate-300">Deze app vereist een adviseursaccount dat aan een bedrijfsomgeving gekoppeld is.</p>
           <button onClick={logout} className="mt-5 rounded-xl border border-white/15 px-4 py-2 text-sm">Afmelden</button>
         </div>
@@ -193,7 +193,7 @@ export const AdvisorApp: React.FC = () => {
           <div className="flex min-w-0 items-center gap-3">
             <img src="/assets/optigrid-splash.png" alt="OptiGrid" className="h-10 w-10 shrink-0 rounded-xl bg-[#080B14] p-1.5 object-contain" />
             <div className="min-w-0">
-              <div className="text-sm font-bold">OptiGrid Adviseur</div>
+              <div className="text-sm font-bold">Nieuwe offerte</div>
               <div className="truncate text-xs text-slate-500 dark:text-slate-400">{session.company.name} · {session.user.display_name}</div>
             </div>
           </div>
@@ -216,7 +216,7 @@ export const AdvisorApp: React.FC = () => {
         ) : (
           <>
             <div className="mb-6">
-              <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#0C9473] dark:text-[#54E1B5]">Adviseursapp</p>
+              <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#0C9473] dark:text-[#54E1B5]">OptiGrid · Adviseurs</p>
               <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">Nieuwe installatiebon</h1>
               <p className="mt-2 max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-300">Vul de klant- en installatiegegevens in. Na verzenden verschijnt de bon direct in OptiGrid.</p>
             </div>

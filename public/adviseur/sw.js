@@ -1,4 +1,4 @@
-const CACHE_NAME = 'optigrid-advisor-shell-v2';
+const CACHE_NAME = 'optigrid-advisor-shell-v3';
 const SHELL_FILES = ['/adviseur/', '/adviseur/manifest.webmanifest', '/assets/optigrid-192.svg', '/assets/optigrid-512.svg', '/assets/optigrid-splash.png'];
 
 self.addEventListener('install', (event) => {

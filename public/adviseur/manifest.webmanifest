@@ -1,8 +1,8 @@
 {
   "id": "/adviseur/",
-  "name": "OptiGrid Adviseur",
-  "short_name": "OG Adviseur",
-  "description": "Maak een installatiebon en stuur die naar OptiGrid.",
+  "name": "Nieuwe offerte",
+  "short_name": "Nieuwe offerte",
+  "description": "Maak een installatiebon vanuit een gewonnen offerte en stuur die naar OptiGrid.",
   "start_url": "/adviseur/",
   "scope": "/adviseur/",
   "display": "standalone",
