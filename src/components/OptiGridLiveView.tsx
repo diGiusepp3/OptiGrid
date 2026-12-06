@@ -37,6 +37,7 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type WhatsAppMessage } from '../lib/api';
 import { formatDateBE, formatDuration, formatTimeBE, SOURCE_LABELS } from '../lib/format';
+import { filterPlannerQueue } from '../lib/planner-queue';
 import type {
   AIQuestion,
   Appointment,
@@ -257,6 +258,10 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   readOnlyMode = false,
   displayMode = 'single',
 }) => {
+  const selectableJobs = useMemo(
+    () => testMode ? jobs.filter((job) => !job.archived) : filterPlannerQueue(jobs, { bucket: 'alle', type: 'alle', query: '' }),
+    [jobs, testMode],
+  );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const flowInstanceRef = useRef<ReactFlowInstance<Node<WorkflowNodeData>, Edge> | null>(null);
   const [flowReady, setFlowReady] = useState(false);
@@ -489,12 +494,12 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
   }, [companyId, previewMode, selectedJobId, activeRun?.id, activeRun?.job_id]);
 
   useEffect(() => {
-    if (!selectedJobId && jobs.length > 0) {
+    if (!selectableJobs.some((job) => job.id === selectedJobId)) {
       const target =
-        jobs.find((j) => ['ongepland', 'wacht_op_info', 'uitzondering'].includes(j.planning_status)) || jobs[0];
-      setSelectedJobId(target.id);
+        selectableJobs.find((j) => ['ongepland', 'wacht_op_info', 'uitzondering'].includes(j.planning_status)) || selectableJobs[0];
+      setSelectedJobId(target?.id || '');
     }
-  }, [jobs, selectedJobId]);
+  }, [selectableJobs, selectedJobId]);
 
   const startWorkflowAdvice = async () => {
     if (previewMode || readOnlyMode || !selectedJobId || workflowAdviceRunning) return;
@@ -940,8 +945,8 @@ export const OptiGridLiveView: React.FC<OptiGridLiveViewProps> = ({
             aria-label="Selecteer opdracht voor planning"
             className="rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#151927] px-2.5 py-1.5 text-xs font-medium text-slate-900 dark:text-[#F3F5FF] max-w-[230px]"
           >
-            {jobs.length === 0 && <option value="">Geen opdrachten beschikbaar</option>}
-            {jobs.map((j) => (
+            {selectableJobs.length === 0 && <option value="">Geen echte opdrachten beschikbaar</option>}
+            {selectableJobs.map((j) => (
               <option key={j.id} value={j.id}>
                 {j.reference_code} · {j.customer_name} ({j.planning_status})
               </option>

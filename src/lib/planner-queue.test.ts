@@ -61,6 +61,18 @@ test('synthetische leerrecords worden nooit als live operationele opdrachten get
   assert.equal(getActiveJobId(jobs, [syntheticRun]), null);
 });
 
+test('SIM en scenario fixtures verschijnen uitsluitend in de testweergave', () => {
+  const realJob = makeJob(1);
+  realJob.reference_code = 'BLOX-143018';
+  const simJob = makeJob(2);
+  simJob.reference_code = 'SIM-OFF2670492';
+  const scenarioJob = makeJob(3);
+  scenarioJob.id = 'fc_scenario_quote_123';
+
+  assert.deepEqual(filterPlannerQueue([realJob, simJob, scenarioJob], { bucket: 'alle', type: 'alle', query: '' }).map((job) => job.id), ['job-1']);
+  assert.equal(getPlannerQueueCounts([realJob, simJob, scenarioJob]).alle, 1);
+});
+
 test('wachttijd wordt alleen uit een geldige aanmaaktijd berekend', () => {
   assert.equal(formatQueueAge('invalid', Date.UTC(2026, 0, 1)), 'Wachttijd onbekend');
   assert.equal(formatQueueAge(new Date(Date.UTC(2026, 0, 1) - 65 * 60_000).toISOString(), Date.UTC(2026, 0, 1)), '1 u 5 min');

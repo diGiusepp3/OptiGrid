@@ -22,6 +22,8 @@ export function getPlannerQueueBucket(status: JobPlanningStatus): Exclude<Planne
 /** Synthetic learning records are useful for QA, but must never appear as live work. */
 export function isSyntheticPlannerJob(job: Job): boolean {
   return /^LEARN-/i.test(job.reference_code || '')
+    || /^SIM-/i.test(job.reference_code || '')
+    || /^fc_scenario_quote_/i.test(job.id || '')
     || /\[SYNTHETISCHE LEERCASE\s*[·-]\s*GEEN ECHTE KLANT\]/i.test(job.description || '')
     || /synthetische testklant/i.test(job.customer_name || '');
 }
