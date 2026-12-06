@@ -174,9 +174,18 @@ export const JobsView: React.FC<JobsViewProps> = ({
   const handleCreateJob = async (e: React.FormEvent) => {
     e.preventDefault();
     if (createMode === 'manual' && !newCustomer.trim()) return;
-    if (createMode === 'won-offer' && !signedOfferFile) {
-      setAnalyzeError('Selecteer de ondertekende offerte.');
-      return;
+    if (createMode === 'won-offer') {
+      const missing: string[] = [];
+      if (!newCustomer.trim()) missing.push('klantnaam');
+      if (!newEmail.trim() && !newPhone.trim()) missing.push('telefoonnummer of e-mailadres');
+      if (!newAddress.trim()) missing.push('installatieadres');
+      if (!newPostal.trim()) missing.push('postcode');
+      if (!newCity.trim()) missing.push('gemeente');
+      if (!signedOfferFile) missing.push('ondertekende offerte');
+      if (missing.length) {
+        setAnalyzeError(`Vul nog in: ${missing.join(', ')}.`);
+        return;
+      }
     }
     setSavingNew(true);
     try {
@@ -1206,9 +1215,9 @@ export const JobsView: React.FC<JobsViewProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <label className="block font-semibold mb-1">Klantnaam{createMode === 'manual' ? ' *' : ''}</label>
+                <label className="block font-semibold mb-1">Klantnaam{createMode === 'manual' || createMode === 'won-offer' ? ' *' : ''}</label>
                 <input
-                  required={createMode === 'manual'}
+                  required={createMode === 'manual' || createMode === 'won-offer'}
                   value={newCustomer}
                   onChange={(e) => setNewCustomer(e.target.value)}
                   placeholder="bv. Familie Janssens"
@@ -1228,25 +1237,28 @@ export const JobsView: React.FC<JobsViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block font-semibold mb-1">E-mail</label>
+                <label className="block font-semibold mb-1">E-mail{createMode === 'won-offer' && !newPhone.trim() ? ' * (of telefoon)' : ''}</label>
                 <input
                   type="email"
+                  required={createMode === 'won-offer' && !newPhone.trim()}
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2"
                 />
               </div>
               <div>
-                <label className="block font-semibold mb-1">Telefoon</label>
+                <label className="block font-semibold mb-1">Telefoon{createMode === 'won-offer' && !newEmail.trim() ? ' * (of e-mail)' : ''}</label>
                 <input
+                  required={createMode === 'won-offer' && !newEmail.trim()}
                   value={newPhone}
                   onChange={(e) => setNewPhone(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220] px-3 py-2"
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-semibold mb-1">Installatieadres</label>
+                <label className="block font-semibold mb-1">Installatieadres{createMode === 'won-offer' ? ' *' : ''}</label>
                 <input
+                  required={createMode === 'won-offer'}
                   value={newAddress}
                   onChange={(e) => setNewAddress(e.target.value)}
                   placeholder="Straat en huisnummer"
@@ -1254,8 +1266,9 @@ export const JobsView: React.FC<JobsViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold mb-1">Postcode (België)</label>
+                <label className="block font-semibold mb-1">Postcode (België){createMode === 'won-offer' ? ' *' : ''}</label>
                 <input
+                  required={createMode === 'won-offer'}
                   value={newPostal}
                   onChange={(e) => setNewPostal(e.target.value)}
                   placeholder="bv. 3960"
@@ -1263,8 +1276,9 @@ export const JobsView: React.FC<JobsViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold mb-1">Gemeente / Stad</label>
+                <label className="block font-semibold mb-1">Gemeente / Stad{createMode === 'won-offer' ? ' *' : ''}</label>
                 <input
+                  required={createMode === 'won-offer'}
                   value={newCity}
                   onChange={(e) => setNewCity(e.target.value)}
                   placeholder="bv. Bree"

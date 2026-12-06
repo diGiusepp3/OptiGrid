@@ -2891,6 +2891,19 @@ apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
   const offer = b.signed_offer as { filename?: string; mime_type?: string; data_url?: string; extracted_text?: string } | undefined;
   const photos = Array.isArray(b.photos) ? b.photos as { filename?: string; mime_type?: string; data_url?: string }[] : [];
   if (!companyId) return res.status(400).json({ error: 'Bedrijf is verplicht.' });
+  const requiredOfferFields = [
+    ['customer_name', 'klantnaam'],
+    ['installation_address', 'installatieadres'],
+    ['postal_code', 'postcode'],
+    ['city', 'gemeente'],
+  ] as const;
+  const missingOfferFields: string[] = requiredOfferFields.filter(([field]) => !String(b[field] || '').trim()).map(([, label]) => label);
+  if (!String(b.customer_email || '').trim() && !String(b.customer_phone || '').trim()) {
+    missingOfferFields.push('telefoonnummer of e-mailadres');
+  }
+  if (missingOfferFields.length) {
+    return res.status(400).json({ error: `Vul de verplichte offertevelden in: ${missingOfferFields.join(', ')}.` });
+  }
   if (!offer?.filename || !offer.data_url || !/^data:(application\/pdf|image\/(jpeg|png|webp));base64,/i.test(offer.data_url)) {
     return res.status(400).json({ error: 'Voeg de ondertekende offerte toe als PDF, JPG, PNG of WebP.' });
   }
@@ -2935,7 +2948,7 @@ apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
           b.installation_address || extractedFields.installation_address || '', b.postal_code || extractedFields.postal_code || '', b.city || extractedFields.city || '', b.description || '', JSON.stringify(products),
           b.indoor_unit_count === '' || b.indoor_unit_count == null ? extractedFields.indoor_unit_count ?? null : Number(b.indoor_unit_count),
           b.outdoor_unit_count === '' || b.outdoor_unit_count == null ? extractedFields.outdoor_unit_count ?? null : Number(b.outdoor_unit_count),
-          b.customer_preferences || '', b.advisor_name || '', b.priority || 'normaal', timestamp, timestamp
+          b.customer_preferences || '', b.advisor_name || req.authUser?.displayName || '', b.priority || 'normaal', timestamp, timestamp
         );
       const documentId = uid('doc');
       await tx.prepare(`INSERT INTO job_documents (id, company_id, job_id, filename, doc_type, file_hash, mime_type, file_data_url, content_text, extracted_json, created_at)
