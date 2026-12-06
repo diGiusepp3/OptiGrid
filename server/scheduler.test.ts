@@ -599,3 +599,15 @@ test('checks explicit Belgian service regions and fails closed on unknown region
   assert.equal(evaluateTechnicianServiceRegion('Alleen spoed in regio\'s: Oost-Vlaanderen', '9690', 'Kluisbergen', true).allowed, true);
   assert.equal(evaluateTechnicianServiceRegion('Alleen spoed in regio\'s: Antwerpen', '9690', 'Kluisbergen', true).allowed, false);
 });
+
+test('excludes imported technicians until their real operational data is validated', () => {
+  const base = makeInput();
+  const result = new DeterministicConstraintScheduler().solveJobPlanning({
+    ...base,
+    technicians: base.technicians.map((technician) => ({ ...technician, validation_status: 'te_controleren' as const })),
+  });
+
+  assert.equal(result.run.status, 'uitzondering');
+  assert.equal(result.run.candidates.every((candidate) => !candidate.eligible), true);
+  assert.equal(result.run.candidates.every((candidate) => candidate.rejection_reasons.includes('Techniekergegevens zijn nog niet gevalideerd')), true);
+});

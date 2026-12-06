@@ -41,7 +41,7 @@ Het canvas gebruikt React Flow voor verbonden processtappen, poorten, status, zo
 
 ## Verificatie en beperkingen
 
-- De queue-helper heeft tests voor 60 synthetische opdrachten, statusaantallen, filters, wachttijd en echte actieve-runselectie. Synthetische gegevens bestaan alleen in tests.
+- De queue-helper heeft tests voor 60 synthetische opdrachten, statusaantallen, filters, wachttijd en echte actieve-runselectie. De productieomgeving bevatte daarnaast gemarkeerde synthetische leeropdrachten; de live wachtrij filtert die expliciete markers uit zonder de bronrecords te verwijderen.
 - Typecheck, unit-tests en productiebuild moeten vóór publicatie opnieuw worden uitgevoerd.
 - Een lokaal buildresultaat bewijst geen geldige productieconfiguratie, echte databaseverbinding, serverimport van Downloads, externe WhatsApp-verbinding of daadwerkelijke uitrol.
 - MySQL-concurrency-, migratie-, herstel- en tenantintegratietests vereisen een geïsoleerde testdatabase; gebruik de productie-database hiervoor niet.
@@ -61,3 +61,5 @@ Het canvas gebruikt React Flow voor verbonden processtappen, poorten, status, zo
 - The downloaded stock workbook is still not quantitative planner inventory. Warehouse records have no item/quantity table, and the solver currently checks presence in a material-name list only. Do not treat this workbook as imported inventory or use its quantities for allocation until that model is added.
 - Verification for this correction: `npm run lint`, all `npm test` tests, `npm run build`, plus targeted scheduler and 60-item queue tests passed. These checks do not prove that the local roster or stock workbook has been imported into the authenticated FavorCool tenant.
 - Deployment boundary: commit `d8bab26` is on GitHub `master`. Its static frontend bundle is live at `/home/fourthgrid/ai-planner/releases/ai-planner-live-data-d8bab26/dist`, and the active service still runs. The deployed Node runtime's `server/routes.ts` and `server/scheduler.ts` differ from this repository version, so the new roster mapping and emergency-region solver rule are not active on the server yet. They must be integrated into the active release without overwriting its other backend changes.
+- Read-only production audit: FavorCool has 502 non-archived jobs (350 `csv_import`, 150 `synthetische_leerdata`, 2 manual), 0 technician records, 3 warehouses, and 0 BLOX intake keys. The 350 CSV jobs have core text/product fields but only 18 attached photos and no job documents, so they are not equivalent to the complete BLOX dossiers. The central BLOX store contains 467 dossiers validated by the current store verifier; none has yet been imported as a BLOX job.
+- The scheduler now excludes every technician whose validation status is not `gevalideerd`; this prevents an imported but unreviewed roster from producing real-looking availability or proposals.

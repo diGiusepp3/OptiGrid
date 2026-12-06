@@ -662,6 +662,11 @@ export class DeterministicConstraintScheduler implements SchedulingAdapter {
       const checks: CandidateConstraintCheck[] = [];
       const rejections: string[] = [];
 
+      if (tech.validation_status !== 'gevalideerd') {
+        checks.push({ rule: 'Technische gegevens gevalideerd', passed: false, detail: 'Techniekergegevens zijn nog niet gevalideerd; beschikbaarheid en bevoegdheden moeten eerst gecontroleerd worden' });
+        rejections.push('Techniekergegevens zijn nog niet gevalideerd');
+      }
+
       const region = evaluateTechnicianServiceRegion(tech.operational_restrictions, job.postal_code, job.city, job.priority === 'dringend');
       if (region.applicable) {
         const passed = region.allowed === true;
