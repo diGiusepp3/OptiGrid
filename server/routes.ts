@@ -4040,6 +4040,8 @@ const IMPORT_TARGET_FIELDS: Record<string, { value: string; label: string; requi
     { value: 'employment_type', label: 'Statuut (werknemer/onderaannemer)' },
     { value: 'main_warehouse', label: 'Hoofdmagazijn (naam)' },
     { value: 'start_location', label: 'Startlocatie' },
+    { value: 'availability_notes', label: 'Beschikbaarheid / starturen' },
+    { value: 'operational_restrictions', label: 'Regio, unitlimiet of planningsrestricties' },
     { value: 'skills', label: 'Competenties (komma)' },
     { value: 'supported_brands', label: 'Ondersteunde merken' },
     { value: 'daily_capacity_hours', label: 'Dagcapaciteit (u)' },
@@ -4109,7 +4111,9 @@ const IMPORT_SYNONYMS: Record<string, string[]> = {
   base_warehouse: ['basismagazijn', 'magazijn', 'vestiging', 'depot', 'base_warehouse'],
   home_warehouse: ['magazijn', 'vestiging', 'depot', 'standplaats', 'home_warehouse'],
   warehouse: ['magazijn', 'vestiging', 'depot', 'warehouse', 'locatie'],
-  start_location: ['startlocatie', 'vertreklocatie', 'woonplaats', 'stad', 'postcode', 'start_location'],
+  start_location: ['startlocatie', 'vertreklocatie', 'vertrekplaats', 'woonplaats', 'stad', 'postcode', 'start_location'],
+  availability_notes: ['start uur', 'startuur', 'starttijd', 'werkuren', 'beschikbaarheid', 'availability_notes'],
+  operational_restrictions: ['aantal units', 'unitlimiet', 'regio', "regio's", 'regios', 'operationele beperkingen', 'operational_restrictions'],
   skills: ['competenties', 'vaardigheden', 'skills', 'certificaten', 'diploma', 'kwalificaties'],
   supported_brands: ['merken', 'supported_brands', 'brands', 'fabrikanten'],
   daily_capacity_hours: ['dagcapaciteit', 'uren', 'capaciteit', 'daily_capacity_hours', 'werkuren'],
@@ -4142,7 +4146,7 @@ const IMPORT_SYNONYMS: Record<string, string[]> = {
   address: ['adres', 'straat', 'address', 'straatnaam'],
   opening_hours: ['openingsuren', 'uren', 'opening_hours'],
   logistics_notes: ['logistiek', 'notities', 'logistics_notes', 'opmerkingen'],
-  notes: ['opmerkingen', 'notities', 'notes', 'extra', 'opmerking'],
+  notes: ['opmerkingen', 'notities', 'notes', 'extra', 'extra info', 'opmerking'],
   team_type: ['teamtype', 'team_type', 'type'],
   lead_technician: ['teamleider', 'leider', 'chef', 'lead', 'hoofdtechnieker', 'lead_technician'],
   member_names: ['leden', 'techniekers', 'members', 'ploegleden', 'member_names'],
@@ -4169,7 +4173,7 @@ function normalizeHeaderToken(h: string): string {
 function detectColumnMapping(headers: string[], entityType: string): Record<string, string> {
   const allowed = (IMPORT_TARGET_FIELDS[entityType] || []).map((f) => f.value).filter((v) => v !== '__extra__');
   const mapping: Record<string, string> = {};
-  const multiAllowed = new Set(['name', 'customer_name', 'installation_address', 'description', 'notes', 'logistics_notes']);
+  const multiAllowed = new Set(['name', 'customer_name', 'installation_address', 'description', 'notes', 'logistics_notes', 'availability_notes', 'operational_restrictions']);
 
   for (const h of headers) {
     const clean = normalizeHeaderToken(h);
@@ -4255,7 +4259,7 @@ function detectBestHeaderRowIndex(matrix: string[][], entityType: string): numbe
   return bestIdx;
 }
 
-function matrixToTable(matrix: string[][], headerRowIdx: number): { headers: string[]; rows: Record<string, string>[] } {
+function matrixToTable(matrix: string[][], headerRowIdx: number, entityType = ''): { headers: string[]; rows: Record<string, string>[] } {
   if (matrix.length === 0) return { headers: [], rows: [] };
   const safeIdx = Math.max(0, Math.min(headerRowIdx, matrix.length - 1));
   const rawHeaderRow = matrix[safeIdx] || [];
@@ -4275,8 +4279,25 @@ function matrixToTable(matrix: string[][], headerRowIdx: number): { headers: str
   }
   const headers = deduplicateHeaders(paddedHeaderRow.slice(0, lastUsedCol + 1));
   const rows: Record<string, string>[] = [];
+  let currentGroup = '';
+  const headerTokens = new Set(headers.map(normalizeHeaderToken).filter(Boolean));
   for (let rIdx = safeIdx + 1; rIdx < matrix.length; rIdx++) {
     const r = matrix[rIdx] || [];
+    const cells = r.slice(0, headers.length).map((v) => String(v ?? '').trim());
+    const nonEmptyCells = cells.filter(Boolean);
+    if (!nonEmptyCells.length) continue;
+
+    // Excel exports often repeat the same header after each merged section. Treat
+    // those rows as section boundaries instead of importing them as fake people.
+    const headerHits = cells.filter((v) => headerTokens.has(normalizeHeaderToken(v))).length;
+    if (headerHits >= Math.max(2, Math.ceil(nonEmptyCells.length * 0.6))) continue;
+
+    // Keep merged group labels with the following technician rows. This preserves
+    // depot/contract/crew context from grouped worksheets in the imported notes.
+    if (entityType === 'technicians' && nonEmptyCells.length === 1 && cells.indexOf(nonEmptyCells[0]) <= 1) {
+      currentGroup = nonEmptyCells[0];
+      continue;
+    }
     const obj: Record<string, string> = {};
     let hasValue = false;
     headers.forEach((h, cIdx) => {
@@ -4284,7 +4305,10 @@ function matrixToTable(matrix: string[][], headerRowIdx: number): { headers: str
       if (val) hasValue = true;
       obj[h] = val;
     });
-    if (hasValue) rows.push(obj);
+    if (hasValue) {
+      if (entityType === 'technicians' && currentGroup) obj.__import_group = currentGroup;
+      rows.push(obj);
+    }
   }
   return { headers, rows };
 }
@@ -4492,7 +4516,7 @@ apiRouter.post('/import/parse', async (req: Request, res: Response) => {
         typeof header_row_index === 'number' && header_row_index >= 0
           ? header_row_index
           : detectBestHeaderRowIndex(matrix, entity_type);
-      const table = matrixToTable(matrix, detectedHeaderRow);
+      const table = matrixToTable(matrix, detectedHeaderRow, entity_type);
       headers = table.headers;
       rows = table.rows;
     } else if (format === 'json' && text_content) {
@@ -4525,7 +4549,7 @@ apiRouter.post('/import/parse', async (req: Request, res: Response) => {
         typeof header_row_index === 'number' && header_row_index >= 0
           ? header_row_index
           : detectBestHeaderRowIndex(matrix, entity_type);
-      const table = matrixToTable(matrix, detectedHeaderRow);
+      const table = matrixToTable(matrix, detectedHeaderRow, entity_type);
       headers = table.headers;
       rows = table.rows;
     }
@@ -4605,6 +4629,17 @@ apiRouter.post('/import/commit', async (req: Request, res: Response) => {
     return '';
   };
 
+  const getMappedLabeled = (row: Record<string, any>, targetField: string): string => {
+    return Object.entries(mapping)
+      .filter(([, target]) => target === targetField)
+      .map(([col]) => {
+        const val = String(row[col] ?? '').trim();
+        return val ? `${col}: ${val}` : '';
+      })
+      .filter(Boolean)
+      .join(' · ');
+  };
+
   const getExtraNotes = (row: Record<string, any>): string => {
     const extraParts: string[] = [];
     for (const [col, target] of Object.entries(mapping)) {
@@ -4647,11 +4682,16 @@ apiRouter.post('/import/commit', async (req: Request, res: Response) => {
           .get(company_id, mainWhName) as { id: string } | undefined;
         mainWhId = whRow?.id || null;
       }
-      const combinedNotes = [getMapped(r, 'notes'), extraInfo].filter(Boolean).join('\n');
+      const planningDetails = getMappedLabeled(r, 'operational_restrictions');
+      const combinedNotes = [
+        getMapped(r, 'notes'),
+        extraInfo,
+        r.__import_group ? `Excel-groep: ${String(r.__import_group).trim()}` : '',
+      ].filter(Boolean).join('\n');
       const calendarColor = technicianCalendarColorAt(nextTechnicianColorIndex);
       await db.prepare(`
-        INSERT INTO technicians (id, company_id, name, calendar_color, employment_type, main_warehouse_id, start_location, working_hours_json, skills_json, supported_brands_json, daily_capacity_hours, experience_years, notes, validation_status, source, archived, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?, ?)
+        INSERT INTO technicians (id, company_id, name, calendar_color, employment_type, main_warehouse_id, start_location, working_hours_json, availability_notes, operational_restrictions, skills_json, supported_brands_json, daily_capacity_hours, experience_years, notes, validation_status, source, archived, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'te_controleren', ?, 0, ?, ?)
       `).run(
         uid('tech'),
         company_id,
@@ -4661,6 +4701,8 @@ apiRouter.post('/import/commit', async (req: Request, res: Response) => {
         mainWhId,
         getMapped(r, 'start_location'),
         JSON.stringify(DEFAULT_WORKING_HOURS),
+        getMapped(r, 'availability_notes'),
+        planningDetails,
         JSON.stringify(skillsStr ? skillsStr.split(/[,;/]/).map((s) => s.trim()).filter(Boolean) : []),
         JSON.stringify(brandsStr ? brandsStr.split(/[,;/]/).map((s) => s.trim()).filter(Boolean) : []),
         capNum,

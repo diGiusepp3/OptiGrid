@@ -72,6 +72,8 @@ const TARGET_FIELDS: Record<
     { value: 'employment_type', label: 'Statuut (werknemer/onderaannemer)' },
     { value: 'main_warehouse', label: 'Hoofdmagazijn (naam)' },
     { value: 'start_location', label: 'Startlocatie' },
+    { value: 'availability_notes', label: 'Beschikbaarheid / starturen' },
+    { value: 'operational_restrictions', label: 'Regio, unitlimiet of planningsrestricties' },
     { value: 'skills', label: 'Competenties (komma)' },
     { value: 'supported_brands', label: 'Ondersteunde merken' },
     { value: 'daily_capacity_hours', label: 'Dagcapaciteit (u)', numeric: true },
