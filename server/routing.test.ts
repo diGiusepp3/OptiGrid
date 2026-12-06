@@ -8,6 +8,7 @@ test('canonical and legacy routes resolve to the existing pages', () => {
   assert.deepEqual(parseOptiGridLocation('/kalender'), { route: 'kalender' });
   assert.deepEqual(parseOptiGridLocation('/kanban'), { route: 'planning-workflow' });
   assert.deepEqual(parseOptiGridLocation('/planning-workflow'), { route: 'planning-workflow' });
+  assert.deepEqual(parseOptiGridLocation('/test'), { route: 'test-lab' });
   assert.deepEqual(parseOptiGridLocation('/docs/'), { route: 'docs' });
   assert.deepEqual(parseOptiGridLocation('/docs/ROADMAP.md'), { route: 'docs', detailId: 'ROADMAP.md' });
 });
@@ -17,7 +18,7 @@ test('every application page has a stable canonical URL', () => {
     'dashboard', 'workspace', 'ai-planner', 'kalender', 'opdrachten', 'planning-workflow',
     'uitzonderingen', 'mission-control', 'techniekers', 'teams', 'toestellen', 'magazijnen',
     'voertuigen', 'gereedschappen', 'technische-kennis', 'knowledge-network', 'optigrid-live',
-    'decision-explorer', 'ai-runtime', 'model-factory', 'whatsapp', 'dispatch-map', 'digital-twin',
+    'test-lab', 'decision-explorer', 'ai-runtime', 'model-factory', 'whatsapp', 'dispatch-map', 'digital-twin',
     'ai-vragen', 'zelflerend-systeem', 'bedrijven', 'bedrijfsregels', 'importcentrum', 'integraties',
     'ai-instellingen', 'activiteitenlog', 'onboarding', 'docs',
   ] as const;

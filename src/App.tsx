@@ -340,7 +340,7 @@ export default function App() {
   }, [auth?.user?.id, activeCompanyId, refreshCompanyData]);
 
   useEffect(() => {
-    if (!activeCompanyId || previewMode || !['dashboard', 'workspace', 'kalender', 'planning-workflow', 'optigrid-live'].includes(route)) return;
+    if (!activeCompanyId || previewMode || !['dashboard', 'workspace', 'kalender', 'planning-workflow', 'optigrid-live', 'test-lab'].includes(route)) return;
     let active = true;
     const refreshVisibleWorkspace = async () => {
       try {
@@ -388,7 +388,7 @@ export default function App() {
   }, [activeCompanyId, refreshCompanyData]);
 
   useEffect(() => {
-    if (route !== 'optigrid-live' || !activeCompanyId || previewMode) return;
+    if (!['optigrid-live', 'test-lab'].includes(route) || !activeCompanyId || previewMode) return;
     let active = true;
     const refreshLiveData = async () => {
       try {
@@ -676,6 +676,7 @@ export default function App() {
 
   const activeCompany = companies.find((c) => c.id === activeCompanyId);
   const isPlatformAdmin = auth?.user?.role === 'platform_admin';
+  const testLabMode = route === 'test-lab';
 
   useEffect(() => {
     if (!isPlatformAdmin && (route === 'bedrijven' || route === 'onboarding')) navigateTo('dashboard');
@@ -699,6 +700,13 @@ export default function App() {
   const effectiveAppointments = previewMode && previewDataset ? previewDataset.appointments : appointments;
   const effectiveRuns = previewMode && previewDataset ? previewDataset.runs : runs;
   const effectiveRules = previewMode && previewDataset ? previewDataset.rules : rules;
+  const testLabJobs = testLabMode
+    ? previewMode ? [] : jobs.filter((job) =>
+      (job.source as string) === 'synthetische_leerdata' || /^SIM-[A-Z0-9][A-Z0-9-]*$/i.test(job.reference_code),
+    )
+    : effectiveJobs;
+  const testLabAppointments = testLabMode ? appointments.filter((appointment) => appointment.is_simulation) : effectiveAppointments;
+  const testLabRuns = testLabMode ? runs.filter((run) => testLabJobs.some((job) => job.id === run.job_id)) : effectiveRuns;
 
   if (!authLoaded) {
     return (
@@ -738,6 +746,7 @@ export default function App() {
     'technische-kennis': 'Technische kennis',
     'knowledge-network': 'Knowledge Network',
     'optigrid-live': 'OptiGrid Live',
+    'test-lab': 'OptiGrid Test Lab',
     'decision-explorer': 'Decision Explorer',
     'ai-runtime': 'AI Runtime',
     'model-factory': 'Model Factory',
@@ -914,7 +923,7 @@ export default function App() {
         )}
 
         <div className="flex-1 flex min-w-0">
-          <main className={`flex-1 min-w-0 w-full mx-auto ${route === 'planning-workflow' && isWorkspaceWindow || route === 'kalender' && isWorkspaceWindow ? 'p-0 max-w-none' : 'p-4 lg:p-6 max-w-[1680px]'}`}>
+          <main className={`flex-1 min-w-0 w-full ${route === 'planning-workflow' && isWorkspaceWindow || route === 'kalender' && isWorkspaceWindow ? 'p-0 max-w-none' : 'p-4 lg:p-6 max-w-none'}`}>
             {route === 'docs' && <DocsView initialFile={selectedDocFile} onSelectFile={(file) => navigateTo('docs', file)} />}
 
             {route === 'dashboard' && dashboardPanel}
@@ -963,16 +972,18 @@ export default function App() {
               />
             )}
 
-            {route === 'optigrid-live' && (
+            {(route === 'optigrid-live' || testLabMode) && (
               <OptiGridLiveView
                 companyId={activeCompanyId}
-                initialJobId={activeWorkflowJobId}
-                workflowMode={Boolean(activeWorkflowJobId)}
-                jobs={effectiveJobs}
+                initialJobId={testLabMode ? testLabJobs[0]?.id || null : activeWorkflowJobId}
+                workflowMode={testLabMode || Boolean(activeWorkflowJobId)}
+                testMode={testLabMode}
+                readOnlyMode={testLabMode}
+                jobs={testLabJobs}
                 technicians={effectiveTechnicians}
                 warehouses={effectiveWarehouses}
-                appointments={effectiveAppointments}
-                runs={effectiveRuns}
+                appointments={testLabAppointments}
+                runs={testLabRuns}
                 activeRunId={activeRunId}
                 onSelectRun={setActiveRunId}
                 onRunPlanning={(jid, sim) => handleRunPlanning(jid, sim)}
@@ -1236,9 +1247,8 @@ export default function App() {
             onClose={() => setCopilotOpen(false)}
             summary={effectiveSummary}
             jobs={effectiveJobs}
-            technicians={effectiveTechnicians}
-            appointments={effectiveAppointments}
             workflowJobs={effectiveWorkflowJobs}
+            activeProvider={activeProvider}
             reducedMotion={reducedMotion}
             onNavigate={navigateTo}
             onStartPlanner={() => void handleRunPlanning(undefined, false)}
