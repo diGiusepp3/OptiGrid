@@ -2946,12 +2946,14 @@ apiRouter.post('/jobs/won-offer', async (req: Request, res: Response) => {
         description, products_json, indoor_unit_count, outdoor_unit_count, technical_requirements_json, required_skills_json,
         required_resources_json, estimated_duration_minutes, suggested_team_size, customer_preferences, advisor_name,
         planning_status, workflow_status, workflow_version, ai_analysis_json, ai_analysis_validated, priority, source, archived, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', NULL, NULL, ?, ?, 'ongepland', 'nieuw_binnengekomen', 1, NULL, 0, ?, 'won_offer', 0, ?, ?)`)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', ?, ?, ?, ?, 'ongepland', 'nieuw_binnengekomen', 1, NULL, 0, ?, 'won_offer', 0, ?, ?)`)
         .run(
           jobId, companyId, reference, customerName, b.customer_email || extractedFields.customer_email || '', b.customer_phone || extractedFields.customer_phone || '',
           b.installation_address || extractedFields.installation_address || '', b.postal_code || extractedFields.postal_code || '', b.city || extractedFields.city || '', b.description || '', JSON.stringify(products),
           b.indoor_unit_count === '' || b.indoor_unit_count == null ? extractedFields.indoor_unit_count ?? null : Number(b.indoor_unit_count),
           b.outdoor_unit_count === '' || b.outdoor_unit_count == null ? extractedFields.outdoor_unit_count ?? null : Number(b.outdoor_unit_count),
+          b.estimated_duration_minutes === '' || b.estimated_duration_minutes == null ? null : Number(b.estimated_duration_minutes),
+          b.suggested_team_size === '' || b.suggested_team_size == null ? null : Number(b.suggested_team_size),
           b.customer_preferences || '', b.advisor_name || req.authUser?.displayName || '', b.priority || 'normaal', timestamp, timestamp
         );
       const documentId = uid('doc');

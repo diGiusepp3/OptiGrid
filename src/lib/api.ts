@@ -280,6 +280,10 @@ export const api = {
     description?: string;
     indoor_unit_count?: number | null;
     outdoor_unit_count?: number | null;
+    estimated_duration_minutes?: number | null;
+    suggested_team_size?: number | null;
+    customer_preferences?: string;
+    priority?: 'normaal' | 'hoog' | 'dringend';
     products?: { device_id?: string; name: string; quantity: number; unit_type?: string }[];
     signed_offer: { filename: string; mime_type: string; data_url: string; extracted_text?: string };
     photos: { filename: string; mime_type: string; data_url: string }[];

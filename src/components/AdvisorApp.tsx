@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowUpRight, CheckCircle2, Loader2, LogOut, Plus, Upload } from 'lucide-react';
 import { api, type AuthSession } from '../lib/api';
+import type { Device } from '../types';
 import { ChangePasswordScreen, LoginScreen } from './AuthGate';
 import { PhotoAnnotationEditor } from './PhotoAnnotationEditor';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -17,9 +18,15 @@ export const AdvisorApp: React.FC = () => {
   const [postalCode, setPostalCode] = useState('');
   const [city, setCity] = useState('');
   const [deviceType, setDeviceType] = useState('');
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [indoorUnits, setIndoorUnits] = useState('1');
   const [outdoorUnits, setOutdoorUnits] = useState('1');
   const [description, setDescription] = useState('');
+  const [estimatedDuration, setEstimatedDuration] = useState('');
+  const [teamSize, setTeamSize] = useState('');
+  const [customerPreferences, setCustomerPreferences] = useState('');
+  const [priority, setPriority] = useState<'normaal' | 'hoog' | 'dringend'>('normaal');
   const [offerFile, setOfferFile] = useState<File | null>(null);
   const [worksitePhotos, setWorksitePhotos] = useState<File[]>([]);
   const [annotatingIndex, setAnnotatingIndex] = useState<number | null>(null);
@@ -32,7 +39,11 @@ export const AdvisorApp: React.FC = () => {
     const handleAuthRequired = () => setSession(emptySession);
     window.addEventListener('og-auth-required', handleAuthRequired);
     api.getAuthSession()
-      .then((result) => { if (active) setSession(result); })
+      .then((result) => {
+        if (!active) return;
+        setSession(result);
+        if (result.company) void api.getDevices(result.company.id).then((items) => { if (active) setDevices(items); }).catch(() => undefined);
+      })
       .catch(() => { if (active) setSession(emptySession); })
       .finally(() => { if (active) setLoadingSession(false); });
     return () => {
@@ -49,9 +60,14 @@ export const AdvisorApp: React.FC = () => {
     setPostalCode('');
     setCity('');
     setDeviceType('');
+    setSelectedDeviceId('');
     setIndoorUnits('1');
     setOutdoorUnits('1');
     setDescription('');
+    setEstimatedDuration('');
+    setTeamSize('');
+    setCustomerPreferences('');
+    setPriority('normaal');
     setOfferFile(null);
     setWorksitePhotos([]);
     setCreated(null);
@@ -97,6 +113,7 @@ export const AdvisorApp: React.FC = () => {
     setSaving(true);
     try {
       const [offerData, ...photoData] = await Promise.all(files.map(toDataUrl));
+      const selectedDevice = devices.find((device) => device.id === selectedDeviceId);
       const result = await api.createWonOffer({
         company_id: session.company.id,
         customer_name: customerName.trim(),
@@ -106,10 +123,23 @@ export const AdvisorApp: React.FC = () => {
         postal_code: postalCode.trim(),
         city: city.trim(),
         advisor_name: session.user.display_name,
-        description: description.trim(),
+        description: [
+          description.trim(),
+          `Type toestel/model: ${deviceType.trim()}`,
+          estimatedDuration ? `Geschatte duur: ${estimatedDuration} minuten` : '',
+          teamSize ? `Ploegsterkte: ${teamSize}` : '',
+        ].filter(Boolean).join('\n'),
         indoor_unit_count: indoorUnits ? Number(indoorUnits) : null,
         outdoor_unit_count: outdoorUnits ? Number(outdoorUnits) : null,
-        products: [{ name: deviceType.trim(), quantity: Number(indoorUnits) || 1 }],
+        estimated_duration_minutes: estimatedDuration ? Number(estimatedDuration) : null,
+        suggested_team_size: teamSize ? Number(teamSize) : null,
+        customer_preferences: customerPreferences.trim(),
+        priority,
+        products: [{
+          ...(selectedDevice ? { device_id: selectedDevice.id, unit_type: selectedDevice.unit_type } : {}),
+          name: [deviceType.trim(), selectedDevice ? `${selectedDevice.brand} ${selectedDevice.model}` : ''].filter(Boolean).join(' · '),
+          quantity: Number(indoorUnits) || 1,
+        }],
         signed_offer: { filename: offerFile.name, mime_type: offerFile.type || 'application/pdf', data_url: offerData },
         photos: worksitePhotos.map((file, index) => ({
           filename: file.name,
@@ -198,7 +228,21 @@ export const AdvisorApp: React.FC = () => {
                   <Field label="Type toestel / model *" className="sm:col-span-2"><input required value={deviceType} onChange={(event) => setDeviceType(event.target.value)} placeholder="bv. lucht-lucht airco, monosplit, multisplit of warmtepomp" className={inputClass} /></Field>
                   <Field label="Aantal binnenunits"><input type="number" min="0" max="50" value={indoorUnits} onChange={(event) => setIndoorUnits(event.target.value)} className={inputClass} /></Field>
                   <Field label="Aantal buitenunits"><input type="number" min="0" max="10" value={outdoorUnits} onChange={(event) => setOutdoorUnits(event.target.value)} className={inputClass} /></Field>
+                  <Field label="Exact toestel uit databank (optioneel)" className="sm:col-span-2">
+                    <select value={selectedDeviceId} onChange={(event) => setSelectedDeviceId(event.target.value)} className={inputClass}>
+                      <option value="">Kies toestel (optioneel)</option>
+                      {devices.map((device) => <option key={device.id} value={device.id}>{device.brand} {device.model} ({device.split_type})</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Geschatte duur in minuten (optioneel)"><input type="number" min="1" value={estimatedDuration} onChange={(event) => setEstimatedDuration(event.target.value)} placeholder="Leeg laten als onbekend" className={inputClass} /></Field>
+                  <Field label="Ploegsterkte (optioneel)"><input type="number" min="1" value={teamSize} onChange={(event) => setTeamSize(event.target.value)} placeholder="bv. 1 of 2" className={inputClass} /></Field>
+                  <Field label="Prioriteit" className="sm:col-span-2">
+                    <select value={priority} onChange={(event) => setPriority(event.target.value as typeof priority)} className={inputClass}>
+                      <option value="normaal">Normaal</option><option value="hoog">Hoog</option><option value="dringend">Dringend</option>
+                    </select>
+                  </Field>
                   <Field label="Werkomschrijving (optioneel)" className="sm:col-span-2"><textarea rows={3} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Bijzonderheden voor de installateurs" className={inputClass} /></Field>
+                  <Field label="Klantvoorkeuren (optioneel)" className="sm:col-span-2"><input value={customerPreferences} onChange={(event) => setCustomerPreferences(event.target.value)} placeholder="bv. voorkeur voor de voormiddag" className={inputClass} /></Field>
                 </div>
               </section>
 
