@@ -165,9 +165,9 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
   const candidateJobs = jobs.filter((job) => job.planning_status === 'ongepland' && !job.archived);
 
   return (
-    <div className="og-nuova-planner space-y-6">
+    <div className="space-y-6">
       {/* Hero + Unified Start AI Planner */}
-      <HeroCard className="og-planner-hero space-y-5">
+      <HeroCard className="space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
@@ -191,7 +191,7 @@ export const AIPlannerView: React.FC<AIPlannerViewProps> = ({
             type="button"
             disabled={running || queuePaused || candidateJobs.length === 0}
             onClick={() => onRunBatch(simulationMode, startDate || undefined)}
-            className="og-planner-primary inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] hover:opacity-95 disabled:opacity-50 text-[#080B14] text-sm font-bold shadow-sm whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-[#54E1B5] to-[#36C9F5] hover:opacity-95 disabled:opacity-50 text-[#080B14] text-sm font-bold shadow-sm whitespace-nowrap shrink-0"
           >
             <Play className="w-4 h-4 fill-current" />
             <span>{running ? 'Werkbon wordt verwerkt…' : queuePaused ? 'Wachtrij gepauzeerd' : `Volgende werkbon verwerken (${candidateJobs.length})`}</span>

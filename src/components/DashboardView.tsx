@@ -143,7 +143,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }
 
   return (
-    <div className="og-nuova-dashboard space-y-6">
+    <div className="space-y-6">
       {/* Welcome & Workspace Strip */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -218,7 +218,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* ASYMMETRIC HERO + CAPACITEIT BENTO GRID */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Hero Control Card (8 cols) */}
-        <HeroCard className="og-dash-hero xl:col-span-8 flex flex-col justify-between gap-6">
+        <HeroCard className="xl:col-span-8 flex flex-col justify-between gap-6">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
             <div className="flex items-start gap-5">
               <AIOrb status={aiOrbStatus} size="lg" reducedMotion={reducedMotion} />
@@ -329,7 +329,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
 
       {/* 4 REAL KPI METRIC CARDS */}
-      <div className="og-dash-kpi-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <MetricCard
           label="Ongeplande opdrachten"
           value={summary?.unplanned_jobs ?? 0}
