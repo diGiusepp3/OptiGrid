@@ -850,7 +850,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex bg-[#F4F6FB] dark:bg-[#080B14] text-[#0F172A] dark:text-[#F3F5FF]">
+    <div className={`min-h-screen flex bg-[#F4F6FB] dark:bg-[#080B14] text-[#0F172A] dark:text-[#F3F5FF] ${route === 'dashboard' || route === 'ai-planner' ? 'og-nuova-shell' : ''}`}>
       {!isPlannerMonitorWindow && <Sidebar
         activeRoute={route}
         onNavigate={navigateTo}
